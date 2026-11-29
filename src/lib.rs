@@ -306,11 +306,22 @@ impl Cache {
     /// Applies a listing in one disk transaction. Invalid entries roll back the
     /// whole batch, including evictions and saved-anchor updates.
     pub fn import_batch(&mut self, threads: &[Thread], budget: u64) -> Result<()> {
+        self.import_batch_with(threads, budget, |_, _| Ok(()))
+    }
+
+    pub fn import_batch_with<F>(&mut self, threads: &[Thread], budget: u64, mut merge: F) -> Result<()>
+    where
+        F: FnMut(&mut Thread, Option<Thread>) -> Result<()>,
+    {
         if threads.is_empty() {
             return Ok(());
         }
         let tx = self.0.transaction()?;
         for thread in threads {
+            let payload: Option<String> = tx.query_row("SELECT payload FROM threads WHERE id=?1", [&thread.id], |r| r.get(0)).optional()?;
+            let previous = payload.map(|value| serde_json::from_str(&value)).transpose()?;
+            let mut thread = serde_json::from_value(serde_json::to_value(thread)?)?;
+            merge(&mut thread, previous)?;
             thread.validate()?;
             if matches!(thread.source.as_deref(), Some("browser" | "proxy")) {
                 let saved: Option<String> = tx

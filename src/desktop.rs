@@ -174,10 +174,12 @@ impl DesktopStore {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        let mut threads = Vec::with_capacity(page.threads.len());
-        for mut thread in page.threads {
+        let mut threads = page.threads;
+        for thread in &mut threads {
             thread.captured_at = now;
-            if let Some(previous) = cache.read(&thread.id)? {
+        }
+        cache.import_batch_with(&threads, PAYLOAD_BUDGET, |thread, previous| {
+            if let Some(previous) = previous {
                 // Listings and search results describe a post, not a freshly
                 // acquired discussion. Keep its complete cached content and
                 // media identity until a real detail response replaces them.
@@ -273,9 +275,8 @@ impl DesktopStore {
                     }
                 }
             }
-            threads.push(thread);
-        }
-        cache.import_batch(&threads, PAYLOAD_BUDGET)?;
+            Ok(())
+        })?;
         cache.save_browser(&page.url, page.scroll_y)?;
         Ok(cache.list()?.len())
     }

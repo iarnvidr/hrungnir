@@ -99,6 +99,9 @@ fn not_loaded_detail_preserves_ready_discussion_and_reading_position() {
     let store = DesktopStore::new(root.join("cache.sqlite"));
     let mut original: reddit_offline::Thread =
         serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+    original.subreddit = "soccer".into();
+    original.source = Some("proxy".into());
+    original.permalink = Some("https://www.reddit.com/r/soccer/comments/fixture/title/".into());
     original.comments_status = Some("partial_proxy".into());
     original.comments = vec![reddit_offline::Comment {
         id: "t1_cached".into(), parent_id: original.id.clone(), body: "Cached reply".into(), ..Default::default()
@@ -108,7 +111,8 @@ fn not_loaded_detail_preserves_ready_discussion_and_reading_position() {
     capture(&store, "https://www.reddit.com/r/soccer/comments/fixture/title/", &original);
     store.save_position(&id, "t1_cached").unwrap();
 
-    let mut result = original.clone();
+    let mut result: reddit_offline::Thread =
+        serde_json::from_value(serde_json::to_value(&original).unwrap()).unwrap();
     result.body = "Not loaded snippet".into();
     result.comments.clear();
     result.missing.clear();
