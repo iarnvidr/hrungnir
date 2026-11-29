@@ -133,47 +133,82 @@ fn validate(m: &Manifest) -> Result<HashSet<String>> {
     }
     Ok(entries)
 }
-fn validate_media(
-    base: &Path,
-    m: &Manifest,
-    rewritten_markers: &BTreeMap<String, Vec<u8>>,
-) -> Result<()> {
-    let media_root = base.join("media");
-    for (id, files) in &m.media {
-        let entry = format!("media/{id}/complete.json");
-        let complete: Complete = if let Some(bytes) = rewritten_markers.get(&entry) {
-            serde_json::from_slice(bytes)?
-        } else {
-            serde_json::from_slice(&fs::read(base.join(entry))?)?
+
+fn linked(thread: &Thread) -> bool {
+    thread.source.as_deref() == Some("linked")
+}
+
+fn read_marker(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    if regular(path)? > limit {
+        return Err("oversized completed media manifest".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("oversized completed media manifest".into());
+    }
+    Ok(bytes)
+}
+
+fn marker_limit(thread: &Thread) -> u64 {
+    if linked(thread) {
+        MAX_FILE
+    } else {
+        crate::media::MANIFEST_LIMIT
+    }
+}
+
+fn validate_marker(bytes: &[u8], thread: &Thread, files: &[String]) -> Result<()> {
+    if bytes.len() as u64 > marker_limit(thread) {
+        return Err("oversized completed media manifest".into());
+    }
+    let complete: Complete = serde_json::from_slice(bytes)?;
+    let expected: HashSet<_> = files
+        .iter()
+        .filter(|f| f.as_str() != "complete.json")
+        .collect();
+    if complete.files.len() != expected.len()
+        || complete.files.iter().collect::<HashSet<_>>() != expected
+        || complete.sources.is_empty()
+    {
+        return Err("inconsistent completed media manifest".into());
+    }
+    let matches = if linked(thread) {
+        thread
+            .link_url
+            .as_ref()
+            .is_some_and(|url| complete.sources.as_slice() == std::slice::from_ref(url))
+    } else {
+        !complete.files.is_empty()
+            && crate::media::same_sources(&complete.sources, &crate::media::sources(thread))
+    };
+    if !matches {
+        return Err("completed media does not match saved thread".into());
+    }
+    Ok(())
+}
+
+fn validate_imported_media(base: &Path, m: &Manifest) -> Result<()> {
+    for thread in &m.threads {
+        let Some(files) = m.media.get(&thread.id) else {
+            continue;
         };
-        let expected: HashSet<_> = files
-            .iter()
-            .filter(|f| f.as_str() != "complete.json")
-            .cloned()
-            .collect();
-        if complete.files.len() != expected.len()
-            || complete.files.iter().cloned().collect::<HashSet<_>>() != expected
-            || complete.sources.is_empty()
-        {
-            return Err("inconsistent completed media manifest".into());
-        }
-        let thread = m
-            .threads
-            .iter()
-            .find(|t| &t.id == id)
-            .ok_or("missing media thread")?;
-        let matches = if thread.source.as_deref() == Some("linked") {
-            thread
-                .link_url
-                .as_ref()
-                .is_some_and(|url| complete.sources == vec![url.clone()])
-        } else {
-            // Cache lookup checks source identity against the on-disk marker
-            // and already tolerates an absent poster.
-            crate::media::cached_assets(&media_root, thread).is_some()
-        };
-        if !matches {
-            return Err("completed media does not match saved thread".into());
+        let dir = base.join("media").join(&thread.id);
+        let bytes = read_marker(&dir.join("complete.json"), marker_limit(thread))?;
+        validate_marker(&bytes, thread, files)?;
+        if !linked(thread) {
+            let mut has_nonempty_file = false;
+            for file in files.iter().filter(|file| file.as_str() != "complete.json") {
+                if regular(&dir.join(file))? != 0 {
+                    has_nonempty_file = true;
+                } else if !file.ends_with(".poster.jpg") {
+                    return Err("empty completed media file".into());
+                }
+            }
+            // Older archives may list an empty poster; local playback ignores it.
+            if !has_nonempty_file {
+                return Err("empty completed media".into());
+            }
         }
     }
     Ok(())
@@ -258,6 +293,14 @@ fn export_destination(root: &Path, output: &Path) -> Result<PathBuf> {
     Ok(output)
 }
 pub fn export(root: &Path, output: &Path) -> Result<Value> {
+    export_with_marker_snapshot_hook(root, output, || {})
+}
+
+fn export_with_marker_snapshot_hook(
+    root: &Path,
+    output: &Path,
+    after_marker_snapshot: impl FnOnce(),
+) -> Result<Value> {
     let output = export_destination(root, output)?;
     no_symlinks(&root.join("cache.sqlite"))?;
     let cache = Cache::open(root.join("cache.sqlite"))?;
@@ -280,20 +323,20 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
         let dir = media_root.join(&t.id);
         let marker = dir.join("complete.json");
         if marker.try_exists()? {
-            regular(&marker)?;
-            let mut complete: Complete = serde_json::from_slice(&fs::read(&marker)?)?;
+            let limit = marker_limit(&t);
+            let mut complete: Complete = serde_json::from_slice(&read_marker(&marker, limit)?)?;
             if omit_missing_posters(&dir, &mut complete)? {
                 // Keep the source marker intact. The archive gets a marker
                 // describing exactly the retained files.
                 let bytes = serde_json::to_vec(&complete)?;
-                if bytes.len() as u64 > MAX_FILE {
-                    return Err("invalid or oversized library file".into());
+                if bytes.len() as u64 > limit {
+                    return Err("oversized completed media manifest".into());
                 }
                 total += bytes.len() as u64;
                 if total > MAX_TOTAL {
                     return Err("library exceeds expanded size limit".into());
                 }
-                rewritten_markers.insert(format!("media/{}/complete.json", t.id), bytes);
+                rewritten_markers.insert(t.id.clone(), bytes);
             }
             let mut files = complete.files;
             files.push("complete.json".into());
@@ -301,17 +344,21 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
         }
         m.threads.push(t);
     }
-    let entries = validate(&m)?;
-    validate_media(root, &m, &rewritten_markers)?;
+    after_marker_snapshot();
+    validate(&m)?;
     let manifest = serde_json::to_vec(&m)?;
     if manifest.len() as u64 > MAX_FILE {
         return Err("library manifest too large".into());
     }
     total += manifest.len() as u64;
-    for entry in &entries {
-        if entry != "manifest.json" && !rewritten_markers.contains_key(entry) {
+    for (id, files) in &m.media {
+        let dir = media_root.join(id);
+        for file in files {
+            if file == "complete.json" && rewritten_markers.contains_key(id) {
+                continue;
+            }
             total = total
-                .checked_add(regular(&root.join(entry))?)
+                .checked_add(regular(&dir.join(file))?)
                 .ok_or("library too large")?;
         }
     }
@@ -331,23 +378,40 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
     zip.start_file("manifest.json", options)?;
     zip.write_all(&manifest)?;
     let mut written = manifest.len() as u64;
-    for entry in &entries {
-        if entry == "manifest.json" {
+    for thread in &m.threads {
+        let id = &thread.id;
+        let Some(files) = m.media.get(id) else {
             continue;
-        }
-        zip.start_file(entry, options)?;
-        let copied = if let Some(marker) = rewritten_markers.get(entry) {
-            zip.write_all(marker)?;
-            marker.len() as u64
-        } else {
-            std::io::copy(
-                &mut File::open(root.join(entry))?.take(MAX_FILE + 1),
-                &mut zip,
-            )?
         };
-        written += copied;
-        if copied > MAX_FILE || written > MAX_TOTAL {
-            return Err("library file grew beyond limit".into());
+        let dir = media_root.join(id);
+        let live_bytes;
+        let marker = if let Some(bytes) = rewritten_markers.get(id) {
+            bytes
+        } else {
+            live_bytes = read_marker(&dir.join("complete.json"), marker_limit(thread))?;
+            &live_bytes
+        };
+        // Validate and write the same bytes; the cache may have been replaced
+        // since we built the ZIP's file list.
+        validate_marker(marker, thread, files)?;
+        written += marker.len() as u64;
+        if written > MAX_TOTAL {
+            return Err("library exceeds expanded size limit".into());
+        }
+        zip.start_file(format!("media/{id}/complete.json"), options)?;
+        zip.write_all(marker)?;
+        for file in files.iter().filter(|file| file.as_str() != "complete.json") {
+            let path = dir.join(file);
+            regular(&path)?;
+            zip.start_file(format!("media/{id}/{file}"), options)?;
+            let copied = std::io::copy(&mut File::open(path)?.take(MAX_FILE + 1), &mut zip)?;
+            if copied == 0 && (!linked(thread) || file.ends_with(".poster.jpg")) {
+                return Err("empty completed media file".into());
+            }
+            written += copied;
+            if copied > MAX_FILE || written > MAX_TOTAL {
+                return Err("library file grew beyond limit".into());
+            }
         }
     }
     zip.finish()?.sync_all()?;
@@ -445,7 +509,7 @@ pub fn import(root: &Path, input: &Path) -> Result<Value> {
             return Err("invalid expanded library size".into());
         }
     }
-    validate_media(&stage.0, &m, &BTreeMap::new())?;
+    validate_imported_media(&stage.0, &m)?;
     let mut pending = vec![];
     for (id, files) in &m.media {
         let target = root.join("media").join(id);
@@ -483,4 +547,66 @@ pub fn import(root: &Path, input: &Path) -> Result<Value> {
         return Err(e);
     }
     Ok(json!({"threads":m.threads.len(),"media":m.media.len(),"bytes":total}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{export, export_with_marker_snapshot_hook, import, Cache, Stage, Thread};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn cache_replacement_cannot_publish_an_unrestorable_zip() {
+        let temp = Stage::new(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let root = &temp.0;
+        let mut thread: Thread =
+            serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+        thread.source = Some("proxy".into());
+        thread.link_url = None;
+        thread.media_urls = vec!["https://v.redd.it/current/HLSPlaylist.m3u8".into()];
+        let mut cache = Cache::open(root.join("cache.sqlite")).unwrap();
+        cache.import(&thread, 1024 * 1024).unwrap();
+        cache.save_item(&thread.id, "video", "Clips", false).unwrap();
+        drop(cache);
+
+        let dir = root.join("media").join(&thread.id);
+        let replacement = root.join("replacement");
+        let video = "asset-0.mp4";
+        let poster = "asset-0.mp4.poster.jpg";
+        for (path, source) in [
+            (&dir, "https://v.redd.it/stale/HLSPlaylist.m3u8"),
+            (&replacement, thread.media_urls[0].as_str()),
+        ] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join(video), b"synthetic video").unwrap();
+            let marker = json!({"sources": [source], "files": [video, poster]});
+            fs::write(
+                path.join("complete.json"),
+                serde_json::to_vec(&marker).unwrap(),
+            )
+            .unwrap();
+        }
+        fs::write(replacement.join(poster), b"synthetic poster").unwrap();
+
+        let archive = root.join("library.zip");
+        let mut replaced = false;
+        let result = export_with_marker_snapshot_hook(root, &archive, || {
+            // Swap caches after export buffered the stale marker without its poster.
+            fs::rename(&dir, root.join("retired")).unwrap();
+            fs::rename(&replacement, &dir).unwrap();
+            replaced = true;
+        });
+        assert!(replaced, "export never reached the cache replacement");
+        if result.is_ok() {
+            import(&root.join("restored"), &archive)
+                .expect("export published an archive that cannot be restored");
+        } else {
+            assert!(!archive.exists(), "failed export published an archive");
+        }
+
+        // The replacement itself is valid if installed before export starts.
+        let current_archive = root.join("current.zip");
+        export(root, &current_archive).unwrap();
+        import(&root.join("restored_current"), &current_archive).unwrap();
+    }
 }

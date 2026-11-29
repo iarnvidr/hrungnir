@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FILE_LIMIT: u64 = 128 * 1024 * 1024;
+pub(crate) const MANIFEST_LIMIT: u64 = 65_536;
 const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 const VIDEO_FORMAT: &str =
     "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=mp4]/b[ext=mp4]/best";
@@ -77,6 +78,13 @@ fn source_identity(value: &str) -> String {
         }
     }
     value.to_string()
+}
+
+pub(crate) fn same_sources(actual: &[String], expected: &[String]) -> bool {
+    actual
+        .iter()
+        .map(|value| source_identity(value))
+        .eq(expected.iter().map(|value| source_identity(value)))
 }
 
 pub fn media_host(host: &str) -> bool {
@@ -404,22 +412,13 @@ fn checked_manifest(directory: &Path, expected: &[String]) -> Result<Manifest, &
     }
     let marker = directory.join("complete.json");
     let metadata = std::fs::symlink_metadata(&marker).map_err(|_| "manifest_missing")?;
-    if !metadata.file_type().is_file() || metadata.len() > 65_536 {
+    if !metadata.file_type().is_file() || metadata.len() > MANIFEST_LIMIT {
         return Err("manifest_invalid");
     }
     let mut manifest: Manifest =
         serde_json::from_slice(&std::fs::read(marker).map_err(|_| "manifest_invalid")?)
             .map_err(|_| "manifest_invalid")?;
-    if manifest
-        .sources
-        .iter()
-        .map(|value| source_identity(value))
-        .collect::<Vec<_>>()
-        != expected
-            .iter()
-            .map(|value| source_identity(value))
-            .collect::<Vec<_>>()
-    {
+    if !same_sources(&manifest.sources, expected) {
         return Err("source_changed");
     }
     let mut retained = Vec::with_capacity(manifest.files.len());

@@ -104,8 +104,9 @@ fn saved_library_roundtrip_with_a_missing_video_poster() {
     let saved = cache.saved_items().unwrap();
 
     let dir = source.join("media").join(&video.id);
+    // The marker may use DASH even when the saved thread points to HLS.
     let complete = serde_json::json!({
-        "sources": media::sources(&video),
+        "sources": ["https://v.redd.it/synthetic/DASHPlaylist.mpd?cache=older"],
         "files": [POSTER, VIDEO]
     });
     let original_marker = serde_json::to_vec_pretty(&complete).unwrap();
@@ -213,6 +214,10 @@ fn export_rejects_invalid_posters_but_preserves_a_present_poster() {
         .unwrap()
         .set_len(128 * 1024 * 1024 + 1)
         .unwrap();
+    assert!(library_bundle::export(&temp.0, &archive).is_err());
+    assert!(!archive.exists());
+
+    fs::write(&poster, b"").unwrap();
     assert!(library_bundle::export(&temp.0, &archive).is_err());
     assert!(!archive.exists());
 
