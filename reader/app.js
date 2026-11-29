@@ -2544,30 +2544,33 @@
     persistListingIds();
   }
 
-  function hydrateListings(result) {
-    rememberSnapshotThreads(result);
-    let droppedLinkedIds = false;
+  function hydrateListings(result, authoritativeMembership) {
+    const browseableThreads = result.threads.filter(isSubredditListingThread);
+    // Only a full cache snapshot is authoritative about which rows are absent.
+    const browseableIds = authoritativeMembership ? new Set(browseableThreads.map((thread) => thread.id)) : null;
+    let repairedListings = false;
     for (const [subreddit, storedIds] of Object.entries(preferences.listings)) {
       const ids = storedIds.filter((id) => {
+        if (browseableIds) return browseableIds.has(id);
         const thread = threadCache.get(id);
         return !thread || isSubredditListingThread(thread);
       });
       if (ids.length !== storedIds.length) {
         preferences.listings[subreddit] = ids;
-        droppedLinkedIds = true;
+        repairedListings = true;
       }
       const listing = ids.map((id) => threadCache.get(id)).filter(isSubredditListingThread);
       if (listing.length === ids.length && listing.length) listingBySubreddit.set(subreddit, listing);
     }
     if (!listingBySubreddit.has(activeSubreddit)) {
-      const browseableThreads = result.threads.filter(isSubredditListingThread);
       const fallback = browseableThreads.filter((thread) => thread.subreddit === activeSubreddit);
       if (fallback.length && !preferences.listings[activeSubreddit]) listingBySubreddit.set(activeSubreddit, fallback);
       else if (browseableThreads.length) {
         const fallbackName = browseableThreads[0].subreddit;
-        const fallbackIds = preferences.listings[fallbackName];
-        const fallbackThreads = fallbackIds ? fallbackIds.map((id) => threadCache.get(id)).filter(isSubredditListingThread) : browseableThreads.filter((thread) => thread.subreddit === fallbackName);
-        if (fallbackThreads.length && (!fallbackIds || fallbackThreads.length === fallbackIds.length)) {
+        const fallbackThreads = preferences.listings[fallbackName]
+          ? listingBySubreddit.get(fallbackName)
+          : browseableThreads.filter((thread) => thread.subreddit === fallbackName);
+        if (fallbackThreads?.length) {
           activeSubreddit = fallbackName;
           listingBySubreddit.set(activeSubreddit, fallbackThreads);
           preferences.lastSubreddit = activeSubreddit;
@@ -2575,10 +2578,10 @@
         }
       }
     }
-    if (droppedLinkedIds) savePreferences();
+    if (repairedListings) savePreferences();
   }
 
-  async function receiveSnapshot(result, selectedId = null, selectedAnchor = null) {
+  async function receiveSnapshot(result, { selectedId = null, selectedAnchor = null, authoritativeMembership = false } = {}) {
     if (!result || !Array.isArray(result.threads) || !result.diagnostics) {
       throw new Error('Native command returned an invalid Snapshot.');
     }
@@ -2586,7 +2589,7 @@
     for (const thread of result.threads) unavailableThreadIds.delete(thread.id);
     rememberSnapshotThreads(result);
     if (listingBySubreddit.size === 0) {
-      hydrateListings(result);
+      hydrateListings(result, authoritativeMembership);
     }
     activeId = selectedId && loadedThreadIds.has(selectedId) ? selectedId : null;
     pendingAnchor = selectedAnchor || null;
@@ -3489,7 +3492,7 @@
     try {
       const result = await invoke('snapshot');
       if (transition !== operationSequence) return;
-      await receiveSnapshot(result, selectedId, selectedId ? anchor : null);
+      await receiveSnapshot(result, { selectedId, selectedAnchor: selectedId ? anchor : null, authoritativeMembership: true });
       setStatus(`${result.threads.length} local posts`, 'ready');
       setFeedback('');
     } catch (error) {
@@ -3563,7 +3566,7 @@
       preferences.postTabs = preferences.postTabs.filter((tab) => available.has(tab.id));
       if (preferences.activePostId && !available.has(preferences.activePostId)) preferences.activePostId = null;
       savePreferences();
-      await receiveSnapshot(result, selectedId, selectedAnchor);
+      await receiveSnapshot(result, { selectedId, selectedAnchor });
       await loadLibraryState({ quiet: true });
       setStatus('Unprotected post cache pruned · protected items remain', 'ready');
       setFeedback('Unprotected cached post text was pruned. Saved Keep forever items and protected groups remain; downloaded media was not deleted.');
@@ -4295,7 +4298,7 @@
       try {
         setStatus('Loading local library…');
         const result = await invoke('snapshot');
-        await receiveSnapshot(result);
+        await receiveSnapshot(result, { authoritativeMembership: true });
         await loadLibraryState({ quiet: true });
         setStatus(`${result.threads.length} local posts`, 'ready');
         const position = result.position;

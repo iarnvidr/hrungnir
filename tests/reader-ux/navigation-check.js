@@ -1,7 +1,35 @@
 async (page) => {
   const assert = (value, message) => { if (!value) throw new Error(message); };
-  await page.evaluate(() => localStorage.clear());
   await page.setViewportSize({ width: 1100, height: 600 });
+  // Restart into a mixed-community feed whose saved order differs from the snapshot.
+  const preferencesKey = 'offline-reader.preferences.v1';
+  const survivingIds = ['t3_video', 't3_article'];
+  await page.evaluate(({ preferencesKey, survivingIds }) => {
+    localStorage.setItem(preferencesKey, JSON.stringify({
+      tab: 'browse', lastSubreddit: 'popular',
+      listings: { popular: [survivingIds[0], 't3_expired', survivingIds[1]] },
+      postTabs: [], activePostId: null,
+    }));
+  }, { preferencesKey, survivingIds });
+  for (const restart of ['first reload', 'second reload']) {
+    await page.reload();
+    // Wait for startup to finish, even if it restores the wrong listing.
+    await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled);
+    const restored = await page.evaluate((key) => ({
+      browseVisible: !document.querySelector('#browse-panel').hidden,
+      heading: document.querySelector('#current-subreddit').textContent,
+      ids: [...document.querySelectorAll('.thread-item')].map(row => row.dataset.threadId),
+      prefs: JSON.parse(localStorage.getItem(key)),
+      fetchedListing: window.__ux.calls.some(({ command }) => ['fetch_subreddit', 'fetch_listing_page'].includes(command)),
+      hasPagination: !document.querySelector('#listing-pagination').hidden,
+    }), preferencesKey);
+    assert(restored.browseVisible && restored.heading === 'Posts in r/popular', `${restart}: did not show the popular feed in Browse (heading: ${restored.heading})`);
+    assert(JSON.stringify(restored.ids) === JSON.stringify(survivingIds), `${restart}: rendered the wrong rows or order: ${restored.ids}`);
+    assert(restored.prefs.lastSubreddit === 'popular' && JSON.stringify(restored.prefs.listings.popular) === JSON.stringify(survivingIds), `${restart}: did not persist the repaired popular listing`);
+    assert(!restored.fetchedListing, `${restart}: restoring from cache unexpectedly fetched a listing`);
+    assert(!restored.hasPagination, `${restart}: restored feed offered pagination without a cursor`);
+  }
+  await page.evaluate(() => localStorage.clear());
   await page.reload();
   await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
   const browse = page.locator('#tab-browse');
@@ -59,5 +87,5 @@ async (page) => {
   await page.screenshot({path: '/tmp/hrungnir-navigation-narrow.png'});
   await page.setViewportSize({width: 1100, height: 700});
   await page.screenshot({path: '/tmp/hrungnir-navigation-desktop.png'});
-  return {passed: ['sticky navigator', 'tabs above header', 'navigator first', 'independent subreddit positions', 'post and library round trips', 'keyboard tab navigation', 'narrow layout']};
+  return {passed: ['surviving feed rows across reloads', 'sticky navigator', 'tabs above header', 'navigator first', 'independent subreddit positions', 'post and library round trips', 'keyboard tab navigation', 'narrow layout']};
 }
