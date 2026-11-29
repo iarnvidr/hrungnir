@@ -127,6 +127,45 @@ fn invalid_batch_rolls_back_replacements_evictions_and_saved_position() {
 }
 
 #[test]
+fn batch_merges_cached_entries_before_budget_eviction() {
+    let mut cache = Cache::open(":memory:").unwrap();
+    let mut ready = fixture();
+    ready.comments_status = Some("loaded".into());
+    ready.media_urls = vec!["https://example.com/cached.jpg".into()];
+    cache.import(&ready, 10000).unwrap();
+
+    let mut newcomer = fixture();
+    newcomer.id = "t3_newcomer".into();
+    newcomer.comments[0].parent_id = newcomer.id.clone();
+    newcomer.captured_at += 1;
+    let mut listing = ready.clone();
+    listing.comments.clear();
+    listing.missing.clear();
+    listing.comments_status = Some("not_loaded".into());
+    listing.media_urls.clear();
+    let budget = serde_json::to_vec(&newcomer)
+        .unwrap()
+        .len()
+        .max(serde_json::to_vec(&ready).unwrap().len()) as u64
+        + 20;
+
+    cache
+        .import_batch_with(&[newcomer, listing], budget, |thread, previous| {
+            if let Some(previous) = previous {
+                if previous.comments_status.as_deref() == Some("loaded") {
+                    *thread = previous;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let cached = cache.read(&ready.id).unwrap().unwrap();
+    assert_eq!(cached.comments_status.as_deref(), Some("loaded"));
+    assert!(!cached.comments.is_empty());
+    assert_eq!(cached.media_urls, ready.media_urls);
+}
+
+#[test]
 fn listing_batch_matches_ordered_imports_and_prunes_to_budget() {
     let mut batched = Cache::open(":memory:").unwrap();
     let mut individual = Cache::open(":memory:").unwrap();

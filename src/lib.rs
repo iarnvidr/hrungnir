@@ -317,12 +317,16 @@ impl Cache {
             return Ok(());
         }
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut prepared = Vec::with_capacity(threads.len());
         for thread in threads {
             let payload: Option<String> = tx.query_row("SELECT payload FROM threads WHERE id=?1", [&thread.id], |r| r.get(0)).optional()?;
             let previous = payload.map(|value| serde_json::from_str(&value)).transpose()?;
             let mut thread = serde_json::from_value(serde_json::to_value(thread)?)?;
             merge(&mut thread, previous)?;
             thread.validate()?;
+            prepared.push(thread);
+        }
+        for thread in prepared {
             if matches!(thread.source.as_deref(), Some("browser" | "proxy")) {
                 let saved: Option<String> = tx
                     .query_row(
