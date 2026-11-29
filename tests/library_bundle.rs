@@ -1,5 +1,9 @@
-use reddit_offline::{library_bundle, Cache, Thread};
-use std::{fs, io::Write, path::PathBuf};
+use reddit_offline::{library_bundle, media, Cache, Thread};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 use zip::{write::SimpleFileOptions, ZipWriter};
 struct Temp(PathBuf);
 impl Temp {
@@ -66,6 +70,162 @@ fn saved_library_roundtrip_preserves_metadata_media_and_source() {
         b"existing modified content"
     );
 }
+const VIDEO: &str = "asset-0.mp4";
+const POSTER: &str = "asset-0.mp4.poster.jpg";
+const VIDEO_BYTES: &[u8] = b"synthetic completed video bytes";
+
+fn save_video(cache: &mut Cache, source: &Path) -> Thread {
+    let mut video = fixture();
+    video.id = "t3_savedvideo".into();
+    video.comments.clear();
+    video.missing.clear();
+    video.source = Some("proxy".into());
+    video.link_url = None;
+    video.media_urls = vec!["https://v.redd.it/synthetic/HLSPlaylist.m3u8".into()];
+    cache.import(&video, 1024 * 1024).unwrap();
+    cache.save_item(&video.id, "video", "Clips", true).unwrap();
+    let dir = source.join("media").join(&video.id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(VIDEO), VIDEO_BYTES).unwrap();
+    video
+}
+
+#[test]
+fn saved_library_roundtrip_with_a_missing_video_poster() {
+    let temp = Temp::new();
+    let source = temp.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let mut cache = Cache::open(source.join("cache.sqlite")).unwrap();
+    let post = fixture();
+    cache.import(&post, 1024 * 1024).unwrap();
+    cache.save_item(&post.id, "post", "Reading", false).unwrap();
+
+    let video = save_video(&mut cache, &source);
+    let saved = cache.saved_items().unwrap();
+
+    let dir = source.join("media").join(&video.id);
+    let complete = serde_json::json!({
+        "sources": media::sources(&video),
+        "files": [POSTER, VIDEO]
+    });
+    let original_marker = serde_json::to_vec_pretty(&complete).unwrap();
+    let marker = dir.join("complete.json");
+    fs::write(&marker, &original_marker).unwrap();
+
+    let archive = temp.0.join("library.zip");
+    let exported = library_bundle::export(&source, &archive).unwrap();
+    let target = temp.0.join("target");
+    let restored = library_bundle::import(&target, &archive).unwrap();
+    assert_eq!(exported["bytes"], restored["bytes"]);
+    let imported = Cache::open(target.join("cache.sqlite")).unwrap();
+    assert_eq!(imported.saved_items().unwrap(), saved);
+    assert_eq!(imported.read(&post.id).unwrap().unwrap(), post);
+    let restored_video = imported.read(&video.id).unwrap().unwrap();
+    assert_eq!(restored_video, video);
+
+    let media_root = target.join("media");
+    let restored_dir = media_root.join(&video.id);
+    assert_eq!(fs::read(restored_dir.join(VIDEO)).unwrap(), VIDEO_BYTES);
+    assert!(!restored_dir.join(POSTER).exists());
+    let restored_marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(restored_dir.join("complete.json")).unwrap()).unwrap();
+    assert_eq!(
+        restored_marker,
+        serde_json::json!({"sources": complete["sources"], "files": [VIDEO]})
+    );
+    let assets = media::cached_assets(&media_root, &restored_video).unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].kind, "video");
+    assert_eq!(assets[0].name, VIDEO);
+    assert!(assets[0].poster.is_none());
+    assert_eq!(fs::read(&marker).unwrap(), original_marker);
+    assert!(!dir.join(POSTER).exists());
+
+    // Swap which listed file is absent: the primary is never optional.
+    fs::write(dir.join(POSTER), b"synthetic completed poster").unwrap();
+    fs::remove_file(dir.join(VIDEO)).unwrap();
+    let incomplete_archive = temp.0.join("incomplete.zip");
+    assert!(library_bundle::export(&source, &incomplete_archive).is_err());
+    assert!(!incomplete_archive.exists());
+    assert_eq!(fs::read(marker).unwrap(), original_marker);
+}
+
+#[test]
+fn export_rejects_missing_files_that_are_not_optional_video_posters() {
+    let temp = Temp::new();
+    let mut cache = Cache::open(temp.0.join("cache.sqlite")).unwrap();
+    let video = save_video(&mut cache, &temp.0);
+    let dir = temp.0.join("media").join(&video.id);
+    // A stem that exists but is not listed, or is not a video, is not enough.
+    fs::write(dir.join("unlisted.mp4"), VIDEO_BYTES).unwrap();
+    fs::write(dir.join("image.jpg"), b"synthetic image").unwrap();
+    let archive = temp.0.join("library.zip");
+    let sources = media::sources(&video);
+    let wrong_sources = vec!["https://v.redd.it/other/HLSPlaylist.m3u8".to_owned()];
+    for (sources, files) in [
+        (&sources, &[VIDEO, "unlisted.mp4.poster.jpg"][..]),
+        (&sources, &[VIDEO, "image.jpg", "image.jpg.poster.jpg"][..]),
+        (&sources, &[VIDEO, "../asset-0.mp4.poster.jpg"][..]),
+        (&sources, &[VIDEO, POSTER, POSTER][..]),
+        (&wrong_sources, &[VIDEO, POSTER][..]),
+    ] {
+        fs::write(
+            dir.join("complete.json"),
+            serde_json::to_vec(&serde_json::json!({"sources": sources, "files": files})).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            library_bundle::export(&temp.0, &archive).is_err(),
+            "unexpected export for {sources:?} and {files:?}"
+        );
+        assert!(!archive.exists());
+    }
+}
+
+#[test]
+fn export_rejects_invalid_posters_but_preserves_a_present_poster() {
+    let temp = Temp::new();
+    let mut cache = Cache::open(temp.0.join("cache.sqlite")).unwrap();
+    let video = save_video(&mut cache, &temp.0);
+    let dir = temp.0.join("media").join(&video.id);
+    let marker = serde_json::to_vec_pretty(&serde_json::json!({
+        "sources": media::sources(&video),
+        "files": [VIDEO, POSTER]
+    }))
+    .unwrap();
+    fs::write(dir.join("complete.json"), &marker).unwrap();
+    let archive = temp.0.join("library.zip");
+    let poster = dir.join(POSTER);
+    fs::create_dir(&poster).unwrap();
+    assert!(library_bundle::export(&temp.0, &archive).is_err());
+    assert!(!archive.exists());
+    fs::remove_dir(&poster).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("absent.jpg", &poster).unwrap();
+        assert!(library_bundle::export(&temp.0, &archive).is_err());
+        assert!(!archive.exists());
+        fs::remove_file(&poster).unwrap();
+    }
+
+    fs::File::create(&poster)
+        .unwrap()
+        .set_len(128 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(library_bundle::export(&temp.0, &archive).is_err());
+    assert!(!archive.exists());
+
+    let poster_bytes = b"synthetic completed poster";
+    fs::write(&poster, poster_bytes).unwrap();
+    library_bundle::export(&temp.0, &archive).unwrap();
+    let target = temp.0.join("target");
+    library_bundle::import(&target, &archive).unwrap();
+    let restored_dir = target.join("media").join(&video.id);
+    assert_eq!(fs::read(restored_dir.join(POSTER)).unwrap(), poster_bytes);
+    assert_eq!(fs::read(restored_dir.join("complete.json")).unwrap(), marker);
+}
+
 fn bad_archive(entries: &[(&str, &[u8])]) {
     let temp = Temp::new();
     let archive = temp.0.join("bad.zip");
