@@ -92,6 +92,37 @@ fn listing_and_search_refresh_do_not_downgrade_ready_discussions_or_media() {
 }
 
 #[test]
+fn not_loaded_detail_preserves_ready_discussion_and_reading_position() {
+    let root = std::env::temp_dir().join(format!("hrungnir-not-loaded-detail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = DesktopStore::new(root.join("cache.sqlite"));
+    let mut original: reddit_offline::Thread =
+        serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+    original.comments_status = Some("partial_proxy".into());
+    original.comments = vec![reddit_offline::Comment {
+        id: "t1_cached".into(), parent_id: original.id.clone(), body: "Cached reply".into(), ..Default::default()
+    }];
+    original.missing = vec!["t1_gap".into()];
+    let id = original.id.clone();
+    capture(&store, "https://www.reddit.com/r/soccer/comments/fixture/title/", &original);
+    store.save_position(&id, "t1_cached").unwrap();
+
+    let mut result = original.clone();
+    result.body = "Not loaded snippet".into();
+    result.comments.clear();
+    result.missing.clear();
+    result.comments_status = Some("not_loaded".into());
+    capture(&store, "https://www.reddit.com/r/soccer/comments/fixture/title/", &result);
+    let cached = store.read(&id).unwrap().unwrap();
+    assert_eq!(cached.body, original.body);
+    assert_eq!(cached.comments, original.comments);
+    assert_eq!(cached.missing, original.missing);
+    assert_eq!(store.snapshot().unwrap().position, Some((id, "t1_cached".into())));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn real_detail_refresh_replaces_old_body_comments_and_media_identity() {
     let root = std::env::temp_dir().join(format!("hrungnir-detail-refresh-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

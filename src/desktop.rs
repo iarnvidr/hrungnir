@@ -200,6 +200,18 @@ impl DesktopStore {
                     if thread.comment_count.is_none() {
                         thread.comment_count = previous.comment_count;
                     }
+                } else if thread.comments_status.as_deref() == Some("not_loaded")
+                    && crate::browsing::comments_ready(&previous)
+                {
+                    // A detail-shaped response without discussion data is not an
+                    // acquisition; retain the ready cached representation.
+                    thread.body = previous.body;
+                    thread.comments = previous.comments;
+                    thread.missing = previous.missing;
+                    thread.comments_status = previous.comments_status;
+                    thread.comment_count = thread.comment_count.or(previous.comment_count);
+                    thread.link_url = previous.link_url;
+                    thread.media_urls = previous.media_urls;
                 } else {
                     if matches!(
                         thread.comments_status.as_deref(),
