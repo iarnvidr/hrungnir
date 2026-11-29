@@ -103,6 +103,8 @@ fn not_loaded_detail_preserves_ready_discussion_and_reading_position() {
     original.source = Some("proxy".into());
     original.permalink = Some("https://www.reddit.com/r/soccer/comments/fixture/title/".into());
     original.comments_status = Some("partial_proxy".into());
+    original.link_url = Some("https://streamable.com/cachedclip".into());
+    original.media_urls = vec!["https://preview.redd.it/cached.jpg".into()];
     original.comments = vec![reddit_offline::Comment {
         id: "t1_cached".into(), parent_id: original.id.clone(), body: "Cached reply".into(), ..Default::default()
     }];
@@ -117,11 +119,17 @@ fn not_loaded_detail_preserves_ready_discussion_and_reading_position() {
     result.comments.clear();
     result.missing.clear();
     result.comments_status = Some("not_loaded".into());
+    result.link_url = None;
+    result.media_urls.clear();
     capture(&store, "https://www.reddit.com/r/soccer/comments/fixture/title/", &result);
     let cached = store.read(&id).unwrap().unwrap();
     assert_eq!(cached.body, original.body);
     assert_eq!(cached.comments, original.comments);
     assert_eq!(cached.missing, original.missing);
+    assert_eq!(cached.comments_status, original.comments_status);
+    assert!(reddit_offline::browsing::comments_ready(&cached));
+    assert_eq!(cached.link_url, original.link_url);
+    assert_eq!(cached.media_urls, original.media_urls);
     assert_eq!(store.snapshot().unwrap().position, Some((id, "t1_cached".into())));
     std::fs::remove_dir_all(root).unwrap();
 }

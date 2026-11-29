@@ -316,7 +316,7 @@ impl Cache {
         if threads.is_empty() {
             return Ok(());
         }
-        let tx = self.0.transaction()?;
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for thread in threads {
             let payload: Option<String> = tx.query_row("SELECT payload FROM threads WHERE id=?1", [&thread.id], |r| r.get(0)).optional()?;
             let previous = payload.map(|value| serde_json::from_str(&value)).transpose()?;
@@ -342,7 +342,7 @@ impl Cache {
                     }
                 }
             }
-            let payload = serde_json::to_string(thread)?;
+            let payload = serde_json::to_string(&thread)?;
             tx.execute("INSERT INTO threads VALUES (?1,?2,?3,?4)
                 ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at,bytes=excluded.bytes,payload=excluded.payload",
                 params![thread.id, thread.captured_at, payload.len() as i64, payload])?;
