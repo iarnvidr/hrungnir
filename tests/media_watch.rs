@@ -113,10 +113,17 @@ fn missing_derivative_poster_preserves_watch_and_expiry() {
 fn missing_required_companion_still_rejects_watch_manifest() {
     let c = Cache::new(&["clip.mp4", "sound.m4a", "clip.mp4.poster.jpg"]);
     std::fs::remove_file(c.root().join("t3_test/sound.m4a")).unwrap();
-    assert_eq!(
-        c.report("clip.mp4", "one", &[[0., 100.]], false, 10).fully_watched_at,
-        None
-    );
+    assert!(record(
+        c.root(),
+        "t3_test",
+        "clip.mp4",
+        "one",
+        100.0,
+        &[[0., 100.]],
+        false,
+        10,
+    )
+    .is_err());
     assert!(sweep(c.root(), 100000).unwrap().is_empty());
     assert!(c.root().join("t3_test").exists());
 }
