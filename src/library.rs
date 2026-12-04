@@ -43,11 +43,16 @@ pub fn state(root: &Path) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn list_and_search_share_saved_library_fixture() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let root = std::env::temp_dir().join(format!(
+            "hrungnir-library-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&root).unwrap();
         let cache = Cache::open(root.join("cache.sqlite")).unwrap();
         let thread = crate::Thread {
             id: "t3_fixture".into(), subreddit: "test".into(), title: "fixture title".into(),
@@ -66,5 +71,6 @@ mod tests {
         assert_eq!(listed.items[0]["collection"], "Fixture collection");
         assert_eq!(hit[0].id, "t3_fixture");
         assert_eq!(hit[0].comment_id.as_deref(), Some("t1_anchor"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
