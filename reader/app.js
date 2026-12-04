@@ -21,7 +21,7 @@
     mode: $('#diagnostic-mode'), demo: $('#demo-import'), fileButton: $('#file-import'), file: $('#json-file'),
     clear: $('#clear-cache'), toast: $('#toast'),
     browsePanel: $('#browse-panel'), readerPanel: $('#reader-panel'), libraryPanel: $('#library-panel'), tabs: [...document.querySelectorAll('[data-tab]')],
-    subreddits: $('#subreddit-list'), subredditEmpty: $('#subreddit-empty'), subredditOrder: $('#subreddit-order'),
+    subreddits: $('#subreddit-list'), subredditEmpty: $('#subreddit-empty'), subredditOrder: $('#subreddit-order'), publicHome: $('#public-home'),
     subredditGroupFilter: $('#subreddit-group-filter'),
     favoriteCurrent: $('#favorite-current'), currentSubreddit: $('#current-subreddit'),
     postSort: $('#post-sort'), topPeriod: $('#top-period'), sortContractNote: $('#sort-contract-note'),
@@ -2900,7 +2900,7 @@
     return name.toLowerCase();
   }
 
-  async function browseSubreddit(rawValue = ui.input.value, { authoritative = false } = {}) {
+  async function browseSubreddit(rawValue = ui.input.value, { authoritative = false, publicHome = false } = {}) {
     let subreddit;
     try { subreddit = normalizeSubreddit(rawValue); }
     catch (error) { setFeedback(explainError(error), true); ui.input.focus(); return; }
@@ -2908,7 +2908,7 @@
     const viewAtStart = scrollView;
     const searchDraftAtStart = ui.cacheSearch.value;
     const restoreInputFocus = [ui.input, ui.browse, ui.browseRefresh].includes(document.activeElement);
-    const requestedSort = preferences.postSort;
+    const requestedSort = publicHome ? 'hot' : preferences.postSort;
     const requestedPeriod = preferences.topPeriod;
     ui.input.value = `/r/${subreddit}`;
     cancelRedditSearch();
@@ -2948,7 +2948,7 @@
       redditSearch = null;
       pendingId = null;
       activeSubreddit = subreddit;
-      preferences.lastSubreddit = subreddit;
+      if (!publicHome) preferences.lastSubreddit = subreddit;
       installSourceListing(subreddit, result.threads);
       const pageInfo = result.listing_page;
       if (pageInfo && typeof pageInfo.exhausted === 'boolean') {
@@ -2959,7 +2959,7 @@
           stopReason: '', error: '', loading: false, request: 0, unrenderedIds: new Set(),
         });
       } else listingPaginationBySubreddit.delete(subreddit);
-      recordRecent(subreddit);
+      if (!publicHome) recordRecent(subreddit);
       const shouldShowListing = scrollView === viewAtStart;
       const targetScroll = scrollView === `browse:${subreddit}` ? window.scrollY : listingScroll;
       if (shouldShowListing) setTab('browse');
@@ -4032,6 +4032,7 @@
     });
     ui.fetchAllMedia.addEventListener('click', () => void fetchAllListedMedia());
     ui.newBrowseTab.addEventListener('click', openBrowseDraftTab);
+    ui.publicHome.addEventListener('click', () => void browseSubreddit('/r/popular', { publicHome: true }));
     $('.reader-tabs').addEventListener('keydown', (event) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const key = event.key.toLowerCase();

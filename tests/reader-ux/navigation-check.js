@@ -50,6 +50,23 @@ async (page) => {
   assert(Math.abs(await page.evaluate(() => window.scrollY) - 450) < 2, 'post lost its own reading position');
   await page.keyboard.press('Home');
   assert(await page.locator('#browse-panel').isVisible(), 'Home did not return to navigator');
+  // Public Home is the shared hot /r/popular listing, not an account-specific feed.
+  await page.locator('#post-sort').selectOption('new');
+  await page.locator('#public-home').click();
+  await page.waitForFunction(() => window.__ux.completedCommunities.includes('popular') && !document.querySelector('#browse-submit').disabled);
+  const popularCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
+  assert(popularCall.args.subreddit === 'popular' && popularCall.args.sort === 'hot', 'Home did not request public /r/popular hot');
+  assert(await page.locator('.thread-item').count() === 28 && await page.locator('.thread-item [data-subreddit]').count() > 0, 'Popular feed did not render posts');
+  assert(await page.evaluate(() => new Set(window.__ux.threads.map(thread => thread.subreddit)).size > 1), 'Popular fixture must include multiple communities');
+  await page.evaluate(() => { window.__ux.search.failCommunity = 'popular'; });
+  await page.locator('#public-home').click();
+  await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.includes('Could not fetch /r/popular'));
+  assert(await page.locator('.thread-item').count() === 28 && await page.getByTestId('retry-action').isVisible(), 'failed Home fetch removed rows or omitted Retry');
+  await page.evaluate(() => { window.__ux.search.failCommunity = null; });
+  await page.locator('#subreddit-input').fill('/r/soccer');
+  await page.locator('#browse-submit').click();
+  await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('soccer'));
+  assert(await page.locator('#post-sort').inputValue() === 'new', 'Home changed ordinary subreddit sort preference');
   await page.setViewportSize({width: 500, height: 800});
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'narrow layout overflows');
   await page.evaluate(() => window.scrollTo(0, 700));
