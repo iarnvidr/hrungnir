@@ -83,9 +83,8 @@ pub fn discovery_score(query: &str, title: &str) -> u32 {
 pub fn fts_expression(query: &str, words: &[&str]) -> String {
     if let Some((base, variants)) = parts(query) {
         let mut terms = base.iter().flat_map(|phrase| phrase.split_whitespace()).map(|word| format!("\"{word}\"")).collect::<Vec<_>>();
-        let variants = variants.iter().map(|variant| {
-            format!("({})", variant.split_whitespace().map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" AND "))
-        }).collect::<Vec<_>>().join(" OR ");
+        let variants = variants.iter().map(|variant| format!("\"{variant}\"")
+        ).collect::<Vec<_>>().join(" OR ");
         terms.push(format!("({variants})"));
         return terms.join(" AND ");
     }
