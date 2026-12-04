@@ -39,6 +39,39 @@ pub struct DesktopStore {
 }
 
 impl DesktopStore {
+    /// Read saved library summaries without opening the writable cache path.
+    pub fn library_list(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
+        let db = rusqlite::Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt = db.prepare("SELECT t.payload,s.id,s.kind,s.collection,s.keep_forever,s.saved_at FROM saved_items s JOIN threads t ON t.id=s.id ORDER BY s.saved_at DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit.min(500) as i64], |r| {
+            let payload: String = r.get(0)?;
+            let mut thread: Thread = serde_json::from_str(&payload).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
+            let cached_comments = thread.comments.len();
+            thread.body = thread.body.chars().take(2000).collect();
+            thread.comments.clear(); thread.missing.clear();
+            let mut item = serde_json::json!({"id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"collection":r.get::<_,String>(3)?,"keep_forever":r.get::<_,bool>(4)?,"saved_at":r.get::<_,i64>(5)?,"cached_comments":0,"thread":thread});
+            item["cached_comments"] = serde_json::json!(cached_comments);
+            Ok(item)
+        })?;
+        let mut items = Vec::new(); let mut bytes = 2usize;
+        for row in rows {
+            let item = row?; let size = serde_json::to_vec(&item)?.len() + usize::from(!items.is_empty());
+            if bytes.saturating_add(size) > 64 * 1024 { break; }
+            bytes += size; items.push(item);
+        }
+        Ok(items)
+    }
+
+    pub fn search_read_only(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let db = rusqlite::Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let words: Vec<_> = query.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
+        if words.is_empty() || words.len() > 12 || query.chars().count() > 256 { return Ok(Vec::new()); }
+        let expression = crate::search_query::fts_expression(query, &words);
+        let now = crate::diagnostics::now_ms() / 1000;
+        let mut stmt = db.prepare("SELECT t.id,json_extract(t.payload,'$.title'),json_extract(t.payload,'$.subreddit'),snippet(cached_search,-1,'','',' … ',24),cached_search.comment_id,t.captured_at FROM cached_search JOIN threads t ON t.id=cached_search.thread_id WHERE cached_search MATCH ?1 AND EXISTS(SELECT 1 FROM saved_items s WHERE s.id=t.id) AND (json_extract(t.payload,'$.source') NOT IN ('browser','proxy','linked','linked_bookmark') OR t.captured_at >= ?2-172800) ORDER BY bm25(cached_search),t.captured_at DESC LIMIT ?3")?;
+        Ok(stmt.query_map(rusqlite::params![expression, now, limit.min(100) as i64], |r| Ok(SearchHit { id:r.get(0)?, title:r.get(1)?, subreddit:r.get(2)?, snippet:r.get(3)?, comment_id:r.get(4)?, captured_at:r.get(5)? }))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
