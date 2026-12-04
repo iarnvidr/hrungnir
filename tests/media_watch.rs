@@ -100,6 +100,25 @@ fn separate_player_leases_and_exact_ttl_defer_removal() {
 }
 
 #[test]
+fn missing_derivative_poster_preserves_watch_and_expiry() {
+    let c = Cache::new(&["clip.mp4", "clip.mp4.poster.jpg"]);
+    std::fs::remove_file(c.root().join("t3_test/clip.mp4.poster.jpg")).unwrap();
+    let complete = c.report("clip.mp4", "one", &[[0., 95.]], false, 10);
+    assert_eq!(complete.fully_watched_at, Some(10));
+    assert!(sweep(c.root(), 86409).unwrap().is_empty());
+    assert_eq!(sweep(c.root(), 86410).unwrap(), ["t3_test"]);
+}
+
+#[test]
+fn missing_required_companion_still_rejects_watch_manifest() {
+    let c = Cache::new(&["clip.mp4", "sound.m4a", "clip.mp4.poster.jpg"]);
+    std::fs::remove_file(c.root().join("t3_test/sound.m4a")).unwrap();
+    assert!(c.report("clip.mp4", "one", &[[0., 100.]], false, 10).is_err());
+    assert!(sweep(c.root(), 100000).unwrap().is_empty());
+    assert!(c.root().join("t3_test").exists());
+}
+
+#[test]
 fn replacing_same_filename_invalidates_completion() {
     let c = Cache::new(&["clip.mp4"]);
     c.report("clip.mp4", "one", &[[0., 100.]], false, 10);
