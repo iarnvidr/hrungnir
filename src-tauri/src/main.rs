@@ -9,6 +9,8 @@ mod browser;
 mod web_links;
 mod connection_test;
 mod native_cli;
+#[cfg(unix)]
+mod local_api;
 #[cfg(debug_assertions)]
 mod native_probe;
 #[cfg(debug_assertions)]
@@ -1322,6 +1324,8 @@ fn main() {
                 reddit_offline::proxy::BrowserProxy::start_capture(&ca_directory),
             )?;
             app.manage(store.clone());
+            #[cfg(unix)]
+            local_api::start(directory.clone(), store.clone())?;
             app.manage(tauri::async_runtime::block_on(web_links::LinkStore::new(directory.clone()))?);
             let store_identifier = browser::webview_store_identifier(
                 &directory,
