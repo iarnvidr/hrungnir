@@ -65,8 +65,8 @@ mod tests {
         let mut cache = cache;
         cache.import(&thread, 1_000_000).unwrap();
         cache.save_item("t3_fixture", "post", "Fixture collection", true).unwrap();
-        let listed = list(root).unwrap();
-        let hit = search(root, "anchor phrase", 100).unwrap();
+        let listed = list(&root).unwrap();
+        let hit = search(&root, "anchor phrase", 100).unwrap();
         assert_eq!(listed.items[0]["id"], "t3_fixture");
         assert_eq!(listed.items[0]["collection"], "Fixture collection");
         assert_eq!(hit[0].id, "t3_fixture");
