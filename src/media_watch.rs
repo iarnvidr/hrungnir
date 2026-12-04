@@ -114,7 +114,11 @@ fn manifest(root: &Path, id: &str) -> Result<Manifest, String> {
         if !filename(name) || name == "complete.json" {
             return Err("Invalid media filename".into());
         }
-        regular(&dir.join(name), false)?;
+        let path = dir.join(name);
+        if name.ends_with(".poster.jpg") && std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        regular(&path, false)?;
     }
     Ok(manifest)
 }
