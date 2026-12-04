@@ -1,9 +1,13 @@
 //! Shared desktop operations. Every call uses the same disk-backed cache as the CLI.
 pub use crate::SearchHit;
 use crate::{Cache, Result, Thread};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 pub const IMPORT_LIMIT: usize = 4 * 1024 * 1024;
 pub const PAYLOAD_BUDGET: u64 = 10 * 1024 * 1024;
@@ -38,39 +42,159 @@ pub struct DesktopStore {
     path: PathBuf,
 }
 
-impl DesktopStore {
-    /// Read saved library summaries without opening the writable cache path.
-    pub fn library_list(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
-        let db = rusqlite::Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut stmt = db.prepare("SELECT t.payload,s.id,s.kind,s.collection,s.keep_forever,s.saved_at FROM saved_items s JOIN threads t ON t.id=s.id ORDER BY s.saved_at DESC LIMIT ?1")?;
-        let rows = stmt.query_map([limit.min(500) as i64], |r| {
-            let payload: String = r.get(0)?;
-            let mut thread: Thread = serde_json::from_str(&payload).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
-            let cached_comments = thread.comments.len();
-            thread.body = thread.body.chars().take(2000).collect();
-            thread.comments.clear(); thread.missing.clear();
-            let mut item = serde_json::json!({"id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"collection":r.get::<_,String>(3)?,"keep_forever":r.get::<_,bool>(4)?,"saved_at":r.get::<_,i64>(5)?,"cached_comments":0,"thread":thread});
-            item["cached_comments"] = serde_json::json!(cached_comments);
-            Ok(item)
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let time = deadline.saturating_duration_since(Instant::now());
+    if time.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "local API deadline"));
+    }
+    Ok(time)
+}
+
+fn bound_lock_wait(db: &Connection, deadline: Instant) -> Result<()> {
+    // SQLite's busy timeout is per lock wait, not per request, and interrupt
+    // doesn't wake its busy sleep. Keep waits short and refresh before each step.
+    db.busy_timeout(remaining(deadline)?.min(Duration::from_millis(100)))?;
+    Ok(())
+}
+
+fn with_query_deadline<T>(
+    db: &Connection,
+    deadline: Instant,
+    query: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    remaining(deadline)?;
+    let interrupt = db.get_interrupt_handle();
+    std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel::<()>();
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut delay = deadline.saturating_duration_since(Instant::now());
+            while let Err(RecvTimeoutError::Timeout) = wait.recv_timeout(delay) {
+                interrupt.interrupt();
+                // Interrupt is a no-op between SQLite calls. Retry in case a
+                // call started just as the first interrupt was delivered.
+                delay = Duration::from_millis(5);
+            }
         })?;
-        let mut items = Vec::new(); let mut bytes = 2usize;
-        for row in rows {
-            let item = row?; let size = serde_json::to_vec(&item)?.len() + usize::from(!items.is_empty());
-            if bytes.saturating_add(size) > 64 * 1024 { break; }
-            bytes += size; items.push(item);
-        }
-        Ok(items)
+        let result = query();
+        drop(done); // Also disconnected on unwind, before the scope joins.
+        let value = result?;
+        remaining(deadline)?;
+        Ok(value)
+    })
+}
+
+impl DesktopStore {
+    fn with_retained_cache<T>(
+        &self,
+        deadline: Instant,
+        query: impl FnOnce(&Connection, i64, u32) -> Result<T>,
+    ) -> Result<T> {
+        remaining(deadline)?;
+        let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        with_query_deadline(&db, deadline, || {
+            bound_lock_wait(&db, deadline)?;
+            // Deferred, read-only snapshot of both the settings and the rows.
+            let snapshot = db.unchecked_transaction()?;
+            bound_lock_wait(&snapshot, deadline)?;
+            let hours = crate::read_post_cache_hours(&snapshot)?;
+            let now = (crate::diagnostics::now_ms() / 1000) as i64;
+            query(&snapshot, now, hours)
+        })
     }
 
-    pub fn search_read_only(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let db = rusqlite::Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let words: Vec<_> = query.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
-        if words.is_empty() || words.len() > 12 || query.chars().count() > 256 { return Ok(Vec::new()); }
+    /// Read saved library summaries without opening the writable cache path.
+    /// `array_budget` is the maximum serialized size of the data array alone.
+    pub fn library_list(
+        &self,
+        limit: usize,
+        array_budget: usize,
+        deadline: Instant,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut bytes = b"[]".len();
+        if array_budget < bytes {
+            return Err("library array exceeds byte budget".into());
+        }
+        self.with_retained_cache(deadline, |db, now, hours| {
+            let expiry = crate::post_cache_expiry_predicate();
+            bound_lock_wait(db, deadline)?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT threads.payload,s.id,s.kind,s.collection,s.keep_forever,s.saved_at
+                 FROM saved_items s JOIN threads ON threads.id=s.id
+                 WHERE ({expiry}) IS NOT TRUE ORDER BY s.saved_at DESC,s.id LIMIT ?3"
+            ))?;
+            let mut rows = stmt.query(params![now, hours, limit.min(500) as i64])?;
+            let mut items = Vec::new();
+            loop {
+                bound_lock_wait(db, deadline)?;
+                let Some(row) = rows.next()? else { break };
+                let mut thread: Thread = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+                let cached_comments = thread.comments.len();
+                thread.body = thread.body.chars().take(2000).collect();
+                thread.comments.clear();
+                thread.missing.clear();
+                let item = serde_json::json!({
+                    "id": row.get::<_, String>(1)?, "kind": row.get::<_, String>(2)?,
+                    "collection": row.get::<_, String>(3)?, "keep_forever": row.get::<_, bool>(4)?,
+                    "saved_at": row.get::<_, i64>(5)?, "cached_comments": cached_comments,
+                    "thread": thread,
+                });
+                let size = serde_json::to_vec(&item)?.len() + usize::from(!items.is_empty());
+                if bytes.saturating_add(size) > array_budget {
+                    break;
+                }
+                bytes += size;
+                items.push(item);
+            }
+            Ok(items)
+        })
+    }
+
+    pub fn search_read_only(
+        &self,
+        query: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Vec<SearchHit>> {
+        remaining(deadline)?;
+        if query.chars().take(257).count() > 256 {
+            return Ok(Vec::new());
+        }
+        let words: Vec<_> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if words.is_empty() || words.len() > 12 {
+            return Ok(Vec::new());
+        }
         let expression = crate::search_query::fts_expression(query, &words);
-        let now = crate::diagnostics::now_ms() / 1000;
-        let mut stmt = db.prepare("SELECT t.id,json_extract(t.payload,'$.title'),json_extract(t.payload,'$.subreddit'),snippet(cached_search,-1,'','',' … ',24),cached_search.comment_id,t.captured_at FROM cached_search JOIN threads t ON t.id=cached_search.thread_id WHERE cached_search MATCH ?1 AND EXISTS(SELECT 1 FROM saved_items s WHERE s.id=t.id) AND (json_extract(t.payload,'$.source') NOT IN ('browser','proxy','linked','linked_bookmark') OR t.captured_at >= ?2-172800) ORDER BY bm25(cached_search),t.captured_at DESC LIMIT ?3")?;
-        let hits = stmt.query_map(rusqlite::params![expression, now, limit.min(100) as i64], |r| Ok(SearchHit { id:r.get(0)?, title:r.get(1)?, subreddit:r.get(2)?, snippet:r.get(3)?, comment_id:r.get(4)?, captured_at:r.get(5)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(hits)
+        self.with_retained_cache(deadline, |db, now, hours| {
+            let expiry = crate::post_cache_expiry_predicate();
+            bound_lock_wait(db, deadline)?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT threads.id,json_extract(threads.payload,'$.title'),
+                        json_extract(threads.payload,'$.subreddit'),
+                        snippet(cached_search,-1,'','',' … ',24),cached_search.comment_id,threads.captured_at
+                 FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
+                 JOIN saved_items s ON s.id=threads.id
+                 WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
+                 ORDER BY bm25(cached_search),threads.captured_at DESC LIMIT ?4"
+            ))?;
+            let mut rows = stmt.query(params![now, hours, expression, limit.min(100) as i64])?;
+            let mut hits = Vec::new();
+            loop {
+                bound_lock_wait(db, deadline)?;
+                let Some(row) = rows.next()? else { break };
+                hits.push(SearchHit {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    subreddit: row.get(2)?,
+                    snippet: row.get(3)?,
+                    comment_id: row.get(4)?,
+                    captured_at: row.get(5)?,
+                });
+            }
+            Ok(hits)
+        })
     }
 
     pub fn new(path: PathBuf) -> Self {
@@ -313,6 +437,112 @@ mod tests {
 
     fn temp_db() -> PathBuf {
         std::env::temp_dir().join(format!("hrungnir-desktop-{}.sqlite", std::process::id()))
+    }
+
+    struct ReadOnlyTestDir(PathBuf);
+
+    impl ReadOnlyTestDir {
+        fn new() -> Self {
+            let mut nonce = [0; 8];
+            getrandom::fill(&mut nonce).unwrap();
+            let dir = std::env::temp_dir()
+                .join(format!("hrungnir-read-only-{:016x}", u64::from_ne_bytes(nonce)));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ReadOnlyTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_only_queries_observe_retention_without_pruning() {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let mut cache = Cache::open(store.path()).unwrap();
+        cache.set_post_cache_hours(2).unwrap();
+        for (id, name, hours) in [("forever", "Forever", None), ("override", "Override", Some(100)), ("short", "Short", Some(1))] {
+            cache.put_group(&crate::organization::SubredditGroup {
+                id: id.into(), name: name.into(), subreddits: vec![name.into()],
+                post_cache_hours: hours, watched_media_hours: None,
+            }).unwrap();
+        }
+        let now = (crate::diagnostics::now_ms() / 1000) as i64;
+        let cases = [
+            ("expired", "Default", Some("proxy"), 3 * 60, false, false),
+            ("recent", "Default", Some("browser"), 0, false, true),
+            ("kept", "Default", Some("linked"), 72 * 60, true, true),
+            ("forever", "Forever", Some("browser"), 72 * 60, false, true),
+            ("override", "Override", Some("proxy"), 72 * 60, false, true),
+            ("short", "Short", Some("linked_bookmark"), 90, false, false),
+            ("fixture", "Default", None, 72 * 60, false, true),
+        ];
+        let mut expected = Vec::new();
+        for (suffix, subreddit, source, age_minutes, keep, retained) in cases {
+            let id = format!("t3_{suffix}");
+            let thread: Thread = serde_json::from_value(serde_json::json!({
+                "id": id, "subreddit": subreddit, "source": source,
+                "title": "retentionneedle", "body": "", "captured_at": now - age_minutes * 60,
+                "comments": [], "missing": [],
+            })).unwrap();
+            cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+            cache.save_item(&id, "post", "Test", keep).unwrap();
+            if retained {
+                expected.push(id);
+            }
+        }
+        expected.sort_unstable();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut listed: Vec<_> = store.library_list(100, 64 * 1024, deadline).unwrap()
+            .into_iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect();
+        let mut found: Vec<_> = store.search_read_only("retentionneedle", 100, deadline).unwrap()
+            .into_iter().map(|hit| hit.id).collect();
+        listed.sort_unstable();
+        found.sort_unstable();
+        assert_eq!(listed, expected);
+        assert_eq!(found, expected);
+        assert_eq!(cache.saved_items().unwrap().len(), cases.len());
+        assert_eq!(cache.list().unwrap().len(), cases.len());
+        assert_eq!(cache.expire_post_cache(now).unwrap(), 2);
+        let mut actually_retained = cache.list().unwrap();
+        actually_retained.sort_unstable();
+        assert_eq!(actually_retained, expected);
+    }
+
+    #[test]
+    fn sqlite_lock_wait_respects_request_deadline() {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        drop(Cache::open(store.path()).unwrap());
+        let writer = Connection::open(store.path()).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(75);
+        assert!(store.library_list(100, 64 * 1024, deadline).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(store.search_read_only("needle", 10, start).is_err());
+        assert!(store.library_list(10, 64 * 1024, Instant::now() + Duration::from_secs(5)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deadline_interrupts_running_sqlite_work() {
+        let db = Connection::open_in_memory().unwrap();
+        let start = Instant::now();
+        let error = with_query_deadline(&db, start + Duration::from_millis(250), || {
+            let sum: i64 = db.query_row(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<1000000000)
+                 SELECT sum(i) FROM n",
+                [], |row| row.get(0),
+            )?;
+            Ok(sum)
+        }).unwrap_err();
+        let sqlite = error.downcast_ref::<rusqlite::Error>().unwrap();
+        assert_eq!(sqlite.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
