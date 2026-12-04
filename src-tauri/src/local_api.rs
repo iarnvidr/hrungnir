@@ -23,7 +23,9 @@ mod socket {
     fn socket_path(root: &Path) -> std::io::Result<PathBuf> {
         let canonical = root.canonicalize()?;
         let key = format!("{:x}", sha2::Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
-        Ok(PathBuf::from(format!("/tmp/hrungnir-{}/{}.sock", unsafe { libc::geteuid() }, &key[..24])))
+        // The data root is created and owned by this process, so its uid identifies our user without libc.
+        let uid = fs::metadata(root)?.uid();
+        Ok(PathBuf::from(format!("/tmp/hrungnir-{}/{}.sock", uid, &key[..24])))
     }
     fn serve(mut stream: UnixStream, store: &reddit_offline::desktop::DesktopStore) {
         if stream.set_read_timeout(Some(Duration::from_secs(5))).is_err() || stream.set_write_timeout(Some(Duration::from_secs(5))).is_err() { return; }
@@ -52,10 +54,12 @@ mod socket {
             Err(e) => return Err(e),
         }
         let metadata = fs::symlink_metadata(dir)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } { return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe local API directory")); }
+        // Compare against the app-owned data root, rather than relying on libc's effective-uid API.
+        let owner_uid = fs::metadata(&root)?.uid();
+        if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != owner_uid { return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe local API directory")); }
         if fs::symlink_metadata(dir)?.mode() & 0o777 != 0o700 { return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unsafe local API permissions")); }
         if let Ok(entry) = fs::symlink_metadata(&path) {
-            if !entry.file_type().is_socket() || entry.uid() != unsafe { libc::geteuid() } { return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "local API entry is in use")); }
+            if !entry.file_type().is_socket() || entry.uid() != owner_uid { return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "local API entry is in use")); }
             return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "local API entry exists; refusing to remove it"));
         }
         let listener = UnixListener::bind(&path)?; fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -75,6 +79,7 @@ mod tests {
  use super::*; use serde_json::json;
  fn store() -> reddit_offline::desktop::DesktopStore { reddit_offline::desktop::DesktopStore::new(std::env::temp_dir().join("local-api-test/cache.sqlite")) }
  #[test] fn ping_round_trip_handler() { assert_eq!(handle(&json!({"v":1,"op":"ping"}), &store())["data"]["pong"], true); }
+ #[cfg(unix)] #[test] fn socket_path_uses_data_root_owner_uid() { use std::os::unix::fs::MetadataExt; let root=std::env::temp_dir(); let path=socket::socket_path(&root).unwrap(); assert!(path.starts_with(format!("/tmp/hrungnir-{}", std::fs::metadata(root).unwrap().uid()))); }
  #[test] fn oversized_request_rejected() { let (mut client, server)=std::os::unix::net::UnixStream::pair().unwrap(); let store=store(); let worker=std::thread::spawn(move || socket::serve(server,&store)); client.write_all(&vec![b'x';MAX_LINE+1]).unwrap(); client.shutdown(std::net::Shutdown::Write).unwrap(); let mut response=String::new(); client.read_to_string(&mut response).unwrap(); worker.join().unwrap(); assert!(response.contains("request too large")); }
  #[test] fn unknown_operation_rejected() { assert_eq!(handle(&json!({"v":1,"op":"other"}), &store())["ok"], false); }
 }
