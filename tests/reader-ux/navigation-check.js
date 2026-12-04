@@ -62,6 +62,10 @@ async (page) => {
   assert(await page.evaluate(() => new Set(Array.from(document.querySelectorAll('.thread-item .thread-subreddit'), node => node.textContent.trim())).size > 1), 'Popular feed did not render posts from multiple communities');
   await page.evaluate(() => { window.__ux.search.failCommunity = 'popular'; });
   await fetch('soccer');
+  const baseline = await page.evaluate(() => {
+    const saved = JSON.parse(localStorage.getItem('offline-reader.preferences.v1') || '{}');
+    return { recent: saved.recent, lastSubreddit: saved.lastSubreddit };
+  });
   await page.locator('#public-home').click();
   await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.includes('Could not fetch /r/popular'));
   assert(await page.locator('.thread-item').count() === 28 && await page.locator('[data-testid="retry-action"]').isVisible(), 'failed Home fetch removed rows or omitted Retry');
@@ -71,7 +75,7 @@ async (page) => {
   const retryCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(retryCall.args.subreddit === 'popular' && retryCall.args.sort === 'hot', 'Retry did not preserve Home request mode');
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('offline-reader.preferences.v1') || '{}'));
-  assert(!saved.recent?.includes('popular') && (saved.lastSubreddit || 'soccer') === 'space', 'Home changed saved recent communities or last subreddit');
+  assert(JSON.stringify(saved.recent) === JSON.stringify(baseline.recent) && saved.lastSubreddit === baseline.lastSubreddit, 'Home changed saved recent communities or last subreddit');
   await page.locator('#subreddit-input').fill('/r/soccer');
   await page.locator('#browse-submit').click();
   await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('soccer'));
