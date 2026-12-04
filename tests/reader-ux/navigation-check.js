@@ -57,7 +57,8 @@ async (page) => {
   const popularCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(popularCall.args.subreddit === 'popular' && popularCall.args.sort === 'hot', 'Home did not request public /r/popular hot');
   assert(await page.locator('.thread-item').count() === 28 && await page.locator('.thread-item [data-subreddit]').count() > 0, 'Popular feed did not render posts');
-  assert(await page.evaluate(() => new Set(window.__ux.threads.map(thread => thread.subreddit)).size > 1), 'Popular fixture must include multiple communities');
+  assert(await page.evaluate(() => new Set(window.__ux.popularThreads.map(thread => thread.subreddit)).size > 1), 'Popular fixture must include multiple communities');
+  assert(await page.evaluate(() => new Set(Array.from(document.querySelectorAll('.thread-item [data-subreddit]'), node => node.dataset.subreddit)).size > 1), 'Popular feed did not render posts from multiple communities');
   await page.evaluate(() => { window.__ux.search.failCommunity = 'popular'; });
   await page.locator('#public-home').click();
   await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.includes('Could not fetch /r/popular'));
