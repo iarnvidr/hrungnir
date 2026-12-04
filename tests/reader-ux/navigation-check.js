@@ -53,7 +53,7 @@ async (page) => {
   // Public Home is the shared hot /r/popular listing, not an account-specific feed.
   await page.locator('#post-sort').selectOption('new');
   await page.locator('#public-home').click();
-  await page.waitForFunction(() => window.__ux.completedCommunities.includes('popular') && !document.querySelector('#browse-submit').disabled);
+  await page.waitForFunction(() => window.__ux.completedCommunities.includes('popular') && !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('popular'));
   const popularCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(popularCall.args.subreddit === 'popular' && popularCall.args.sort === 'hot', 'Home did not request public /r/popular hot');
   assert(await page.locator('.thread-item').count() === 28 && await page.locator('.thread-item [data-subreddit]').count() > 0, 'Popular feed did not render posts');
