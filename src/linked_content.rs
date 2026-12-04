@@ -283,6 +283,7 @@ pub fn extract_article(html: &str, base: &Url) -> Result<Article, String> {
                 .into(),
         );
     }
+    let mut seen_images = std::collections::HashSet::new();
     let images = root
         .select(&Selector::parse("img").unwrap())
         .filter_map(|el| {
@@ -291,8 +292,9 @@ pub fn extract_article(html: &str, base: &Url) -> Result<Article, String> {
                 .or_else(|| el.value().attr("src"))
         })
         .filter_map(|src| base.join(src).ok())
-        .filter(|url| public_url(url.as_str()).is_ok())
-        .map(String::from)
+        .filter_map(|url| public_url(url.as_str()).ok())
+        .map(|url| url.to_string())
+        .filter(|url| seen_images.insert(url.clone()))
         .take(6)
         .collect();
     Ok(Article {
