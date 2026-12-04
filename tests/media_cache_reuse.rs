@@ -96,7 +96,7 @@ fn library_summary_does_not_refresh_media_lru() {
     let before = std::fs::metadata(&directory).unwrap().modified().unwrap();
 
     let mut cache = Cache::open(store.0.join("cache.sqlite")).unwrap();
-    cache.import(&value, 1).unwrap();
+    cache.import(&value, 1024 * 1024).unwrap();
     cache.save_item(&value.id, "post", "Saved", true).unwrap();
     drop(cache);
 
