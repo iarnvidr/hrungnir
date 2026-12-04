@@ -154,6 +154,7 @@ fn validate_media(base: &Path, m: &Manifest) -> Result<()> {
             .ok_or("missing media thread")?;
         if complete.sources.is_empty() && complete.files.is_empty() {
             if thread.source.as_deref() != Some("linked")
+                && thread.media_urls.is_empty()
                 && crate::media::sources(thread).is_empty()
             {
                 continue;

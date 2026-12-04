@@ -343,6 +343,40 @@ fn image_thread_rejects_empty_completion_on_export_and_import() {
     assert!(!target.join("media").exists());
 }
 #[test]
+fn filtered_media_url_rejects_empty_completion_on_export_and_import() {
+    let temp = Temp::new();
+    let root = temp.0.join("source");
+    fs::create_dir(&root).unwrap();
+    let mut cache = Cache::open(root.join("cache.sqlite")).unwrap();
+    let mut t = fixture();
+    t.id = "t3_filteredmedia".into();
+    t.comments.clear();
+    t.missing.clear();
+    t.media_urls = vec!["not a valid media URL".into()];
+    t.link_url = None;
+    t.source = Some("proxy".into());
+    cache.import(&t, 1024 * 1024).unwrap();
+    cache.save_item(&t.id, "image", "Library", true).unwrap();
+    let dir = root.join("media").join(&t.id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("complete.json"), br#"{"sources":[],"files":[]}"#).unwrap();
+    assert!(library_bundle::export(&root, &temp.0.join("no-export.zip")).is_err());
+    let manifest = serde_json::to_vec(&serde_json::json!({"schema":1,"groups":[],
+        "items":[{"id":t.id,"kind":"image","collection":"Library","keep_forever":true,"saved_at":100}],
+        "threads":[t],"media":{(t.id.clone()):["complete.json"]}})).unwrap();
+    let archive = temp.0.join("invalid-filtered-empty.zip");
+    let mut zip = ZipWriter::new(fs::File::create(&archive).unwrap());
+    for (name, bytes) in [("manifest.json".to_owned(), manifest), (format!("media/{}/complete.json", t.id), br#"{"sources":[],"files":[]}"#.to_vec())] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let target = temp.0.join("target-filtered");
+    assert!(library_bundle::import(&target, &archive).is_err());
+    assert!(!target.join("cache.sqlite").exists());
+    assert!(!target.join("media").exists());
+}
+#[test]
 fn export_never_overwrites_existing_files_or_managed_application_paths() {
     let temp = Temp::new();
     let root = temp.0.join("data");
