@@ -53,12 +53,12 @@ async (page) => {
   // Public Home is the shared hot /r/popular listing, not an account-specific feed.
   await page.locator('#post-sort').selectOption('new');
   await page.locator('#public-home').click();
-  await page.waitForFunction(() => window.__ux.completedCommunities.includes('popular') && !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('popular'));
+  await page.waitForFunction(() => window.__ux.search.completedCommunities.includes('popular') && !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('popular'));
   const popularCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(popularCall.args.subreddit === 'popular' && popularCall.args.sort === 'hot', 'Home did not request public /r/popular hot');
-  assert(await page.locator('.thread-item').count() === 28 && await page.locator('.thread-item [data-subreddit]').count() > 0, 'Popular feed did not render posts');
+  assert(await page.locator('.thread-item').count() === 28 && await page.locator('.thread-item .thread-subreddit').count() > 0, 'Popular feed did not render posts');
   assert(await page.evaluate(() => new Set(window.__ux.popularThreads.map(thread => thread.subreddit)).size > 1), 'Popular fixture must include multiple communities');
-  assert(await page.evaluate(() => new Set(Array.from(document.querySelectorAll('.thread-item [data-subreddit]'), node => node.dataset.subreddit)).size > 1), 'Popular feed did not render posts from multiple communities');
+  assert(await page.evaluate(() => new Set(Array.from(document.querySelectorAll('.thread-item .thread-subreddit'), node => node.textContent.trim())).size > 1), 'Popular feed did not render posts from multiple communities');
   await page.evaluate(() => { window.__ux.search.failCommunity = 'popular'; });
   await page.locator('#public-home').click();
   await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.includes('Could not fetch /r/popular'));
