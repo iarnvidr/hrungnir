@@ -62,7 +62,7 @@ async (page) => {
   await page.evaluate(() => { window.__ux.search.failCommunity = 'popular'; });
   await page.locator('#public-home').click();
   await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.includes('Could not fetch /r/popular'));
-  assert(await page.locator('.thread-item').count() === 28 && await page.getByTestId('retry-action').isVisible(), 'failed Home fetch removed rows or omitted Retry');
+  assert(await page.locator('.thread-item').count() === 28 && await page.locator('[data-testid="retry-action"]').isVisible(), 'failed Home fetch removed rows or omitted Retry');
   await page.evaluate(() => { window.__ux.search.failCommunity = null; });
   await page.locator('#subreddit-input').fill('/r/soccer');
   await page.locator('#browse-submit').click();
