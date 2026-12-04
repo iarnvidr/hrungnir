@@ -70,8 +70,8 @@ async (page) => {
   await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('popular'));
   const retryCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(retryCall.args.subreddit === 'popular' && retryCall.args.sort === 'hot', 'Retry did not preserve Home request mode');
-  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('reader.preferences')));
-  assert(!saved.recents?.includes('popular') && saved.lastSubreddit === 'space', 'Home changed saved recents or last subreddit');
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('offline-reader.preferences.v1') || '{}'));
+  assert(!saved.recent?.includes('popular') && (saved.lastSubreddit || 'soccer') === 'space', 'Home changed saved recent communities or last subreddit');
   await page.locator('#subreddit-input').fill('/r/soccer');
   await page.locator('#browse-submit').click();
   await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('soccer'));
