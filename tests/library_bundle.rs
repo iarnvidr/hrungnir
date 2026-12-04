@@ -286,9 +286,12 @@ fn text_only_marker_and_image_roundtrip() {
     text.media_urls.clear();
     text.link_url = None;
     text.source = None;
-    let mut image = text.clone();
+    let mut image = fixture();
     image.id = "t3_image".into();
+    image.comments.clear();
+    image.missing.clear();
     image.media_urls = vec!["https://i.redd.it/synthetic.jpg".into()];
+    image.link_url = None;
     image.source = Some("proxy".into());
     for thread in [&text, &image] {
         cache.import(thread, 1024 * 1024).unwrap();
