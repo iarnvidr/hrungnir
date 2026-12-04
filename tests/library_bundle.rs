@@ -274,6 +274,75 @@ fn linked_article_without_images_roundtrips() {
         .is_file());
 }
 #[test]
+fn text_only_marker_and_image_roundtrip() {
+    let temp = Temp::new();
+    let root = temp.0.join("source");
+    fs::create_dir(&root).unwrap();
+    let mut cache = Cache::open(root.join("cache.sqlite")).unwrap();
+    let mut text = fixture();
+    text.id = "t3_textonly".into();
+    text.comments.clear();
+    text.missing.clear();
+    text.media_urls.clear();
+    text.link_url = None;
+    text.source = None;
+    let mut image = text.clone();
+    image.id = "t3_image".into();
+    image.media_urls = vec!["https://i.redd.it/synthetic.jpg".into()];
+    image.source = Some("proxy".into());
+    for thread in [&text, &image] {
+        cache.import(thread, 1024 * 1024).unwrap();
+        cache.save_item(&thread.id, "post", "Library", true).unwrap();
+    }
+    let text_dir = root.join("media").join(&text.id);
+    fs::create_dir_all(&text_dir).unwrap();
+    fs::write(text_dir.join("complete.json"), br#"{"sources":[],"files":[]}"#).unwrap();
+    let image_dir = root.join("media").join(&image.id);
+    fs::create_dir_all(&image_dir).unwrap();
+    fs::write(image_dir.join("image.jpg"), b"image bytes").unwrap();
+    fs::write(image_dir.join("complete.json"), serde_json::to_vec(&serde_json::json!({"sources":image.media_urls,"files":["image.jpg"]})).unwrap()).unwrap();
+    let archive = temp.0.join("mixed.zip");
+    library_bundle::export(&root, &archive).unwrap();
+    let target = temp.0.join("restored");
+    library_bundle::import(&target, &archive).unwrap();
+    assert!(target.join("media").join(&text.id).join("complete.json").is_file());
+    assert_eq!(fs::read(target.join("media").join(&image.id).join("image.jpg")).unwrap(), b"image bytes");
+}
+#[test]
+fn image_thread_rejects_empty_completion_on_export_and_import() {
+    let temp = Temp::new();
+    let root = temp.0.join("source");
+    fs::create_dir(&root).unwrap();
+    let mut cache = Cache::open(root.join("cache.sqlite")).unwrap();
+    let mut t = fixture();
+    t.id = "t3_emptyimage".into();
+    t.comments.clear();
+    t.missing.clear();
+    t.media_urls = vec!["https://i.redd.it/synthetic.jpg".into()];
+    t.link_url = None;
+    t.source = Some("proxy".into());
+    cache.import(&t, 1024 * 1024).unwrap();
+    cache.save_item(&t.id, "image", "Library", true).unwrap();
+    let dir = root.join("media").join(&t.id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("complete.json"), br#"{"sources":[],"files":[]}"#).unwrap();
+    assert!(library_bundle::export(&root, &temp.0.join("no-export.zip")).is_err());
+    let manifest = serde_json::to_vec(&serde_json::json!({"schema":1,"groups":[],
+        "items":[{"id":t.id,"kind":"image","collection":"Library","keep_forever":true,"saved_at":100}],
+        "threads":[t],"media":{(t.id.clone()):["complete.json"]}})).unwrap();
+    let archive = temp.0.join("invalid-empty.zip");
+    let mut zip = ZipWriter::new(fs::File::create(&archive).unwrap());
+    for (name, bytes) in [("manifest.json".to_owned(), manifest), (format!("media/{}/complete.json", t.id), br#"{"sources":[],"files":[]}"#.to_vec())] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let target = temp.0.join("target");
+    assert!(library_bundle::import(&target, &archive).is_err());
+    assert!(!target.join("cache.sqlite").exists());
+    assert!(!target.join("media").exists());
+}
+#[test]
 fn export_never_overwrites_existing_files_or_managed_application_paths() {
     let temp = Temp::new();
     let root = temp.0.join("data");

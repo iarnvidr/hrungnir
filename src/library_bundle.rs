@@ -144,7 +144,6 @@ fn validate_media(base: &Path, m: &Manifest) -> Result<()> {
             .collect();
         if complete.files.len() != expected.len()
             || complete.files.iter().cloned().collect::<HashSet<_>>() != expected
-            || complete.sources.is_empty()
         {
             return Err("inconsistent completed media manifest".into());
         }
@@ -153,6 +152,17 @@ fn validate_media(base: &Path, m: &Manifest) -> Result<()> {
             .iter()
             .find(|t| &t.id == id)
             .ok_or("missing media thread")?;
+        if complete.sources.is_empty() && complete.files.is_empty() {
+            if thread.source.as_deref() != Some("linked")
+                && crate::media::sources(thread).is_empty()
+            {
+                continue;
+            }
+            return Err("inconsistent completed media manifest".into());
+        }
+        if complete.sources.is_empty() {
+            return Err("inconsistent completed media manifest".into());
+        }
         let matches = if thread.source.as_deref() == Some("linked") {
             thread
                 .link_url
