@@ -52,7 +52,8 @@ async (page) => {
   assert(await page.locator('#browse-panel').isVisible(), 'Home did not return to navigator');
   // Public Home is the shared hot /r/popular listing, not an account-specific feed.
   await page.locator('#post-sort').selectOption('new');
-  await page.locator('#public-home').click();
+  await page.locator('#public-home').focus();
+  await page.keyboard.press('Enter');
   await page.waitForFunction(() => window.__ux.search.completedCommunities.includes('popular') && !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('popular'));
   const popularCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(popularCall.args.subreddit === 'popular' && popularCall.args.sort === 'hot', 'Home did not request public /r/popular hot');
@@ -60,13 +61,22 @@ async (page) => {
   assert(await page.evaluate(() => new Set(window.__ux.popularThreads.map(thread => thread.subreddit)).size > 1), 'Popular fixture must include multiple communities');
   assert(await page.evaluate(() => new Set(Array.from(document.querySelectorAll('.thread-item .thread-subreddit'), node => node.textContent.trim())).size > 1), 'Popular feed did not render posts from multiple communities');
   await page.evaluate(() => { window.__ux.search.failCommunity = 'popular'; });
+  await fetch('soccer');
   await page.locator('#public-home').click();
   await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.includes('Could not fetch /r/popular'));
   assert(await page.locator('.thread-item').count() === 28 && await page.locator('[data-testid="retry-action"]').isVisible(), 'failed Home fetch removed rows or omitted Retry');
   await page.evaluate(() => { window.__ux.search.failCommunity = null; });
+  await page.locator('[data-testid="retry-action"]').click();
+  await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('popular'));
+  const retryCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
+  assert(retryCall.args.subreddit === 'popular' && retryCall.args.sort === 'hot', 'Retry did not preserve Home request mode');
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('reader.preferences')));
+  assert(!saved.recents?.includes('popular') && saved.lastSubreddit === 'space', 'Home changed saved recents or last subreddit');
   await page.locator('#subreddit-input').fill('/r/soccer');
   await page.locator('#browse-submit').click();
   await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('soccer'));
+  const ordinaryCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
+  assert(ordinaryCall.args.sort === 'new', 'ordinary fetch did not retain saved sort');
   assert(await page.locator('#post-sort').inputValue() === 'new', 'Home changed ordinary subreddit sort preference');
   await page.setViewportSize({width: 500, height: 800});
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'narrow layout overflows');
