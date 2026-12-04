@@ -77,8 +77,7 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
     let value = match strings.as_slice() {
         ["library", "list"] => crate::library::state(&root)?,
         ["library", "search", query] => {
-            cache.expire_post_cache((crate::diagnostics::now_ms() / 1000) as i64)?;
-            serde_json::to_value(cache.search_library(query, 100)?)?
+            serde_json::to_value(crate::library::search(&root, query, 100)?)?
         }
         ["library", "save", id] | ["library", "save", id, _] => {
             let collection = strings.get(3).copied().unwrap_or("Library");
