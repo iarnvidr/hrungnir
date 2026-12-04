@@ -1325,7 +1325,7 @@ fn main() {
             )?;
             app.manage(store.clone());
             #[cfg(unix)]
-            local_api::start(directory.clone(), store.clone())?;
+            if let Err(error) = local_api::start(directory.clone(), store.clone()) { eprintln!("Hrungnir local API unavailable: {error}"); }
             app.manage(tauri::async_runtime::block_on(web_links::LinkStore::new(directory.clone()))?);
             let store_identifier = browser::webview_store_identifier(
                 &directory,
