@@ -69,7 +69,8 @@ impl DesktopStore {
         let expression = crate::search_query::fts_expression(query, &words);
         let now = crate::diagnostics::now_ms() / 1000;
         let mut stmt = db.prepare("SELECT t.id,json_extract(t.payload,'$.title'),json_extract(t.payload,'$.subreddit'),snippet(cached_search,-1,'','',' … ',24),cached_search.comment_id,t.captured_at FROM cached_search JOIN threads t ON t.id=cached_search.thread_id WHERE cached_search MATCH ?1 AND EXISTS(SELECT 1 FROM saved_items s WHERE s.id=t.id) AND (json_extract(t.payload,'$.source') NOT IN ('browser','proxy','linked','linked_bookmark') OR t.captured_at >= ?2-172800) ORDER BY bm25(cached_search),t.captured_at DESC LIMIT ?3")?;
-        Ok(stmt.query_map(rusqlite::params![expression, now, limit.min(100) as i64], |r| Ok(SearchHit { id:r.get(0)?, title:r.get(1)?, subreddit:r.get(2)?, snippet:r.get(3)?, comment_id:r.get(4)?, captured_at:r.get(5)? }))?.collect::<rusqlite::Result<_>>()?)
+        let hits = stmt.query_map(rusqlite::params![expression, now, limit.min(100) as i64], |r| Ok(SearchHit { id:r.get(0)?, title:r.get(1)?, subreddit:r.get(2)?, snippet:r.get(3)?, comment_id:r.get(4)?, captured_at:r.get(5)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(hits)
     }
 
     pub fn new(path: PathBuf) -> Self {
