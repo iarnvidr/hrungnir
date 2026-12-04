@@ -23,13 +23,17 @@ Get the app ZIP and its SHA-256 file from the [latest release](https://github.co
 1. Download both files into the same folder. Verify the ZIP before extracting it:
 
    ```sh
-   shasum -a 256 -c Hrungnir-0.6.8-macos-arm64.zip.sha256
+   shasum -a 256 -c Hrungnir-0.6.15-macos-arm64.zip.sha256
    ```
 
    The result should end in `OK`.
 2. Extract the ZIP and move **Hrungnir.app** to Applications.
-3. Open the app. Builds are ad-hoc signed and are **not notarized**; macOS may
-   require approval in **System Settings → Privacy & Security**.
+3. Open the app. The release archive is ad-hoc signed (not Developer ID signed)
+   and is **not notarized**. Ad-hoc signing identifies the bundle for integrity;
+   it does not satisfy Gatekeeper's notarization assessment. macOS may require
+   approval in **System Settings → Privacy & Security**. This approval is distinct
+   from the updater's cryptographic signature, which verifies update packages and
+   does not notarize the app.
 
 The app includes yt-dlp and an LGPL-only FFmpeg build with dav1d; no separate
 media-tool installation is needed. Intel Macs and Windows are not supported by
