@@ -16,7 +16,7 @@ pub fn list(root: &Path) -> Result<LibraryState> {
     for item in cache.saved_items()? {
         let Some(mut thread) = cache.read(&item.id)? else { continue };
         let media = crate::linked_content::cached_assets(&root.join("media"), &thread)
-            .or_else(|| crate::media::cached_assets(&root.join("media"), &thread))
+            .or_else(|| crate::media::cached_assets_no_touch(&root.join("media"), &thread))
             .unwrap_or_default();
         let mut value = serde_json::to_value(item)?;
         value["cached_comments"] = serde_json::json!(thread.comments.len());

@@ -21,6 +21,34 @@ fn episode_search_matches_equivalent_downloaded_titles_and_keeps_other_terms() {
 }
 
 #[test]
+fn episode_search_requires_contiguous_episode_spelling() {
+    let store = Store::new();
+    let mut cache = store.cache();
+    for (id, title) in [
+        ("t3_compact", "Gangs of London S02E08"),
+        ("t3_contiguous", "Gangs of London Season 2 Episode 8"),
+        ("t3_reversed", "Gangs of London Episode 8 Season 2"),
+        ("t3_separated", "Gangs of London Season 2 bonus Episode 8"),
+    ] {
+        let post = thread(id, title, "");
+        cache.import(&post, 1_000_000).unwrap();
+        cache.save_item(id, "post", "Episode", false).unwrap();
+    }
+
+    for query in ["gangs of london s02e08", "gangs of london season 2 episode 8"] {
+        let downloaded = cache.search(query, None, 50).unwrap();
+        assert_eq!(downloaded.len(), 2, "{query}");
+        assert!(downloaded.iter().any(|hit| hit.id == "t3_compact"));
+        assert!(downloaded.iter().any(|hit| hit.id == "t3_contiguous"));
+
+        let saved = cache.search_library(query, 50).unwrap();
+        assert_eq!(saved.len(), 2, "{query}");
+        assert!(saved.iter().any(|hit| hit.id == "t3_compact"));
+        assert!(saved.iter().any(|hit| hit.id == "t3_contiguous"));
+    }
+}
+
+#[test]
 fn library_search_matches_full_body_and_comments_beyond_summary_limits() {
     let s = Store::new();
     let mut cache = s.cache();

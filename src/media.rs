@@ -599,6 +599,14 @@ pub async fn ensure_posters(root: &Path, tools: &Path, id: &str) -> Result<(), S
 }
 
 pub fn cached_assets(root: &Path, thread: &Thread) -> Option<Vec<MediaAsset>> {
+    cached_assets_inner(root, thread, true)
+}
+
+pub(crate) fn cached_assets_no_touch(root: &Path, thread: &Thread) -> Option<Vec<MediaAsset>> {
+    cached_assets_inner(root, thread, false)
+}
+
+fn cached_assets_inner(root: &Path, thread: &Thread, touch: bool) -> Option<Vec<MediaAsset>> {
     if !thread.id.starts_with("t3_")
         || thread.id.len() > 128
         || !thread
@@ -610,7 +618,7 @@ pub fn cached_assets(root: &Path, thread: &Thread) -> Option<Vec<MediaAsset>> {
     }
     let directory = root.join(&thread.id);
     let result = cached(&directory, &sources(thread));
-    if result.is_some() {
+    if touch && result.is_some() {
         touch_access(&directory);
     }
     result
