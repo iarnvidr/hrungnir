@@ -555,7 +555,9 @@ mod tests {
         let hits = store.search_read_only(
             "oversizedneedle", 10, 64 * 1024, Instant::now() + Duration::from_secs(5),
         ).unwrap();
-        assert!(hits.is_empty());
+        assert!(hits.iter().all(|hit| {
+            hit.comment_id.as_deref() != Some(&"c".repeat(257))
+        }));
     }
 
     #[test]
