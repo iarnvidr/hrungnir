@@ -179,7 +179,8 @@ impl DesktopStore {
                  FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
                  JOIN saved_items s ON s.id=threads.id
                  WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
-                   AND length(CAST(cached_search.comment_id AS BLOB)) <= 256
+                   AND (cached_search.comment_id IS NULL
+                        OR length(CAST(cached_search.comment_id AS BLOB)) <= 256)
                  ORDER BY bm25(cached_search) LIMIT ?4"
             ))?;
             let hit_limit = limit.min(100);
