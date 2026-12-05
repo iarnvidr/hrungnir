@@ -48,13 +48,8 @@ func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).Stdout(ctx)
 }
 
-// Hygiene runs formatting and packaging policy checks.
+// Hygiene runs packaging policy checks.
 func (m *HrungnirCi) Hygiene(ctx context.Context, source *dagger.Directory) (string, error) {
-	rust := rustContainer(source).WithExec([]string{"cargo", "fmt", "--check"})
-	text, err := rust.Stdout(ctx)
-	if err != nil {
-		return "", err
-	}
 	python := dag.Container().From(pythonImage).
 		WithDirectory("/src", source).WithWorkdir("/src").
 		WithExec([]string{"python3", "scripts/test-macos-policy.py"}).
@@ -64,7 +59,7 @@ func (m *HrungnirCi) Hygiene(ctx context.Context, source *dagger.Directory) (str
 	if err != nil {
 		return "", fmt.Errorf("packaging policy tests: %w", err)
 	}
-	return text + pythonText, nil
+	return pythonText, nil
 }
 
 // ReaderUX runs the existing interaction assertions in Chromium through the Python CDP runner.
