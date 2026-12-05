@@ -37,7 +37,7 @@ fn handle(request: &Value, store: &DesktopStore, deadline: Instant) -> Value {
         Some("search_cached") => {
             let query = request.get("query").and_then(Value::as_str).unwrap_or("");
             store
-                .search_read_only(query, 100, deadline)
+                .search_read_only(query, 100, LIST_ARRAY_BUDGET, deadline)
                 .map(|hits| json!(hits))
         }
         _ => return failure("unknown operation"),

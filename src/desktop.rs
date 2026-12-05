@@ -153,6 +153,7 @@ impl DesktopStore {
         &self,
         query: &str,
         limit: usize,
+        array_budget: usize,
         deadline: Instant,
     ) -> Result<Vec<SearchHit>> {
         remaining(deadline)?;
@@ -178,15 +179,16 @@ impl DesktopStore {
                  FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
                  JOIN saved_items s ON s.id=threads.id
                  WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
+                   AND length(CAST(cached_search.comment_id AS BLOB)) <= 256
                  ORDER BY bm25(cached_search) LIMIT ?4"
             ))?;
-            let row_limit = limit.min(100).saturating_mul(5).min(500) as i64;
+            let hit_limit = limit.min(100);
+            let row_limit = hit_limit.saturating_mul(5).min(500) as i64;
             let mut rows = stmt.query(params![now, hours, expression, row_limit])?;
             let mut hits = Vec::new();
             // Bound serialized search results, including the surrounding JSON envelope.
             let mut bytes = 2usize;
-            const ARRAY_BUDGET: usize = 256 * 1024;
-            let hit_limit = limit.min(100);
+            let array_budget = array_budget.min(64 * 1024);
             let mut seen = std::collections::HashSet::new();
             loop {
                 bound_lock_wait(db, deadline)?;
@@ -207,7 +209,7 @@ impl DesktopStore {
                     captured_at: row.get(5)?,
                 };
                 let size = serde_json::to_vec(&hit)?.len() + usize::from(!hits.is_empty());
-                if bytes.saturating_add(size) > ARRAY_BUDGET {
+                if bytes.saturating_add(size) > array_budget {
                     break;
                 }
                 bytes += size;
@@ -518,7 +520,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut listed: Vec<_> = store.library_list(100, 64 * 1024, deadline).unwrap()
             .into_iter().map(|item| item["id"].as_str().unwrap().to_owned()).collect();
-        let mut found: Vec<_> = store.search_read_only("retentionneedle", 100, deadline).unwrap()
+        let mut found: Vec<_> = store.search_read_only("retentionneedle", 100, 64 * 1024, deadline).unwrap()
             .into_iter().map(|hit| hit.id).collect();
         listed.sort_unstable();
         found.sort_unstable();
@@ -533,6 +535,29 @@ mod tests {
     }
 
     #[test]
+    fn search_skips_oversized_comment_ids() {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let mut cache = Cache::open(store.path()).unwrap();
+        let thread: Thread = serde_json::from_value(serde_json::json!({
+            "id": "t3_oversized_comment", "subreddit": "test", "title": "oversizedneedle",
+            "body": "", "captured_at": crate::diagnostics::now_ms() / 1000,
+            "comments": [], "missing": [],
+        })).unwrap();
+        cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+        cache.save_item(&thread.id, "post", "Test", false).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        db.execute(
+            "INSERT INTO cached_search(thread_id,comment_id,title,subreddit,body) VALUES(?1,?2,?3,?4,?5)",
+            params![thread.id, "c".repeat(257), "", "", "oversizedneedle"],
+        ).unwrap();
+        let hits = store.search_read_only(
+            "oversizedneedle", 10, 64 * 1024, Instant::now() + Duration::from_secs(5),
+        ).unwrap();
+        assert!(hits.is_empty());
+    }
+
+    #[test]
     fn sqlite_lock_wait_respects_request_deadline() {
         let dir = ReadOnlyTestDir::new();
         let store = DesktopStore::new(dir.0.join("cache.sqlite"));
@@ -544,7 +569,7 @@ mod tests {
         assert!(store.library_list(100, 64 * 1024, deadline).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
         writer.execute_batch("ROLLBACK").unwrap();
-        assert!(store.search_read_only("needle", 10, start).is_err());
+        assert!(store.search_read_only("needle", 10, 64 * 1024, start).is_err());
         assert!(store.library_list(10, 64 * 1024, Instant::now() + Duration::from_secs(5)).unwrap().is_empty());
     }
 
