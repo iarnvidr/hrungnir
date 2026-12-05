@@ -2956,6 +2956,7 @@
       if (pageInfo && typeof pageInfo.exhausted === 'boolean') {
         listingPaginationBySubreddit.set(subreddit, {
           scope: listingScopeUrl(subreddit, requestedSort, requestedPeriod),
+          publicHome,
           cursor: typeof pageInfo.cursor === 'string' && pageInfo.cursor ? pageInfo.cursor : null,
           exhausted: pageInfo.exhausted,
           stopReason: '', error: '', loading: false, request: 0, unrenderedIds: new Set(),
@@ -3994,7 +3995,7 @@
     ui.listingLoadMore.addEventListener('click', () => {
       if (ui.browse.disabled || listingPageInFlight.has(activeSubreddit)) return;
       const state = listingPaginationBySubreddit.get(activeSubreddit);
-      if (state?.error && isExpiredListingCursor(state.error)) void browseSubreddit(`/r/${activeSubreddit}`, { publicHome: activeSubreddit === 'popular' });
+      if (state?.error && isExpiredListingCursor(state.error)) void browseSubreddit(`/r/${activeSubreddit}`, { publicHome: Boolean(state.publicHome) });
       else void loadNextListingPage();
     });
     document.addEventListener('keydown', (event) => {
@@ -4174,7 +4175,11 @@
       ui.cacheSettingsStatus.textContent = 'Unsaved change · apply to update the native cache.';
     });
     ui.postCacheApply.addEventListener('click', () => void applyPostCacheSettings());
-    ui.browseRefresh.addEventListener('click', () => void browseSubreddit(ui.input.value, { publicHome: activePublicHome }));
+    ui.browseRefresh.addEventListener('click', () => {
+      let publicHome = false;
+      try { publicHome = activePublicHome && normalizeSubreddit(ui.input.value) === 'popular'; } catch (_) { /* ordinary fetch reports validation */ }
+      void browseSubreddit(ui.input.value, { publicHome });
+    });
     ui.favoriteCurrent.addEventListener('click', () => {
       try { toggleFavorite(normalizeSubreddit(ui.input.value)); } catch (_) { /* disabled until valid */ }
     });
