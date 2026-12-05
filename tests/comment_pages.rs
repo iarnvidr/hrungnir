@@ -42,6 +42,14 @@ fn duplicate_ids_are_deduped_in_first_order_with_fresh_value() {
 }
 
 #[test]
+fn rejects_reparenting_cached_comment_atomically() {
+    let mut t = thread();
+    let before = t.clone();
+    assert!(merge_page(&mut t, "t1_parent", vec![c("t1_parent", "t3_elsewhere")]).is_err());
+    assert_eq!(t, before);
+}
+
+#[test]
 fn failed_merge_leaves_cached_thread_unchanged() {
     let mut t = thread();
     let before = t.comments.iter().map(|c| c.id.clone()).collect::<Vec<_>>();

@@ -21,6 +21,13 @@ pub fn merge_page(thread: &mut Thread, requested_parent: &str, page: Vec<Comment
         if !fresh.contains_key(&comment.id) { order.push(comment.id.clone()); }
         fresh.insert(comment.id.clone(), comment);
     }
+    for comment in fresh.values() {
+        if let Some(cached) = thread.comments.iter().find(|cached| cached.id == comment.id) {
+            if cached.parent_id != comment.parent_id {
+                return Err("comment page changes a cached comment parent".into());
+            }
+        }
+    }
     let mut known: HashSet<String> = thread.comments.iter().map(|c| c.id.clone()).collect();
     known.extend(fresh.keys().cloned());
     for comment in fresh.values() {
