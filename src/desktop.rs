@@ -118,7 +118,20 @@ impl DesktopStore {
             let expiry = crate::post_cache_expiry_predicate();
             bound_lock_wait(db, deadline)?;
             let mut stmt = db.prepare(&format!(
-                "SELECT threads.payload,s.id,s.kind,s.collection,s.keep_forever,s.saved_at
+                "SELECT json_extract(threads.payload,'$.id'),
+                        substr(json_extract(threads.payload,'$.subreddit'),1,128),
+                        substr(json_extract(threads.payload,'$.title'),1,256),
+                        substr(json_extract(threads.payload,'$.body'),1,2000),
+                        json_extract(threads.payload,'$.captured_at'),
+                        json_array_length(threads.payload,'$.comments'),
+                        s.id,s.kind,s.collection,s.keep_forever,s.saved_at,
+                        substr(json_extract(threads.payload,'$.permalink'),1,2048),
+                        substr(json_extract(threads.payload,'$.link_url'),1,2048),
+                        substr(json_extract(threads.payload,'$.thumbnail_url'),1,2048),
+                        substr(json_extract(threads.payload,'$.flair'),1,256),
+                        substr(json_extract(threads.payload,'$.source'),1,128),
+                        substr(json_extract(threads.payload,'$.comments_status'),1,128),
+                        json_extract(threads.payload,'$.comment_count')
                  FROM saved_items s JOIN threads ON threads.id=s.id
                  WHERE ({expiry}) IS NOT TRUE ORDER BY s.saved_at DESC,s.id LIMIT ?3"
             ))?;
@@ -127,15 +140,17 @@ impl DesktopStore {
             loop {
                 bound_lock_wait(db, deadline)?;
                 let Some(row) = rows.next()? else { break };
-                let mut thread: Thread = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
-                let cached_comments = thread.comments.len();
-                thread.body = thread.body.chars().take(2000).collect();
-                thread.comments.clear();
-                thread.missing.clear();
+                let thread = Thread {
+                    id: row.get(0)?, subreddit: row.get(1)?, title: row.get(2)?,
+                    body: row.get(3)?, captured_at: row.get(4)?, comments: Vec::new(),
+                    missing: Vec::new(), permalink: row.get(11)?, link_url: row.get(12)?,
+                    thumbnail_url: row.get(13)?, flair: row.get(14)?, source: row.get(15)?,
+                    comments_status: row.get(16)?, comment_count: row.get(17)?, media_urls: Vec::new(),
+                };
                 let item = serde_json::json!({
-                    "id": row.get::<_, String>(1)?, "kind": row.get::<_, String>(2)?,
-                    "collection": row.get::<_, String>(3)?, "keep_forever": row.get::<_, bool>(4)?,
-                    "saved_at": row.get::<_, i64>(5)?, "cached_comments": cached_comments,
+                    "id": row.get::<_, String>(6)?, "kind": row.get::<_, String>(7)?,
+                    "collection": row.get::<_, String>(8)?, "keep_forever": row.get::<_, bool>(9)?,
+                    "saved_at": row.get::<_, i64>(10)?, "cached_comments": row.get::<_, usize>(5)?,
                     "thread": thread,
                 });
                 let size = serde_json::to_vec(&item)?.len() + usize::from(!items.is_empty());
@@ -184,7 +199,8 @@ impl DesktopStore {
                  ORDER BY bm25(cached_search) LIMIT ?4"
             ))?;
             let hit_limit = limit.min(100);
-            let row_limit = hit_limit.saturating_mul(5).min(500) as i64;
+            // Fetch a bounded ranked candidate set before deduplicating comment hits.
+            let row_limit = 2000i64;
             let mut rows = stmt.query(params![now, hours, expression, row_limit])?;
             let mut hits = Vec::new();
             // Bound serialized search results, including the surrounding JSON envelope.
@@ -533,6 +549,30 @@ mod tests {
         let mut actually_retained = cache.list().unwrap();
         actually_retained.sort_unstable();
         assert_eq!(actually_retained, expected);
+    }
+
+    #[test]
+    fn library_list_projects_summary_without_deserializing_comments() {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let mut cache = Cache::open(store.path()).unwrap();
+        let thread: Thread = serde_json::from_value(serde_json::json!({
+            "id": "t3_large_library", "subreddit": "test", "title": "summaryneedle",
+            "body": "body", "captured_at": crate::diagnostics::now_ms() / 1000,
+            "comments": [], "missing": [],
+        })).unwrap();
+        cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+        cache.save_item(&thread.id, "post", "Test", false).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        let mut oversized = serde_json::to_value(&thread).unwrap();
+        oversized["body"] = serde_json::Value::String("x".repeat(100_000));
+        db.execute(
+            "UPDATE threads SET payload=?1 WHERE id=?2",
+            params![serde_json::to_string(&oversized).unwrap(), thread.id],
+        ).unwrap();
+        let listed = store.library_list(10, 64 * 1024, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(listed[0]["thread"]["title"], "summaryneedle");
+        assert_eq!(listed[0]["cached_comments"], 0);
     }
 
     #[test]
