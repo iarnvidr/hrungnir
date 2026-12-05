@@ -74,6 +74,10 @@ async (page) => {
   await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#current-subreddit').textContent.includes('popular'));
   const retryCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(retryCall.args.subreddit === 'popular' && retryCall.args.sort === 'hot', 'Retry did not preserve Home request mode');
+  await page.locator('#browse-refresh').click();
+  await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled);
+  const refreshCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
+  assert(refreshCall.args.subreddit === 'popular' && refreshCall.args.sort === 'hot', 'Refresh did not preserve Home request mode');
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('offline-reader.preferences.v1') || '{}'));
   assert(JSON.stringify(saved.recent) === JSON.stringify(baseline.recent) && saved.lastSubreddit === baseline.lastSubreddit, 'Home changed saved recent communities or last subreddit');
   await page.locator('#subreddit-input').fill('/r/soccer');
