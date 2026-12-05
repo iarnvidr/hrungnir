@@ -13,6 +13,34 @@ fn readable_article_has_no_navigation_or_script_and_resolves_images() {
     assert_eq!(article.source_url, "https://example.org/news/story");
 }
 
+#[test]
+fn article_image_cap_counts_distinct_normalized_urls() {
+    let html = r##"<article><p>This deliberately synthetic paragraph has enough readable text to make a useful article without any network requests.</p>
+        <img src="first.png#one"><img src="https://example.org/news/first.png#two">
+        <img src="#fragment"><img src="https://example.org/news/story#other">
+        <img src="http://example.org/rejected.png">
+        <img src="?size=small"><img src="?size=large">
+        <img src="second.png"><img src="third.png"><img src="fourth.png">
+        <img src="fifth.png"><img src="sixth.png"><img src="seventh.png">
+    </article>"##;
+    let article = extract_article(
+        html,
+        &public_url("https://example.org/news/story").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        article.images,
+        vec![
+            "https://example.org/news/first.png",
+            "https://example.org/news/story",
+            "https://example.org/news/story?size=small",
+            "https://example.org/news/story?size=large",
+            "https://example.org/news/second.png",
+            "https://example.org/news/third.png",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn inline_article_rejects_private_urls_before_network_access() {
     for url in [
