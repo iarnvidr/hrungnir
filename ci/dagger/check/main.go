@@ -15,33 +15,56 @@ const (
 	pythonImage = "python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337"
 )
 
-// BuildLintTest runs the Linux Rust, packaging-policy, and syntax checks.
+// BuildLintTest runs all Linux Rust, packaging-policy, and syntax checks.
 func (m *HrungnirCi) BuildLintTest(ctx context.Context, source *dagger.Directory) (string, error) {
 	var out strings.Builder
-	rust := dag.Container().From(rustImage).
+	for _, check := range []func(context.Context, *dagger.Directory) (string, error){m.CoreRustTests, m.TauriTests, m.Hygiene} {
+		text, err := check(ctx, source)
+		if err != nil {
+			return "", err
+		}
+		out.WriteString(text)
+	}
+	return out.String(), nil
+}
+
+func rustContainer(source *dagger.Directory) *dagger.Container {
+	return dag.Container().From(rustImage).
 		WithExec([]string{"sh", "-ec", "apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev && rm -rf /var/lib/apt/lists/* && rustup component add clippy"}).
-		WithDirectory("/src", source).WithWorkdir("/src").
+		WithDirectory("/src", source).WithWorkdir("/src")
+}
+
+// CoreRustTests runs the core Rust test suite.
+func (m *HrungnirCi) CoreRustTests(ctx context.Context, source *dagger.Directory) (string, error) {
+	return rustContainer(source).
 		WithExec([]string{"cargo", "clippy", "--locked", "--all-targets"}).
+		WithExec([]string{"cargo", "test", "--locked"}).Stdout(ctx)
+}
+
+// TauriTests runs Tauri clippy and the Unix-only local API socket tests.
+func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (string, error) {
+	return rustContainer(source).
 		WithExec([]string{"cargo", "clippy", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--all-targets"}).
-		WithExec([]string{"cargo", "test", "--locked"})
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).Stdout(ctx)
+}
+
+// Hygiene runs formatting and packaging policy checks.
+func (m *HrungnirCi) Hygiene(ctx context.Context, source *dagger.Directory) (string, error) {
+	rust := rustContainer(source).WithExec([]string{"cargo", "fmt", "--check"})
 	text, err := rust.Stdout(ctx)
 	if err != nil {
-		return "", fmt.Errorf("Rust lint/tests: %w", err)
+		return "", err
 	}
-	out.WriteString(text)
-
 	python := dag.Container().From(pythonImage).
 		WithDirectory("/src", source).WithWorkdir("/src").
 		WithExec([]string{"python3", "scripts/test-macos-policy.py"}).
 		WithExec([]string{"python3", "scripts/test-release-artifact.py"}).
 		WithExec([]string{"python3", "scripts/test-ffmpeg-lgpl.py"})
-	text, err = python.Stdout(ctx)
+	pythonText, err := python.Stdout(ctx)
 	if err != nil {
 		return "", fmt.Errorf("packaging policy tests: %w", err)
 	}
-	out.WriteString(text)
-
-	return out.String(), nil
+	return text + pythonText, nil
 }
 
 // ReaderUX runs the existing interaction assertions in Chromium through the Python CDP runner.
