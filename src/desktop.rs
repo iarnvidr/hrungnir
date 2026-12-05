@@ -171,14 +171,19 @@ impl DesktopStore {
             let expiry = crate::post_cache_expiry_predicate();
             bound_lock_wait(db, deadline)?;
             let mut stmt = db.prepare(&format!(
-                "SELECT threads.id,substr(json_extract(threads.payload,'$.title'),1,256),
-                        substr(json_extract(threads.payload,'$.subreddit'),1,128),
-                        substr(snippet(cached_search,-1,'','',' … ',24),1,512),cached_search.comment_id,threads.captured_at
-                 FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
-                 JOIN saved_items s ON s.id=threads.id
-                 WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
-                 GROUP BY threads.id
-                 ORDER BY bm25(cached_search),threads.captured_at DESC LIMIT ?4"
+                "WITH matching AS (
+                    SELECT threads.id,substr(json_extract(threads.payload,'$.title'),1,256) AS title,
+                           substr(json_extract(threads.payload,'$.subreddit'),1,128) AS subreddit,
+                           substr(snippet(cached_search,-1,'','',' … ',24),1,512) AS snippet,
+                           cached_search.comment_id,threads.captured_at,
+                           bm25(cached_search) AS score,
+                           row_number() OVER (PARTITION BY threads.id ORDER BY bm25(cached_search)) AS thread_rank
+                    FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
+                    JOIN saved_items s ON s.id=threads.id
+                    WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
+                 )
+                 SELECT id,title,subreddit,snippet,comment_id,captured_at FROM matching
+                 WHERE thread_rank=1 ORDER BY score,captured_at DESC LIMIT ?4"
             ))?;
             let mut rows = stmt.query(params![now, hours, expression, limit.min(100) as i64])?;
             let mut hits = Vec::new();
