@@ -171,30 +171,35 @@ impl DesktopStore {
             let expiry = crate::post_cache_expiry_predicate();
             bound_lock_wait(db, deadline)?;
             let mut stmt = db.prepare(&format!(
-                "WITH matching AS (
-                    SELECT threads.id,substr(json_extract(threads.payload,'$.title'),1,256) AS title,
-                           substr(json_extract(threads.payload,'$.subreddit'),1,128) AS subreddit,
-                           substr(snippet(cached_search,-1,'','',' … ',24),1,512) AS snippet,
-                           cached_search.comment_id,threads.captured_at,
-                           bm25(cached_search) AS score,
-                           row_number() OVER (PARTITION BY threads.id ORDER BY bm25(cached_search)) AS thread_rank
-                    FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
-                    JOIN saved_items s ON s.id=threads.id
-                    WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
-                 )
-                 SELECT id,title,subreddit,snippet,comment_id,captured_at FROM matching
-                 WHERE thread_rank=1 ORDER BY score,captured_at DESC LIMIT ?4"
+                "SELECT threads.id,substr(json_extract(threads.payload,'$.title'),1,256) AS title,
+                        substr(json_extract(threads.payload,'$.subreddit'),1,128) AS subreddit,
+                        substr(snippet(cached_search,-1,'','',' … ',24),1,512) AS snippet,
+                        cached_search.comment_id,threads.captured_at
+                 FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
+                 JOIN saved_items s ON s.id=threads.id
+                 WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
+                 ORDER BY bm25(cached_search) LIMIT ?4"
             ))?;
-            let mut rows = stmt.query(params![now, hours, expression, limit.min(100) as i64])?;
+            let row_limit = limit.min(100).saturating_mul(5).min(500) as i64;
+            let mut rows = stmt.query(params![now, hours, expression, row_limit])?;
             let mut hits = Vec::new();
             // Bound serialized search results, including the surrounding JSON envelope.
             let mut bytes = 2usize;
             const ARRAY_BUDGET: usize = 256 * 1024;
+            let hit_limit = limit.min(100);
+            let mut seen = std::collections::HashSet::new();
             loop {
                 bound_lock_wait(db, deadline)?;
                 let Some(row) = rows.next()? else { break };
+                let id: String = row.get(0)?;
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if hits.len() >= hit_limit {
+                    break;
+                }
                 let hit = SearchHit {
-                    id: row.get(0)?,
+                    id,
                     title: row.get(1)?,
                     subreddit: row.get(2)?,
                     snippet: row.get(3)?,
