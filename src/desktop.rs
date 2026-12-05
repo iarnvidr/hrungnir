@@ -171,27 +171,37 @@ impl DesktopStore {
             let expiry = crate::post_cache_expiry_predicate();
             bound_lock_wait(db, deadline)?;
             let mut stmt = db.prepare(&format!(
-                "SELECT threads.id,json_extract(threads.payload,'$.title'),
-                        json_extract(threads.payload,'$.subreddit'),
-                        snippet(cached_search,-1,'','',' … ',24),cached_search.comment_id,threads.captured_at
+                "SELECT threads.id,substr(json_extract(threads.payload,'$.title'),1,256),
+                        substr(json_extract(threads.payload,'$.subreddit'),1,128),
+                        substr(snippet(cached_search,-1,'','',' … ',24),1,512),cached_search.comment_id,threads.captured_at
                  FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
                  JOIN saved_items s ON s.id=threads.id
                  WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
+                 GROUP BY threads.id
                  ORDER BY bm25(cached_search),threads.captured_at DESC LIMIT ?4"
             ))?;
             let mut rows = stmt.query(params![now, hours, expression, limit.min(100) as i64])?;
             let mut hits = Vec::new();
+            // Bound serialized search results, including the surrounding JSON envelope.
+            let mut bytes = 2usize;
+            const ARRAY_BUDGET: usize = 256 * 1024;
             loop {
                 bound_lock_wait(db, deadline)?;
                 let Some(row) = rows.next()? else { break };
-                hits.push(SearchHit {
+                let hit = SearchHit {
                     id: row.get(0)?,
                     title: row.get(1)?,
                     subreddit: row.get(2)?,
                     snippet: row.get(3)?,
                     comment_id: row.get(4)?,
                     captured_at: row.get(5)?,
-                });
+                };
+                let size = serde_json::to_vec(&hit)?.len() + usize::from(!hits.is_empty());
+                if bytes.saturating_add(size) > ARRAY_BUDGET {
+                    break;
+                }
+                bytes += size;
+                hits.push(hit);
             }
             Ok(hits)
         })
