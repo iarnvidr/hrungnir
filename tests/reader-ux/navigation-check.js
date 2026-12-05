@@ -76,7 +76,8 @@ async (page) => {
   assert(retryCall.args.subreddit === 'popular' && retryCall.args.sort === 'hot', 'Retry did not preserve Home request mode');
   const refreshCount = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length);
   await page.locator('#browse-refresh').click();
-  await page.waitForFunction(count => !document.querySelector('#browse-submit').disabled && window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length > count, refreshCount);
+  await page.waitForFunction(count => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length > count, refreshCount);
+  await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled);
   const refreshCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(refreshCall.args.subreddit === 'popular' && refreshCall.args.sort === 'hot', 'Refresh did not preserve Home request mode');
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('offline-reader.preferences.v1') || '{}'));
@@ -88,7 +89,8 @@ async (page) => {
   assert(ordinaryCall.args.sort === 'new', 'ordinary fetch did not retain saved sort');
   const editedRefreshCount = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length);
   await page.locator('#browse-refresh').click();
-  await page.waitForFunction(count => !document.querySelector('#browse-submit').disabled && window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length > count, editedRefreshCount);
+  await page.waitForFunction(count => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length > count, editedRefreshCount);
+  await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled);
   const editedRefreshCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(editedRefreshCall.args.subreddit === 'soccer' && editedRefreshCall.args.sort === 'new', 'edited Home input refresh did not use ordinary saved-sort fetch');
   await fetch('/r/popular');
@@ -96,7 +98,8 @@ async (page) => {
   assert(ordinaryPopularCall.args.sort === 'new', 'ordinary popular fetch did not retain saved sort');
   const popularRefreshCount = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length);
   await page.locator('#browse-refresh').click();
-  await page.waitForFunction(count => !document.querySelector('#browse-submit').disabled && window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length > count, popularRefreshCount);
+  await page.waitForFunction(count => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').length > count, popularRefreshCount);
+  await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled);
   const ordinaryPopularRefreshCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_subreddit').at(-1));
   assert(ordinaryPopularRefreshCall.args.subreddit === 'popular' && ordinaryPopularRefreshCall.args.sort === 'new', 'ordinary popular refresh did not preserve saved sort');
   assert(await page.locator('#post-sort').inputValue() === 'new', 'Home changed ordinary subreddit sort preference');
