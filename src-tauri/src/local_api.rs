@@ -526,8 +526,9 @@ mod tests {
         assert_eq!(initial["data"].as_array().unwrap().len(), threads.len());
         let base = encode_response(&initial).unwrap().len();
         let extra = MAX_LINE - base;
+        let count = threads.len();
         for (index, thread) in threads.iter_mut().enumerate() {
-            thread.title = "a".repeat(extra / threads.len() + usize::from(index < extra % threads.len()));
+            thread.title = "a".repeat(extra / count + usize::from(index < extra % count));
             cache.import(thread, 1024 * 1024).unwrap();
         }
         let exact = handle(&request, &store, deadline());
