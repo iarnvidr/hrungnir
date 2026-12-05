@@ -83,6 +83,38 @@ fn old_directory(path: &Path, seconds: u64) {
         .unwrap();
 }
 
+#[test]
+fn library_summary_does_not_refresh_media_lru() {
+    let store = TestStore::new();
+    let value = store.resident("t3_saved", MIB);
+    let directory = store.media().join(&value.id);
+    old_directory(&directory, 1);
+    let marker = std::fs::metadata(directory.join("complete.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let before = std::fs::metadata(&directory).unwrap().modified().unwrap();
+
+    let mut cache = Cache::open(store.0.join("cache.sqlite")).unwrap();
+    cache.import(&value, 1024 * 1024).unwrap();
+    cache.save_item(&value.id, "post", "Saved", true).unwrap();
+    drop(cache);
+
+    let listing = reddit_offline::library::state(&store.0).unwrap();
+    assert_eq!(listing["items"][0]["media"][0]["name"], "asset-0.mp4");
+    assert_eq!(std::fs::metadata(&directory).unwrap().modified().unwrap(), before);
+
+    media::cached_assets(&store.media(), &value).unwrap();
+    assert!(std::fs::metadata(&directory).unwrap().modified().unwrap() > before);
+    assert_eq!(
+        std::fs::metadata(directory.join("complete.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        marker
+    );
+}
+
 #[tokio::test]
 async fn small_completed_download_does_not_reserve_128_mib_or_evict_healthy_clips() {
     let store = TestStore::new();
