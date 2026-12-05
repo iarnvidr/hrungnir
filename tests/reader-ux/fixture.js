@@ -11,6 +11,7 @@
     link_url: i === 2 ? 'https://www.reddit.com/r/space/comments/discussion/title/' : i === 1 ? 'https://v.redd.it/fixture/' : `https://example.org/story${i}`,
     thumbnail_url: 'https://b.thumbs.redditmedia.com/fixture.jpg', media_urls: [],
   }));
+  const popularThreads = threads.map((thread, index) => ({ ...thread, subreddit: ['news', 'technology', 'science', 'worldnews'][index % 4] }));
   const calls = [], completed = [], posts = new Map(), articles = new Map();
   let library = { items: [], groups: [] };
   const prefs = { tab: 'browse', theme: 'classified', lastSubreddit: 'popular', listings: { popular: threads.map(t => t.id) } };
@@ -29,7 +30,7 @@
       streamCandidateCalls: [], streamPlayCalls: [], streamPlayRejectOnce: false,
   };
   const pagedThreads = threads.map(thread => ({ ...thread, subreddit: 'space' }));
-  window.__ux = { calls, completed, posts, articles, threads, updates, search,
+  window.__ux = { calls, completed, posts, articles, threads, popularThreads, updates, search,
     emit: (name, payload) => listeners.get(name)?.({payload}),
     releasePost: id => posts.get(id)?.(), releaseArticle: id => articles.get(id)?.() };
   const nativeCanPlayType = HTMLMediaElement.prototype.canPlayType;
@@ -103,6 +104,7 @@
         if (search.failCommunity === args.subreddit) throw new Error('Community source unavailable');
         if (search.holdCommunity || search.holdCommunityFor === args.subreddit) await new Promise(resolve => { search.releaseCommunity = resolve; });
         search.completedCommunities.push(args.subreddit);
+        if (args.subreddit === 'popular') return snap(popularThreads);
         if (search.enablePaging) {
           search.pageThreads = pagedThreads.map(thread => ({ ...thread, subreddit: args.subreddit }));
           const cursor = search.freshCursorNext ? 'fresh-page-1' : 'page-1';
