@@ -131,7 +131,7 @@ impl DesktopStore {
                         substr(json_extract(threads.payload,'$.flair'),1,256),
                         substr(json_extract(threads.payload,'$.source'),1,128),
                         substr(json_extract(threads.payload,'$.comments_status'),1,128),
-                        CAST(json_quote(json_extract(threads.payload,'$.comment_count')) AS TEXT),
+                        threads.payload -> '$.comment_count',
                         (SELECT json_group_array(url) FROM (
                             SELECT substr(value,1,512) AS url
                             FROM json_each(threads.payload,'$.media_urls') LIMIT 8
