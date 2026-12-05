@@ -435,13 +435,7 @@ async fn search_saved_library(
         .ok_or("Invalid media root")?
         .to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
-        let cache =
-            reddit_offline::Cache::open(root.join("cache.sqlite")).map_err(|e| e.to_string())?;
-        cache
-            .expire_post_cache((diagnostics::now_ms() / 1000) as i64)
-            .map_err(|e| e.to_string())?;
-        cache
-            .search_library(&query, limit.unwrap_or(100))
+        reddit_offline::library::search(&root, &query, limit.unwrap_or(100))
             .map_err(|e| e.to_string())
     })
     .await
