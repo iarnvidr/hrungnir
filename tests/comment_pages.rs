@@ -44,9 +44,9 @@ fn duplicate_ids_are_deduped_in_first_order_with_fresh_value() {
 #[test]
 fn rejects_reparenting_cached_comment_atomically() {
     let mut t = thread();
-    let before = t.clone();
+    let before = serde_json::to_string(&t).unwrap();
     assert!(merge_page(&mut t, "t1_parent", vec![c("t1_parent", "t3_elsewhere")]).is_err());
-    assert_eq!(t, before);
+    assert_eq!(serde_json::to_string(&t).unwrap(), before);
 }
 
 #[test]
