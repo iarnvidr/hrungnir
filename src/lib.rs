@@ -124,6 +124,38 @@ pub struct SearchHit {
     pub captured_at: i64,
 }
 
+fn read_post_cache_hours(db: &Connection) -> Result<u32> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT value FROM app_settings WHERE key='post_cache_hours'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let hours = value
+        .map(|value| value.parse::<u32>())
+        .transpose()?
+        .unwrap_or(48);
+    if !(1..=8760).contains(&hours) {
+        return Err("Post cache duration must be 1..=8760 hours".into());
+    }
+    Ok(hours)
+}
+
+// Keep `threads` unaliased in callers. ?1 is the current Unix time in seconds;
+// ?2 is the persisted default retention in hours. SELECTs use IS NOT TRUE so
+// a missing/null source survives just as it does in the DELETE.
+fn post_cache_expiry_predicate() -> String {
+    format!(
+        "{} AND
+        json_extract(threads.payload,'$.source') IN ('browser','proxy','linked','linked_bookmark') AND
+        threads.captured_at < ?1 - 3600 * COALESCE((SELECT g.post_cache_hours FROM group_members m
+          JOIN subreddit_groups g ON g.id=m.group_id
+          WHERE m.subreddit=json_extract(threads.payload,'$.subreddit') COLLATE NOCASE),?2)",
+        organization::UNPROTECTED
+    )
+}
+
 impl Cache {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut db = Connection::open(path)?;
@@ -184,22 +216,7 @@ impl Cache {
     }
 
     pub fn post_cache_hours(&self) -> Result<u32> {
-        let value: Option<String> = self
-            .0
-            .query_row(
-                "SELECT value FROM app_settings WHERE key='post_cache_hours'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let hours = value
-            .map(|value| value.parse::<u32>())
-            .transpose()?
-            .unwrap_or(48);
-        if !(1..=8760).contains(&hours) {
-            return Err("Post cache duration must be 1..=8760 hours".into());
-        }
-        Ok(hours)
+        read_post_cache_hours(&self.0)
     }
 
     pub fn set_post_cache_hours(&self, hours: u32) -> Result<()> {
@@ -216,14 +233,7 @@ impl Cache {
 
     pub fn expire_post_cache(&self, now: i64) -> Result<usize> {
         Ok(self.0.execute(
-            &format!(
-                "DELETE FROM threads WHERE {} AND
-            json_extract(payload,'$.source') IN ('browser','proxy','linked','linked_bookmark') AND
-            captured_at < ?1 - 3600 * COALESCE((SELECT g.post_cache_hours FROM group_members m
-              JOIN subreddit_groups g ON g.id=m.group_id
-              WHERE m.subreddit=json_extract(threads.payload,'$.subreddit') COLLATE NOCASE),?2)",
-                organization::UNPROTECTED
-            ),
+            &format!("DELETE FROM threads WHERE {}", post_cache_expiry_predicate()),
             params![now, self.post_cache_hours()?],
         )?)
     }
