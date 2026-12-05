@@ -3,6 +3,12 @@ name: macOS
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      hosted_connection_check:
+        description: Run the opt-in live Reddit connection check on the extracted archive
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -90,6 +96,18 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           python3 scripts/ffmpeg_lgpl.py verify "$app/Contents/Resources/bin/ffmpeg"
           "$app/Contents/MacOS/offline-reader-desktop" --cli --data-dir "$verification_dir/cache" doctor
+          if [[ "${{ github.event_name }}" == workflow_dispatch && "${{ inputs.hosted_connection_check }}" == true ]]; then
+            "$app/Contents/MacOS/offline-reader-desktop" --connection-test "$RUNNER_TEMP/Hrungnir-hosted-connection-support.zip"
+          fi
+
+      - name: Upload redacted connection-test support ZIP
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.hosted_connection_check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hrungnir-connection-support-${{ github.run_id }}
+          path: ${{ runner.temp }}/Hrungnir-hosted-connection-support.zip
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Bind accepted native archive to producing run
         run: python3 scripts/release-artifact.py receipt
