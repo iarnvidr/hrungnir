@@ -1,4 +1,4 @@
-use hrungnir::{comment_pages::merge_page, Comment, Thread};
+use reddit_offline::{comment_pages::merge_page, Comment, Thread};
 
 fn c(id: &str, parent: &str) -> Comment {
     Comment { id: id.into(), parent_id: parent.into(), body: String::new(), author: None, author_flair: None }
