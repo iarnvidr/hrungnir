@@ -1,6 +1,6 @@
 # Apple Silicon build and acceptance
 
-Version 0.6.8 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
+Version 0.6.15 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
 
 Install in Applications to register `hrungnir://open?url=…` links. Direct delivery also uses `open -a Hrungnir 'https://www.reddit.com/r/soccer/'`; see [app links](APP_LINKS.md). Native Mac Launch Services, cold/running delivery and window focus remain acceptance items; Linux tests and packaged scheme metadata do not prove those Mac behaviors.
 
@@ -12,15 +12,15 @@ The app is cross-compiled from Linux, assembled as a native ARM bundle and ad-ho
 
 The user's 0.5.2 Mac screenshot and support ZIP now establish launch, local reading and successful proxy acquisition after using certificate recovery: three completed TLS/HTTP captures, including a 943 ms listing. They also exposed the article-thumbnail media failure corrected in 0.5.3. This is user-provided native evidence, not an automated Mac test. Native verification of the revised 0.5.4 search, settings and video playback remains pending.
 
-There is no Developer ID signature or notarization. macOS may require approval in Privacy & Security. On the destination Mac:
+The archive is ad-hoc signed, not Developer ID signed or notarized. Ad-hoc signing is not a Gatekeeper approval or notarization. The updater signature verifies update packages only; it is separate from the app's code signature and notarization. macOS may require approval in Privacy & Security. On the destination Mac:
 
 ```sh
-shasum -a 256 Hrungnir-0.6.8-macos-arm64.zip
+shasum -a 256 Hrungnir-0.6.15-macos-arm64.zip
 codesign --verify --deep --strict --verbose=2 'Hrungnir.app'
 open 'Hrungnir.app'
 ```
 
-Compare with the adjacent checksum asset. Native Mac acceptance remains pending for this revision.
+Compare with the adjacent checksum asset. Native Mac acceptance remains pending for this revision. Record the SHA-256 of the exact downloaded archive; a successful hosted connection check does not qualify the archive for release.
 
 The acquisition proxy terminates TLS for public www Reddit HTML. Its CA is generated inside the app data directory. The primary trust path is the acquisition webview's exact-host delegate. If macOS still rejects the connection, Diagnostics offers **Allow proxy certificate…**. After explicit native confirmation, this adds only Hrungnir's public CA to the login Keychain, with a user-level SSL policy for `www.reddit.com`. Other apps in the same user account may also use that host trust. It does not install system/admin trust or read credentials; no certificate is installed automatically. Fetch posts again after installation. This follows Muninn's recovery approach with an additional hostname restriction.
 
@@ -34,7 +34,24 @@ For an executable connection check, quit Hrungnir and run:
 
 Choose a new ZIP filename. This fetches a soccer listing and one comments page through two native workers, checks actual proxy capture, exports results and exits. It isolates test content/logs while retaining Hrungnir's own CA and app webview store. It does not install certificates or download media. A successful cross-build or Linux run does not establish this check passes on macOS.
 
-## Native acceptance
+## Native acceptance (owner record, keyed to archive SHA-256)
+
+Candidate archive SHA-256: **pending** (record the full `shasum -a 256` value).
+Mac model / macOS version: **pending** · Owner / date: **pending**
+
+Do not mark an item passed unless tested on this exact extracted archive. Mark unavailable behavior **BLOCKED**, not passed. The hosted connection check is only a network diagnostic, not owner acceptance.
+
+- [ ] Install and launch from Applications; record Gatekeeper/ad-hoc approval behavior.
+- [ ] Home listing loads.
+- [ ] Subreddit listing loads.
+- [ ] Live search returns results.
+- [ ] Post comments load.
+- [ ] Image downloads and displays locally.
+- [ ] Local video plays with audio and seeking.
+- [ ] Save content to a named collection and verify it.
+- [ ] Quit; disable networking; reopen and play the saved collection offline.
+- [ ] Run the connected CLI successfully.
+- [ ] Export and inspect a redacted support ZIP; attach it to the owner record.
 
 1. Fetch `/r/soccer`; only the app's local classic-style reader should be visible.
 2. Select an image post: wait for comments and a local image, without opening Reddit separately.
