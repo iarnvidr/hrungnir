@@ -131,7 +131,11 @@ impl DesktopStore {
                         substr(json_extract(threads.payload,'$.flair'),1,256),
                         substr(json_extract(threads.payload,'$.source'),1,128),
                         substr(json_extract(threads.payload,'$.comments_status'),1,128),
-                        json_extract(threads.payload,'$.comment_count')
+                        CAST(json_quote(json_extract(threads.payload,'$.comment_count')) AS TEXT),
+                        (SELECT json_group_array(url) FROM (
+                            SELECT substr(value,1,512) AS url
+                            FROM json_each(threads.payload,'$.media_urls') LIMIT 8
+                        ))
                  FROM saved_items s JOIN threads ON threads.id=s.id
                  WHERE ({expiry}) IS NOT TRUE ORDER BY s.saved_at DESC,s.id LIMIT ?3"
             ))?;
@@ -145,7 +149,8 @@ impl DesktopStore {
                     body: row.get(3)?, captured_at: row.get(4)?, comments: Vec::new(),
                     missing: Vec::new(), permalink: row.get(11)?, link_url: row.get(12)?,
                     thumbnail_url: row.get(13)?, flair: row.get(14)?, source: row.get(15)?,
-                    comments_status: row.get(16)?, comment_count: row.get(17)?, media_urls: Vec::new(),
+                    comments_status: row.get(16)?, comment_count: row.get::<_, Option<String>>(17)?.and_then(|value| serde_json::from_str(&value).ok()),
+                    media_urls: row.get::<_, Option<String>>(18)?.and_then(|value| serde_json::from_str(&value).ok()).unwrap_or_default(),
                 };
                 let item = serde_json::json!({
                     "id": row.get::<_, String>(6)?, "kind": row.get::<_, String>(7)?,
@@ -187,10 +192,7 @@ impl DesktopStore {
             let expiry = crate::post_cache_expiry_predicate();
             bound_lock_wait(db, deadline)?;
             let mut stmt = db.prepare(&format!(
-                "SELECT threads.id,substr(json_extract(threads.payload,'$.title'),1,256) AS title,
-                        substr(json_extract(threads.payload,'$.subreddit'),1,128) AS subreddit,
-                        substr(snippet(cached_search,-1,'','',' … ',24),1,512) AS snippet,
-                        cached_search.comment_id,threads.captured_at
+                "SELECT cached_search.rowid,threads.id,cached_search.comment_id
                  FROM cached_search JOIN threads ON threads.id=cached_search.thread_id
                  JOIN saved_items s ON s.id=threads.id
                  WHERE cached_search MATCH ?3 AND ({expiry}) IS NOT TRUE
@@ -199,36 +201,38 @@ impl DesktopStore {
                  ORDER BY bm25(cached_search) LIMIT ?4"
             ))?;
             let hit_limit = limit.min(100);
-            // Fetch a bounded ranked candidate set before deduplicating comment hits.
-            let row_limit = 2000i64;
+            let row_limit = 10000i64;
             let mut rows = stmt.query(params![now, hours, expression, row_limit])?;
             let mut hits = Vec::new();
             // Bound serialized search results, including the surrounding JSON envelope.
             let mut bytes = 2usize;
             let array_budget = array_budget.min(64 * 1024);
             let mut seen = std::collections::HashSet::new();
+            let mut chosen = Vec::new();
             loop {
                 bound_lock_wait(db, deadline)?;
                 let Some(row) = rows.next()? else { break };
-                let id: String = row.get(0)?;
+                let id: String = row.get(1)?;
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                if hits.len() >= hit_limit {
-                    break;
-                }
-                let hit = SearchHit {
-                    id,
-                    title: row.get(1)?,
-                    subreddit: row.get(2)?,
-                    snippet: row.get(3)?,
-                    comment_id: row.get(4)?,
-                    captured_at: row.get(5)?,
-                };
+                if chosen.len() >= hit_limit { break; }
+                chosen.push((row.get::<_, i64>(0)?, id, row.get::<_, Option<String>>(2)?));
+            }
+            for (rowid, id, comment_id) in chosen {
+                bound_lock_wait(db, deadline)?;
+                let hit = db.query_row(
+                    "SELECT substr(json_extract(t.payload,'$.title'),1,256),
+                            substr(json_extract(t.payload,'$.subreddit'),1,128),
+                            substr(snippet(cached_search,-1,'','',' … ',24),1,512),t.captured_at
+                     FROM cached_search JOIN threads t ON t.id=cached_search.thread_id
+                     WHERE cached_search.rowid=?1",
+                    [rowid],
+                    |row| Ok(SearchHit { id: id.clone(), title: row.get(0)?, subreddit: row.get(1)?,
+                        snippet: row.get(2)?, comment_id: comment_id.clone(), captured_at: row.get(3)? }),
+                )?;
                 let size = serde_json::to_vec(&hit)?.len() + usize::from(!hits.is_empty());
-                if bytes.saturating_add(size) > array_budget {
-                    break;
-                }
+                if bytes.saturating_add(size) > array_budget { break; }
                 bytes += size;
                 hits.push(hit);
             }
@@ -573,6 +577,17 @@ mod tests {
         let listed = store.library_list(10, 64 * 1024, Instant::now() + Duration::from_secs(5)).unwrap();
         assert_eq!(listed[0]["thread"]["title"], "summaryneedle");
         assert_eq!(listed[0]["cached_comments"], 0);
+        oversized["comment_count"] = serde_json::json!(u64::MAX);
+        oversized["media_urls"] = serde_json::json!(vec!["u".repeat(600); 9]);
+        db.execute(
+            "UPDATE threads SET payload=?1 WHERE id=?2",
+            params![serde_json::to_string(&oversized).unwrap(), thread.id],
+        ).unwrap();
+        let listed = store.library_list(10, 64 * 1024, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(listed[0]["thread"]["comment_count"], serde_json::json!(u64::MAX));
+        let urls = listed[0]["thread"]["media_urls"].as_array().unwrap();
+        assert_eq!(urls.len(), 8);
+        assert!(urls.iter().all(|url| url.as_str().unwrap().len() <= 512));
     }
 
     #[test]

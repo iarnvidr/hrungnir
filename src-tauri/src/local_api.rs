@@ -510,23 +510,31 @@ mod tests {
         let dir = TestDir::new();
         let store = dir.store();
         let mut cache = Cache::open(store.path()).unwrap();
-        let mut thread: Thread = serde_json::from_value(json!({
-            "id": "t3_budget", "subreddit": "budget", "title": "", "body": "",
+        let make_thread = |id: &str| -> Thread { serde_json::from_value(json!({
+            "id": id, "subreddit": "budget", "title": "", "body": "",
             "captured_at": 0, "comments": [], "missing": [],
-        })).unwrap();
-        cache.import(&thread, 1024 * 1024).unwrap();
-        cache.save_item(&thread.id, "post", "Budget", false).unwrap();
+        })).unwrap() };
+        let mut threads = Vec::new();
+        for index in 0..8 {
+            let thread = make_thread(&format!("t3_budget{index}"));
+            cache.import(&thread, 1024 * 1024).unwrap();
+            cache.save_item(&thread.id, "post", "Budget", false).unwrap();
+            threads.push(thread);
+        }
         let request = json!({"v": 1, "op": "library_list"});
         let initial = handle(&request, &store, deadline());
-        assert_eq!(initial["data"].as_array().unwrap().len(), 1);
+        assert_eq!(initial["data"].as_array().unwrap().len(), threads.len());
         let base = encode_response(&initial).unwrap().len();
-        thread.title = "a".repeat(MAX_LINE - base);
-        cache.import(&thread, 1024 * 1024).unwrap();
+        let extra = MAX_LINE - base;
+        for (index, thread) in threads.iter_mut().enumerate() {
+            thread.title = "a".repeat(extra / threads.len() + usize::from(index < extra % threads.len()));
+            cache.import(thread, 1024 * 1024).unwrap();
+        }
         let exact = handle(&request, &store, deadline());
-        assert_eq!(exact["data"].as_array().unwrap().len(), 1);
+        assert_eq!(exact["data"].as_array().unwrap().len(), threads.len());
         assert_eq!(encode_response(&exact).unwrap().len(), MAX_LINE);
-        thread.title.push('a');
-        cache.import(&thread, 1024 * 1024).unwrap();
+        threads[0].title.push('a');
+        cache.import(&threads[0], 1024 * 1024).unwrap();
         let oversized = handle(&request, &store, deadline());
         assert_eq!(oversized["ok"], true);
         assert!(oversized["data"].as_array().unwrap().is_empty());
