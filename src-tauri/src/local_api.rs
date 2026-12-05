@@ -513,9 +513,10 @@ mod tests {
         let make_thread = |id: &str| -> Thread { serde_json::from_value(json!({
             "id": id, "subreddit": "budget", "title": "", "body": "",
             "captured_at": 0, "comments": [], "missing": [],
+            "media_urls": vec!["u".to_owned(); 8],
         })).unwrap() };
         let mut threads = Vec::new();
-        for index in 0..8 {
+        for index in 0..16 {
             let thread = make_thread(&format!("t3_budget{index}"));
             cache.import(&thread, 1024 * 1024).unwrap();
             cache.save_item(&thread.id, "post", "Budget", false).unwrap();
@@ -526,9 +527,15 @@ mod tests {
         assert_eq!(initial["data"].as_array().unwrap().len(), threads.len());
         let base = encode_response(&initial).unwrap().len();
         let extra = MAX_LINE - base;
-        let count = threads.len();
+        let slots = threads.len() * 8;
+        assert!(extra <= slots * 511);
         for (index, thread) in threads.iter_mut().enumerate() {
-            thread.title = "a".repeat(extra / count + usize::from(index < extra % count));
+            thread.media_urls = (0..8)
+                .map(|slot| {
+                    let item = index * 8 + slot;
+                    "u".repeat(1 + extra / slots + usize::from(item < extra % slots))
+                })
+                .collect();
             cache.import(thread, 1024 * 1024).unwrap();
         }
         let exact = handle(&request, &store, deadline());

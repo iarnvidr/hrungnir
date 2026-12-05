@@ -201,6 +201,7 @@ impl DesktopStore {
                  ORDER BY bm25(cached_search) LIMIT ?4"
             ))?;
             let hit_limit = limit.min(100);
+            // Bound work before per-thread deduplication; one thread can crowd out matches from others.
             let row_limit = 10000i64;
             let mut rows = stmt.query(params![now, hours, expression, row_limit])?;
             let mut hits = Vec::new();
@@ -226,8 +227,8 @@ impl DesktopStore {
                             substr(json_extract(t.payload,'$.subreddit'),1,128),
                             substr(snippet(cached_search,-1,'','',' … ',24),1,512),t.captured_at
                      FROM cached_search JOIN threads t ON t.id=cached_search.thread_id
-                     WHERE cached_search.rowid=?1",
-                    [rowid],
+                     WHERE cached_search MATCH ?1 AND cached_search.rowid=?2",
+                    params![expression, rowid],
                     |row| Ok(SearchHit { id: id.clone(), title: row.get(0)?, subreddit: row.get(1)?,
                         snippet: row.get(2)?, comment_id: comment_id.clone(), captured_at: row.get(3)? }),
                 )?;
@@ -588,6 +589,30 @@ mod tests {
         let urls = listed[0]["thread"]["media_urls"].as_array().unwrap();
         assert_eq!(urls.len(), 8);
         assert!(urls.iter().all(|url| url.as_str().unwrap().len() <= 512));
+    }
+
+    #[test]
+    fn search_snippet_contains_match_late_in_comment() {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let mut cache = Cache::open(store.path()).unwrap();
+        let thread: Thread = serde_json::from_value(serde_json::json!({
+            "id": "t3_late_match", "subreddit": "test", "title": "",
+            "body": "", "captured_at": crate::diagnostics::now_ms() / 1000,
+            "comments": [], "missing": [],
+        })).unwrap();
+        cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+        cache.save_item(&thread.id, "post", "Test", false).unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        db.execute(
+            "INSERT INTO cached_search(thread_id,comment_id,title,subreddit,body) VALUES(?1,?2,?3,?4,?5)",
+            params![thread.id, "comment", "", "", format!("{}needle", "ordinary text ".repeat(200))],
+        ).unwrap();
+        let hits = store.search_read_only(
+            "needle", 10, 64 * 1024, Instant::now() + Duration::from_secs(5),
+        ).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("needle"), "{}", hits[0].snippet);
     }
 
     #[test]
