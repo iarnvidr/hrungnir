@@ -1,5 +1,5 @@
 //! Local structured content, independent media downloads and acquisition proxy.
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -389,6 +389,25 @@ impl Cache {
             return Ok(());
         }
         let tx = self.0.transaction()?;
+        Self::write_batch(&tx, threads, budget)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prepare a listing batch under the same write lock that will apply it.
+    fn import_batch_immediate(
+        &mut self,
+        budget: u64,
+        prepare: impl FnOnce(&Transaction<'_>) -> Result<Vec<Thread>>,
+    ) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let threads = prepare(&tx)?;
+        Self::write_batch(&tx, &threads, budget)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_batch(tx: &Transaction<'_>, threads: &[Thread], budget: u64) -> Result<()> {
         for thread in threads {
             thread.validate()?;
             if matches!(thread.source.as_deref(), Some("browser" | "proxy")) {
@@ -460,12 +479,13 @@ impl Cache {
                 }
             }
         }
-        tx.commit()?;
         Ok(())
     }
     pub fn read(&self, id: &str) -> Result<Option<Thread>> {
-        let payload: Option<String> = self
-            .0
+        Self::read_from(&self.0, id)
+    }
+    fn read_from(db: &Connection, id: &str) -> Result<Option<Thread>> {
+        let payload: Option<String> = db
             .query_row("SELECT payload FROM threads WHERE id=?1", [id], |r| {
                 r.get(0)
             })
