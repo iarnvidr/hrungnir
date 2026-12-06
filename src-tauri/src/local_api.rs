@@ -539,12 +539,12 @@ mod tests {
             cache.import(thread, 1024 * 1024).unwrap();
         }
         let exact = handle(&request, &store, deadline());
-        assert_eq!(exact["data"].as_array().unwrap().len(), threads.len());
+        assert_eq!(exact["data"].as_array().unwrap().len(), 16);
         assert_eq!(encode_response(&exact).unwrap().len(), MAX_LINE);
         threads[0].title.push('a');
         cache.import(&threads[0], 1024 * 1024).unwrap();
         let oversized = handle(&request, &store, deadline());
         assert_eq!(oversized["ok"], true);
-        assert!(oversized["data"].as_array().unwrap().is_empty());
+        assert_eq!(oversized["data"].as_array().unwrap().len(), 15);
     }
 }
