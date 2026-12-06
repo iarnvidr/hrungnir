@@ -10,6 +10,16 @@ fn thread() -> Thread {
 }
 
 #[test]
+fn first_root_reply_updates_not_loaded_status() {
+    let mut t = thread();
+    t.comments_status = Some("not_loaded".into());
+
+    assert_eq!(merge_page(&mut t, &t.id.clone(), vec![c("t1_reply", "t3_post")]).unwrap(), 1);
+    assert_eq!(t.comments_status.as_deref(), Some("partial_proxy"));
+    assert_eq!(t.comments.last().unwrap().id, "t1_reply");
+}
+
+#[test]
 fn accepts_descendants_after_walking_to_root() {
     let mut t = thread();
     assert_eq!(merge_page(&mut t, "t1_parent", vec![c("t1_child", "t1_parent"), c("t1_grand", "t1_child")]).unwrap(), 2);

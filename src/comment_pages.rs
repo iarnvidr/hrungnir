@@ -71,7 +71,9 @@ pub fn merge_page(thread: &mut Thread, requested_parent: &str, page: Vec<Comment
     if candidate.comments.len() > 10_000 { return Err("merged discussion exceeds 10000 cached comments".into()); }
     let loaded: HashSet<&str> = candidate.comments.iter().map(|c| c.id.as_str()).collect();
     candidate.missing.retain(|id| !loaded.contains(id.as_str()));
-    if !candidate.comments.is_empty() && candidate.comments_status.is_none() {
+    if added > 0
+        && matches!(candidate.comments_status.as_deref(), None | Some("not_loaded") | Some("empty_confirmed"))
+    {
         candidate.comments_status = Some("partial_proxy".into());
     }
     candidate.validate()?;
