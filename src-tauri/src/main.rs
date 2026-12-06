@@ -9,6 +9,8 @@ mod browser;
 mod web_links;
 mod connection_test;
 mod native_cli;
+#[cfg(unix)]
+mod local_api;
 #[cfg(debug_assertions)]
 mod native_probe;
 #[cfg(debug_assertions)]
@@ -1316,6 +1318,13 @@ fn main() {
                 reddit_offline::proxy::BrowserProxy::start_capture(&ca_directory),
             )?;
             app.manage(store.clone());
+            #[cfg(unix)]
+            match local_api::start(&directory, store.clone()) {
+                Ok(server) => {
+                    app.manage(server);
+                }
+                Err(error) => eprintln!("Hrungnir local API unavailable: {error}"),
+            }
             app.manage(tauri::async_runtime::block_on(web_links::LinkStore::new(directory.clone()))?);
             let store_identifier = browser::webview_store_identifier(
                 &directory,
@@ -1461,6 +1470,12 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("could not start Hrungnir");
     app.run(|handle, event| {
+        #[cfg(unix)]
+        if matches!(&event, tauri::RunEvent::Exit) {
+            if let Some(server) = handle.try_state::<local_api::Server>() {
+                server.shutdown();
+            }
+        }
         #[cfg(target_os = "macos")]
         match event {
             tauri::RunEvent::Opened { urls } => {
