@@ -1,9 +1,17 @@
-use reddit_offline::{browsing, reddit_html, response_capture::CapturedResponse};
+use flate2::{write::GzEncoder, Compression};
+use reddit_offline::{
+    browsing, reddit_html, reddit_modern, response_capture::CapturedResponse, Comment,
+};
+use std::io::Write;
 
-fn response(url: &str, html: &str) -> CapturedResponse {
+fn response(path: &str, html: &str) -> CapturedResponse {
+    response_at(&format!("https://www.reddit.com{path}"), html)
+}
+
+fn response_at(url: &str, html: &str) -> CapturedResponse {
     CapturedResponse {
         generation: 0,
-        url: format!("https://www.reddit.com{url}"),
+        url: url.to_owned(),
         encoding: String::new(),
         bytes: html.as_bytes().to_vec(),
     }
@@ -46,24 +54,147 @@ fn focused_comment_page_preserves_child_and_grandchild_ancestry() {
     assert_eq!(ancestry, [("t1_c2", "t1_c1"), ("t1_c3", "t1_c2")]);
 }
 
+const FOCUSED_TARGET: &str = "https://www.reddit.com/r/soccer/comments/a1/comment/focus";
+const FOCUS_MARKER: &str = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t3_a1"><div slot="comment">focus</div></shreddit-comment>"#;
+const FOCUSED_CHILD: &str = r#"<shreddit-comment thingid="t1_child" postid="t3_a1" parentid="t1_focus"><div slot="comment">child</div></shreddit-comment>"#;
+
+fn focused_page(capture: CapturedResponse, target: &str) -> reddit_offline::Result<Vec<Comment>> {
+    reddit_html::parse_focused_comment_page(capture, "t3_a1", "t1_focus", target)
+}
+
+fn assert_focused_child(delta: &[Comment]) {
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].id, "t1_child");
+    assert_eq!(delta[0].parent_id, "t1_focus");
+    assert_eq!(delta[0].body, "child");
+}
+
 #[test]
 fn focused_comment_page_rejects_target_for_different_post_or_focus() {
-    let html = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t3_a1"><div slot="comment">focus</div></shreddit-comment>"#;
-    for (target, post_id, focus_id) in [
-        ("https://www.reddit.com/r/soccer/comments/a2/comment/focus", "t3_a1", "t1_focus"),
-        ("https://www.reddit.com/r/soccer/comments/a1/comment/other", "t3_a1", "t1_focus"),
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    let valid = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_focused_child(&valid);
+    for target in [
+        "https://www.reddit.com/r/soccer/comments/a2/comment/focus",
+        "https://www.reddit.com/r/soccer/comments/a1/comment/other",
     ] {
-        assert!(reddit_html::parse_focused_comment_page(response("/r/soccer/comments/a1/comment/focus", html), post_id, focus_id, target).is_err());
+        assert!(focused_page(response_at(target, &html), target).is_err(), "{target}");
     }
 }
 
 #[test]
 fn focused_comment_page_rejects_wrong_scope_and_unusable_ancestry() {
-    let html = r#"<shreddit-comment-tree><shreddit-comment thingid="t1_x" postid="t3_a1" parentid="t1_missing"><div slot="comment">child</div></shreddit-comment></shreddit-comment-tree>"#;
-    let target = "https://www.reddit.com/r/soccer/comments/a1/comment/focus";
-    assert!(reddit_html::parse_focused_comment_page(response("/r/tennis/comments/a1/comment/focus", html), "t3_a1", "t1_focus", target).is_err());
-    let overflow = format!("{}{}", html, "<shreddit-comment thingid=\"t1_overflow\" postid=\"t3_a1\"><div slot=\"comment\">x</div></shreddit-comment>".repeat(300));
-    assert!(reddit_html::parse_focused_comment_page(response("/r/soccer/comments/a1/comment/focus", &overflow), "t3_a1", "t1_focus", target).is_err());
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    let valid = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_focused_child(&valid);
+
+    let wrong_scope = "https://www.reddit.com/r/tennis/comments/a1/comment/focus";
+    assert!(focused_page(response_at(wrong_scope, &html), FOCUSED_TARGET).is_err());
+
+    let missing_parent = FOCUSED_CHILD.replace("t1_focus", "t1_missing");
+    let disconnected = format!("{FOCUS_MARKER}{missing_parent}");
+    assert!(focused_page(response_at(FOCUSED_TARGET, &disconnected), FOCUSED_TARGET).is_err());
+
+    assert!(focused_page(response_at(FOCUSED_TARGET, FOCUSED_CHILD), FOCUSED_TARGET).is_err());
+}
+
+#[test]
+fn focused_comment_page_accepts_300_markers_but_rejects_301() {
+    let mut html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    let extra_child = |index: usize| {
+        format!(r#"<shreddit-comment thingid="t1_extra{index}" postid="t3_a1" parentid="t1_focus"><div slot="comment">extra</div></shreddit-comment>"#)
+    };
+    for index in 0..298 {
+        html.push_str(&extra_child(index));
+    }
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_eq!(delta.len(), 299); // 300 markers, including the focus itself.
+    html.push_str(&extra_child(298));
+    assert!(focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).is_err());
+}
+
+#[test]
+fn focused_comment_page_preserves_parent_when_focus_has_no_body() {
+    let bodyless_focus = FOCUS_MARKER.replace(r#"<div slot="comment">focus</div>"#, "");
+    let html = format!("{bodyless_focus}{FOCUSED_CHILD}");
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_focused_child(&delta);
+}
+
+#[test]
+fn focused_comment_page_accepts_gzip() {
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(html.as_bytes()).unwrap();
+    let capture = CapturedResponse {
+        encoding: "gzip".into(),
+        bytes: encoder.finish().unwrap(),
+        ..response_at(FOCUSED_TARGET, "")
+    };
+    let delta = focused_page(capture, FOCUSED_TARGET).unwrap();
+    assert_focused_child(&delta);
+}
+
+#[test]
+fn focused_comment_page_rejects_a_cycle_back_to_the_focus() {
+    let cyclic_focus = FOCUS_MARKER.replace(r#"parentid="t3_a1""#, r#"parentid="t1_child""#);
+    let bodyless_cycle = cyclic_focus.replace(r#"<div slot="comment">focus</div>"#, "");
+    for marker in [cyclic_focus, bodyless_cycle] {
+        let html = format!("{marker}{FOCUSED_CHILD}");
+        assert!(focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).is_err());
+    }
+}
+
+#[test]
+fn focused_comment_page_rejects_matching_urls_outside_the_public_focused_route() {
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    let default_port = "https://www.reddit.com:443/r/soccer/comments/a1/comment/focus";
+    assert_focused_child(&focused_page(response_at(default_port, &html), FOCUSED_TARGET).unwrap());
+    for target in [
+        "http://www.reddit.com/r/soccer/comments/a1/comment/focus",
+        "https://old.reddit.com/r/soccer/comments/a1/comment/focus",
+        "https://www.reddit.com:444/r/soccer/comments/a1/comment/focus",
+        "https://reader@www.reddit.com/r/soccer/comments/a1/comment/focus",
+        "https://@www.reddit.com/r/soccer/comments/a1/comment/focus",
+        "https://www.reddit.com/r/soccer/comments/a1/story/focus",
+    ] {
+        assert!(focused_page(response_at(target, &html), target).is_err(), "{target}");
+    }
+}
+
+#[test]
+fn focused_comment_discovery_and_parsing_agree_on_route_and_id_syntax() {
+    for (post, segment, focus) in [
+        ("a1", "comment", "focus"),
+        ("a1", "story", "focus"),
+        ("", "comment", "focus"),
+        ("a-1", "comment", "focus"),
+        ("a1", "comment", ""),
+        ("a1", "comment", "fo-cus"),
+    ] {
+        let post_id = format!("t3_{post}");
+        let focus_id = format!("t1_{focus}");
+        let path = format!("/r/soccer/comments/{post}/{segment}/{focus}/");
+        let target = format!("https://www.reddit.com{path}");
+        let marker = format!(r#"<shreddit-comment thingid="{focus_id}" postid="{post_id}" permalink="{path}"></shreddit-comment>"#);
+        let child = format!(r#"<shreddit-comment thingid="t1_child" postid="{post_id}" parentid="{focus_id}"><div slot="comment">child</div></shreddit-comment>"#);
+        let html = format!("{marker}{child}");
+        let document = scraper::Html::parse_document(&html);
+        let targets = reddit_modern::focused_comment_targets(&document, &post_id);
+        let parsed = reddit_html::parse_focused_comment_page(
+            response_at(&target, &html),
+            &post_id,
+            &focus_id,
+            &target,
+        );
+        if (post, segment, focus) == ("a1", "comment", "focus") {
+            assert_eq!(targets.get(&focus_id), Some(&target));
+            assert_focused_child(&parsed.unwrap());
+        } else {
+            assert!(targets.is_empty(), "{target}");
+            assert!(parsed.is_err(), "{target}");
+        }
+    }
 }
 
 #[test]

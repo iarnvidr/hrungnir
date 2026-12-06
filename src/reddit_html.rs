@@ -103,7 +103,7 @@ pub fn is_interim(error: &str) -> bool {
     error.starts_with(INTERIM)
 }
 
-fn decode(response: &crate::response_capture::CapturedResponse) -> Result<String> {
+pub(crate) fn decode(response: &crate::response_capture::CapturedResponse) -> Result<String> {
     let mut decoded = Vec::new();
     match response.encoding.as_str() {
         "" | "identity" => decoded = response.bytes.clone(),
