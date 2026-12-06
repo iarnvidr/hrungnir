@@ -48,10 +48,14 @@ fn handle(request: &Value, store: &DesktopStore, deadline: Instant) -> Value {
     }
 }
 
+fn deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "local API deadline")
+}
+
 fn remaining(deadline: Instant) -> io::Result<Duration> {
     let time = deadline.saturating_duration_since(Instant::now());
     if time.is_zero() {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "local API deadline"));
+        return Err(deadline_error());
     }
     Ok(time)
 }
@@ -361,15 +365,13 @@ pub(super) fn start(root: &Path, store: DesktopStore) -> io::Result<Server> {
     Server::launch(Endpoint::bind(path, uid)?, store)
 }
 
-#[cfg(unix)]
 #[derive(Debug)]
-pub enum ClientError {
+pub(super) enum ClientError {
     NotRunning,
     Io(io::Error),
     Protocol(String),
 }
 
-#[cfg(unix)]
 impl std::fmt::Display for ClientError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -380,44 +382,125 @@ impl std::fmt::Display for ClientError {
     }
 }
 
-#[cfg(unix)]
-pub fn client(root: &Path, request: &Value) -> Result<Value, ClientError> {
-    let temp = std::env::temp_dir().canonicalize().map_err(ClientError::Io)?;
-    let uid = effective_uid(&temp).map_err(ClientError::Io)?;
-    let path = socket_path(root, &temp, uid).map_err(ClientError::Io)?;
-    check_private_dir(path.parent().ok_or_else(|| ClientError::Protocol("invalid socket path".into()))?, uid).map_err(ClientError::Io)?;
-    let socket = fs::symlink_metadata(&path).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound { ClientError::NotRunning } else { ClientError::Io(error) }
-    })?;
+fn endpoint_lookup_error(error: io::Error) -> ClientError {
+    match error.kind() {
+        io::ErrorKind::NotFound => ClientError::NotRunning,
+        _ => ClientError::Io(error),
+    }
+}
+
+fn checked_client_path(root: &Path, temp: &Path) -> Result<PathBuf, ClientError> {
+    let uid = effective_uid(temp).map_err(ClientError::Io)?;
+    let path = socket_path(root, temp, uid).map_err(endpoint_lookup_error)?;
+    let dir = path.parent().expect("socket path has an endpoint directory");
+    check_private_dir(dir, uid).map_err(endpoint_lookup_error)?;
+    let socket = fs::symlink_metadata(&path).map_err(endpoint_lookup_error)?;
     if !socket.file_type().is_socket() || socket.uid() != uid || socket.mode() & 0o7777 != 0o600 {
         return Err(ClientError::Io(denied("unsafe local API socket")));
     }
-    let mut stream = UnixStream::connect(&path).map_err(|error| {
-        if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) { ClientError::NotRunning } else { ClientError::Io(error) }
-    })?;
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).map_err(ClientError::Io)?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT)).map_err(ClientError::Io)?;
-    let mut encoded = serde_json::to_vec(request).map_err(|error| ClientError::Protocol(error.to_string()))?;
-    encoded.push(b'\\n');
-    stream.write_all(&encoded).map_err(ClientError::Io)?;
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    while line.len() <= MAX_LINE {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) if byte[0] == b'\\n' => break,
-            Ok(_) => line.push(byte[0]),
+    Ok(path)
+}
+
+async fn connect_client(path: &Path, deadline: Instant) -> Result<tokio::net::UnixStream, ClientError> {
+    loop {
+        remaining(deadline).map_err(ClientError::Io)?;
+        match tokio::net::UnixStream::connect(path).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // Some kernels return EAGAIN instead of queueing a connect when
+            // the listener backlog is full. Retry under the same deadline.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                return Err(ClientError::NotRunning);
+            }
+            Err(error) => return Err(endpoint_lookup_error(error)),
+        }
+    }
+}
+
+async fn exchange(path: &Path, request: &Value, deadline: Instant) -> Result<Value, ClientError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut encoded =
+        serde_json::to_vec(request).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    if encoded.len() > MAX_LINE {
+        return Err(ClientError::Protocol("request too large".into()));
+    }
+    encoded.push(b'\n');
+    let mut stream = connect_client(path, deadline).await?;
+    let mut pending = encoded.as_slice();
+    while !pending.is_empty() {
+        remaining(deadline).map_err(ClientError::Io)?;
+        match stream.write(pending).await {
+            Ok(0) => return Err(ClientError::Io(io::ErrorKind::WriteZero.into())),
+            Ok(count) => pending = &pending[count..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(ClientError::Io(error)),
         }
     }
-    if line.len() > MAX_LINE { return Err(ClientError::Protocol("response too large".into())); }
-    let response: Value = serde_json::from_slice(&line).map_err(|error| ClientError::Protocol(error.to_string()))?;
-    if response.get("v").and_then(Value::as_u64) != Some(1) { return Err(ClientError::Protocol("unsupported response version".into())); }
-    if response.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(ClientError::Protocol(response.get("error").and_then(Value::as_str).unwrap_or("request failed").to_owned()));
+
+    let mut line = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        remaining(deadline).map_err(ClientError::Io)?;
+        let count = match stream.read(&mut chunk).await {
+            Ok(0) => return Err(ClientError::Protocol("response ended before newline".into())),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ClientError::Io(error)),
+        };
+        let newline = chunk[..count].iter().position(|&byte| byte == b'\n');
+        let end = newline.unwrap_or(count);
+        // MAX_LINE includes the required newline.
+        if line.len() + end >= MAX_LINE {
+            return Err(ClientError::Protocol("response too large".into()));
+        }
+        line.extend_from_slice(&chunk[..end]);
+        if newline.is_some() {
+            break;
+        }
     }
-    Ok(response.get("data").cloned().unwrap_or(Value::Null))
+    remaining(deadline).map_err(ClientError::Io)?;
+    let response: Value =
+        serde_json::from_slice(&line).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    if response.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err(ClientError::Protocol("unsupported response version".into()));
+    }
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        let error = response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("request failed");
+        return Err(ClientError::Protocol(error.to_owned()));
+    }
+    response
+        .get("data")
+        .cloned()
+        .ok_or_else(|| ClientError::Protocol("response is missing data".into()))
+}
+
+fn client_exchange(path: &Path, request: &Value, deadline: Instant) -> Result<Value, ClientError> {
+    // A standalone reactor: do not initialize the Tauri runtime for this CLI.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(ClientError::Io)?;
+    runtime.block_on(async {
+        let result =
+            tokio::time::timeout_at(deadline.into(), exchange(path, request, deadline)).await;
+        // Check the deadline even if the operation completed in the same poll.
+        remaining(deadline).map_err(ClientError::Io)?;
+        result.map_err(|_| ClientError::Io(deadline_error()))?
+    })
+}
+
+pub(super) fn client(root: &Path, request: &Value) -> Result<Value, ClientError> {
+    let temp = std::env::temp_dir().canonicalize().map_err(ClientError::Io)?;
+    let path = checked_client_path(root, &temp)?;
+    client_exchange(&path, request, Instant::now() + REQUEST_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -463,9 +546,29 @@ mod tests {
     #[test]
     fn client_round_trips_supported_operations() {
         let dir = TestDir::new();
-        let server = start(&dir.0, dir.store()).unwrap();
+        let store = dir.store();
+        let mut cache = Cache::open(store.path()).unwrap();
+        for id in ["t3_saved", "t3_unsaved"] {
+            let thread: Thread = serde_json::from_value(json!({
+                "id": id, "subreddit": "test", "title": "roundtripneedle", "body": "",
+                "captured_at": 0, "comments": [], "missing": [],
+            }))
+            .unwrap();
+            cache.import(&thread, 1024 * 1024).unwrap();
+        }
+        cache.save_item("t3_saved", "post", "Test", true).unwrap();
+        drop(cache);
+
+        let server = start(&dir.0, store).unwrap();
         assert_eq!(client(&dir.0, &json!({"v":1,"op":"ping"})).unwrap()["pong"], true);
-        assert!(client(&dir.0, &json!({"v":1,"op":"library_list"})).unwrap().is_array());
+        let list = client(&dir.0, &json!({"v":1,"op":"library_list"})).unwrap();
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "t3_saved");
+        let hits = client(&dir.0, &json!({"v":1,"op":"search_cached","query":"roundtripneedle"})).unwrap();
+        let hits = hits.as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["id"], "t3_saved");
         assert!(client(&dir.0, &json!({"v":1,"op":"search_cached","query":"nothing"})).unwrap().is_array());
         server.shutdown();
     }
@@ -474,6 +577,147 @@ mod tests {
     fn missing_socket_reports_not_running() {
         let dir = TestDir::new();
         assert!(matches!(client(&dir.0, &json!({"v":1,"op":"ping"})), Err(ClientError::NotRunning)));
+        assert!(matches!(
+            client(&dir.0.join("missing-root"), &json!({"v":1,"op":"ping"})),
+            Err(ClientError::NotRunning)
+        ));
+        let uid = effective_uid(&dir.0).unwrap();
+        let path = socket_path(&dir.0, &dir.0, uid).unwrap();
+        DirBuilder::new().mode(0o700).create(path.parent().unwrap()).unwrap();
+        assert!(matches!(checked_client_path(&dir.0, &dir.0), Err(ClientError::NotRunning)));
+    }
+
+    #[test]
+    fn client_preserves_unsafe_endpoint_errors() {
+        let dir = TestDir::new();
+        let uid = effective_uid(&dir.0).unwrap();
+        let path = socket_path(&dir.0, &dir.0, uid).unwrap();
+        let parent = path.parent().unwrap();
+        DirBuilder::new().mode(0o700).create(parent).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            checked_client_path(&dir.0, &dir.0),
+            Err(ClientError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        fs::remove_dir(parent).unwrap();
+        symlink(dir.0.join("absent"), parent).unwrap();
+        assert!(matches!(
+            checked_client_path(&dir.0, &dir.0),
+            Err(ClientError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    // Drain the request before replying so closing the mock peer can't reset
+    // the connection with unread request bytes.
+    fn accept_request(listener: UnixListener) -> UnixStream {
+        use std::io::{BufRead, BufReader};
+
+        let deadline = deadline();
+        listener.set_nonblocking(true).unwrap();
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    remaining(deadline).expect("mock peer did not receive a connection");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("mock peer could not accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let mut bytes = Vec::new();
+        BufReader::new(&stream)
+            .read_until(b'\n', &mut bytes)
+            .unwrap();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        stream
+    }
+
+    #[test]
+    fn client_requires_newline_and_data() {
+        let dir = TestDir::new();
+        for (response, expected) in [
+            (r#"{"v":1,"ok":true,"data":[]}"#.to_owned(), "newline"),
+            (format!("{}\n", json!({"v":1,"ok":true})), "missing data"),
+        ] {
+            let path = dir.0.join("mock.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let worker = thread::spawn(move || {
+                accept_request(listener).write_all(response.as_bytes()).unwrap();
+            });
+            assert!(matches!(
+                client_exchange(&path, &json!({"v":1,"op":"ping"}), deadline()),
+                Err(ClientError::Protocol(error)) if error.contains(expected)
+            ));
+            worker.join().unwrap();
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn client_response_budget_includes_newline() {
+        let dir = TestDir::new();
+        for size in [MAX_LINE, MAX_LINE + 1] {
+            let path = dir.0.join("mock.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let padding = size - encode_response(&json!({"v":1,"ok":true,"data":""})).unwrap().len();
+            let response = format!("{}\n", json!({"v":1,"ok":true,"data":"x".repeat(padding)}));
+            assert_eq!(response.len(), size);
+            let worker = thread::spawn(move || {
+                // The client may close while the over-budget reply is being sent.
+                let _ = accept_request(listener).write_all(response.as_bytes());
+            });
+            let result = client_exchange(&path, &json!({"v":1,"op":"ping"}), deadline());
+            worker.join().unwrap();
+            if size == MAX_LINE {
+                assert_eq!(result.unwrap().as_str().unwrap().len(), padding);
+            } else {
+                assert!(matches!(result, Err(ClientError::Protocol(error)) if error == "response too large"));
+            }
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn client_deadline_expires_despite_response_progress() {
+        let dir = TestDir::new();
+        let path = dir.0.join("mock.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let worker = thread::spawn(move || {
+            let mut stream = accept_request(listener);
+            // Valid JSON whitespace arrives more often than the client timeout,
+            // but completing the response would exceed the total budget.
+            for _ in 0..120 {
+                if stream.write_all(b" ").is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let _ = writeln!(stream, "{}", json!({"v":1,"ok":true,"data":true}));
+        });
+        let started = Instant::now();
+        let result = client_exchange(
+            &path,
+            &json!({"v":1,"op":"ping"}),
+            started + Duration::from_millis(250),
+        );
+        let elapsed = started.elapsed();
+        worker.join().unwrap();
+        assert!(matches!(result, Err(ClientError::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
+        assert!(elapsed < Duration::from_secs(2), "client took {elapsed:?}");
+    }
+
+    #[test]
+    fn expired_client_deadline_does_not_connect() {
+        let dir = TestDir::new();
+        let path = dir.0.join("mock.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let result = client_exchange(&path, &json!({"v":1,"op":"ping"}), Instant::now());
+        assert!(matches!(result, Err(ClientError::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 
     #[test]

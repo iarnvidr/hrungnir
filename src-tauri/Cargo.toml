@@ -9,6 +9,7 @@ license = "Apache-2.0"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+dirs = "7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tauri = { version = "2", features = ["unstable", "macos-proxy", "protocol-asset"] }
 url = "2"
@@ -20,7 +21,7 @@ sha2 = "0.10"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2.14"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "2"

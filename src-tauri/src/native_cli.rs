@@ -1,4 +1,4 @@
-//! Live Reddit CLI commands routed through the Tauri/WKWebView event loop.
+//! Packaged CLI dispatch and live Reddit commands routed through Tauri/WKWebView.
 
 use crate::browser::Browser;
 use serde_json::json;
@@ -26,6 +26,15 @@ pub struct Request {
     pub command: Command,
 }
 
+pub enum Mode {
+    Legacy,
+    Live(Request),
+    Running {
+        data_dir: Option<PathBuf>,
+        request: serde_json::Value,
+    },
+}
+
 fn exit_code(success: bool) -> i32 {
     if success {
         0
@@ -47,7 +56,12 @@ fn take_value(args: &[String], index: &mut usize, option: &str) -> Result<String
     Ok(value.clone())
 }
 
-pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
+pub fn has_running_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--running" || arg.starts_with("--running="))
+}
+
+pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String> {
     let mut remaining = Vec::new();
     let mut data_dir = None;
     let mut index = 0;
@@ -56,20 +70,43 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             if data_dir.is_some() {
                 return Err("--data-dir may be specified once".into());
             }
-            data_dir = Some(PathBuf::from(take_value(args, &mut index, "--data-dir")?));
+            let value = take_value(args, &mut index, "--data-dir")?;
+            if value.is_empty() {
+                return Err("--data-dir requires a nonempty directory".into());
+            }
+            data_dir = Some(PathBuf::from(value));
         } else {
             remaining.push(args[index].clone());
             index += 1;
         }
     }
-    let Some(verb) = remaining.first().map(String::as_str) else {
-        return Ok(None);
-    };
-    if !matches!(verb, "fetch-reddit" | "search-reddit") {
-        return Ok(None);
+    // A malformed running request must not fall through to a cache-opening CLI.
+    if has_running_flag(&remaining) {
+        if !running_supported {
+            return Err("--running is only supported on Unix".into());
+        }
+        let fields: Vec<_> = remaining.iter().map(String::as_str).collect();
+        let request = match fields.as_slice() {
+            ["--running", "library", "list"] => json!({"v":1,"op":"library_list"}),
+            ["--running", "search", query]
+                if !query.starts_with("--") && !query.trim().is_empty() =>
+            {
+                json!({"v":1,"op":"search_cached","query":query})
+            }
+            _ => {
+                return Err(
+                    "Usage: --cli [--data-dir DIR] --running library list | search QUERY".into(),
+                );
+            }
+        };
+        return Ok(Mode::Running { data_dir, request });
     }
-    let mut args = remaining;
-    let verb = args.remove(0);
+    let Some((verb, args)) = remaining.split_first() else {
+        return Ok(Mode::Legacy);
+    };
+    if !matches!(verb.as_str(), "fetch-reddit" | "search-reddit") {
+        return Ok(Mode::Legacy);
+    }
     let positional = args
         .first()
         .filter(|value| !value.starts_with("--"))
@@ -91,14 +128,18 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--sort" => sort = take_value(&args, &mut index, "--sort")?,
-            "--period" => period = take_value(&args, &mut index, "--period")?,
+            "--sort" => sort = take_value(args, &mut index, "--sort")?,
+            "--period" => period = take_value(args, &mut index, "--period")?,
             "--pages" if verb == "fetch-reddit" => {
-                pages = take_value(&args, &mut index, "--pages")?.parse().map_err(|_| "--pages must be between 1 and 20")?;
-                if !(1..=20).contains(&pages) { return Err("--pages must be between 1 and 20".into()); }
+                pages = take_value(args, &mut index, "--pages")?
+                    .parse()
+                    .map_err(|_| "--pages must be between 1 and 20")?;
+                if !(1..=20).contains(&pages) {
+                    return Err("--pages must be between 1 and 20".into());
+                }
             }
             "--subreddit" if verb == "search-reddit" => {
-                subreddit = Some(take_value(&args, &mut index, "--subreddit")?);
+                subreddit = Some(take_value(args, &mut index, "--subreddit")?);
             }
             "--smart" if verb == "search-reddit" => {
                 smart = true;
@@ -139,7 +180,7 @@ pub fn parse(args: &[String]) -> Result<Option<Request>, String> {
             smart,
         }
     };
-    Ok(Some(Request { data_dir, command }))
+    Ok(Mode::Live(Request { data_dir, command }))
 }
 
 pub async fn run(app: AppHandle, browser: Arc<Browser>, request: Request) {
@@ -200,8 +241,83 @@ pub async fn run(app: AppHandle, browser: Arc<Browser>, request: Request) {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_output, exit_code, parse, Command};
+    use super::{dispatch, error_output, exit_code, Command, Mode, Request};
     use serde_json::json;
+
+    fn live(args: &[String]) -> Request {
+        let Mode::Live(request) = dispatch(args, cfg!(unix)).unwrap() else {
+            panic!("expected a live CLI request");
+        };
+        request
+    }
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn local_api_running_dispatch_accepts_shared_options_before_or_after() {
+        for (command, expected) in [
+            (
+                args(&["--data-dir", "/tmp/library", "--running", "library", "list"]),
+                json!({"v":1,"op":"library_list"}),
+            ),
+            (
+                args(&[
+                    "--running", "search", "cached comment", "--data-dir", "/tmp/library",
+                ]),
+                json!({"v":1,"op":"search_cached","query":"cached comment"}),
+            ),
+        ] {
+            let Mode::Running { data_dir, request } = dispatch(&command, true).unwrap() else {
+                panic!("expected a running CLI request");
+            };
+            assert_eq!(
+                data_dir.as_deref(),
+                Some(std::path::Path::new("/tmp/library"))
+            );
+            assert_eq!(request, expected);
+        }
+        assert!(matches!(
+            dispatch(&args(&["--running", "library", "list"]), true),
+            Ok(Mode::Running { data_dir: None, .. })
+        ));
+    }
+
+    #[test]
+    fn local_api_running_dispatch_rejects_bad_args_before_legacy() {
+        for command in [
+            &["--running"][..],
+            &["--running=true", "library", "list"],
+            &["--running", "library", "list", "--data-dir"],
+            &["--data-dir", "--running", "library", "list"],
+            &["--data-dir", "", "--running", "library", "list"],
+            &[
+                "--data-dir", "/tmp/a", "--running", "library", "list", "--data-dir", "/tmp/b",
+            ],
+            &["--running", "library", "remove", "t3_post"],
+            &["--running", "search", "--sort"],
+            &["--running", "search", ""],
+            &["library", "list", "--running"],
+            &["--running", "--running", "library", "list"],
+        ] {
+            assert!(
+                dispatch(&args(command), true).is_err(),
+                "accepted {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_api_running_dispatch_rejects_non_unix() {
+        match dispatch(
+            &args(&["--data-dir", "/tmp/library", "--running", "library", "list"]),
+            false,
+        ) {
+            Err(error) => assert!(error.contains("Unix")),
+            Ok(_) => panic!("non-Unix request must not reach any CLI mode"),
+        }
+    }
 
     #[test]
     fn live_listing_cli_keeps_defaults_and_data_directory() {
@@ -211,7 +327,7 @@ mod tests {
             "--data-dir".into(),
             "/tmp/hrungnir-cli".into(),
         ];
-        let request = parse(&args).unwrap().unwrap();
+        let request = live(&args);
         assert_eq!(
             request.data_dir.as_deref().unwrap(),
             std::path::Path::new("/tmp/hrungnir-cli")
@@ -233,7 +349,7 @@ mod tests {
             "--period".into(),
             "week".into(),
         ];
-        let request = parse(&args).unwrap().unwrap();
+        let request = live(&args);
         assert_eq!(
             request.data_dir.as_deref().unwrap(),
             std::path::Path::new("/tmp/hrungnir-cli")
@@ -246,11 +362,11 @@ mod tests {
     #[test]
     fn live_listing_cli_page_count_is_bounded_for_paging_checks() {
         let args = ["fetch-reddit".into(), "soccer".into(), "--pages".into(), "2".into()];
-        let request = parse(&args).unwrap().unwrap();
+        let request = live(&args);
         assert!(matches!(request.command, Command::Listing { pages: 2, .. }));
         for count in ["0", "21", "many"] {
             let args = ["fetch-reddit".into(), "soccer".into(), "--pages".into(), count.into()];
-            assert!(parse(&args).is_err());
+            assert!(dispatch(&args, cfg!(unix)).is_err());
         }
     }
 
@@ -267,7 +383,7 @@ mod tests {
             "week".into(),
             "--no-smart".into(),
         ];
-        let request = parse(&args).unwrap().unwrap();
+        let request = live(&args);
         assert!(
             matches!(request.command, Command::Search { query, subreddit, sort, period, smart } if query == "blue team goal" && subreddit.as_deref() == Some("soccer") && sort == "new" && period == "week" && !smart)
         );
@@ -281,13 +397,13 @@ mod tests {
             "search".into(),
             "rust".into(),
         ];
-        assert!(parse(&args).unwrap().is_none());
+        assert!(matches!(dispatch(&args, cfg!(unix)), Ok(Mode::Legacy)));
     }
 
     #[test]
     fn live_cli_rejects_invalid_inputs_and_emits_structured_errors() {
         let missing = ["fetch-reddit".into()];
-        assert!(parse(&missing).is_err());
+        assert!(dispatch(&missing, cfg!(unix)).is_err());
         let duplicate = [
             "fetch-reddit".into(),
             "soccer".into(),
@@ -296,14 +412,14 @@ mod tests {
             "--data-dir".into(),
             "/tmp/b".into(),
         ];
-        assert!(parse(&duplicate).is_err());
+        assert!(dispatch(&duplicate, cfg!(unix)).is_err());
         let invalid_sort = [
             "fetch-reddit".into(),
             "soccer".into(),
             "--sort".into(),
             "relevance".into(),
         ];
-        assert!(parse(&invalid_sort).is_err());
+        assert!(dispatch(&invalid_sort, cfg!(unix)).is_err());
         let output = error_output(
             "fetch-reddit",
             json!({"subreddit":"soccer"}),

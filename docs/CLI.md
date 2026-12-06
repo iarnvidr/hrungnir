@@ -31,6 +31,8 @@ hrungnir --cli doctor
 
 Replace example URLs/IDs with the chosen item. `library save` protects an already-cached post; `save-url` downloads one explicitly selected linked article/video/image. Saves default to forever. `library remove ID` releases library membership/protection without immediately deleting files. `groups delete ID` removes the policy and membership, returning those subreddits to global defaults.
 
+On Unix, `--cli --running` talks only to an already-running app; it does not start the app or open the cache itself. Running-mode `library list` returns a bounded JSON array of saved-item summaries, not the legacy `{groups, items}` object. Running-mode `search QUERY` searches saved items (including their cached comments), not the whole cache as legacy `search QUERY` does.
+
 `search QUERY` and `library search QUERY` stay local. `search-reddit QUERY` acquires public Reddit search results; add `--subreddit NAME` for a community-scoped search. Live commands accept `--sort` and `--period` options and return a nonzero process status with JSON error output if acquisition fails. An empty search is a successful empty result. Reddit routes that redirect outside public community pages, such as the current `/r/all` redirect, remain unavailable; the CLI does not follow them into account or home pages.
 
 `fetch-reddit --pages N` requests 1–20 subreddit-listing pages (default 1). The first page contains the posts Reddit server-rendered for that listing; it can have fewer than 25 posts. Each later page consumes one validated continuation fragment and returns at most 25 posts, along with an opaque cursor and explicit exhaustion state. Pagination deduplicates post IDs and keeps complete cached post bodies/comments locally; listing rows carry source-reported `comment_count` separately from the cached comment subset. A listing refresh can update that total without replacing the cached discussion. Search results do not currently paginate. Cursors are tied to the listing scope and expire after 15 minutes; refresh the listing if one expires.
@@ -45,7 +47,7 @@ Use JSON `null` instead of hours for forever. Each subreddit can belong to one g
 
 Link imports accept an array of HTTPS URL strings or `{"items":[{"url":"https://example.org/story","title":"Story"}]}`, plus Netscape bookmark HTML. The optional collection applies to the imported list. These are bookmarks, not downloaded articles; import reports `downloads_started: 0`. Existing archive imports preserve full saved text/media and organization. JSON/HTML imports are limited to 4 MiB/10,000 entries.
 
-The default data directory is the installed app's existing identifier namespace. `--data-dir` and `HRUNGNIR_DATA_DIR` apply to both local and live CLI commands. To work on an isolated library:
+The default data directory is the installed app's existing identifier namespace. In running mode, the client uses the same default resolver as the desktop app, including the identifier compiled into that build (so development and production builds are separate). To select a nondefault running endpoint, pass `--data-dir DIR` or set `HRUNGNIR_DATA_DIR` to the data directory used by that app instance. `--data-dir` takes precedence over the environment variable. Both overrides also apply to local and live CLI commands. To work on an isolated library:
 
 ```sh
 hrungnir --cli --data-dir /path/to/library library list
