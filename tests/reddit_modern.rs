@@ -175,6 +175,15 @@ fn focused_comment_page_preserves_parent_when_focus_has_no_body() {
 }
 
 #[test]
+fn focused_comment_page_with_context_parent_and_no_replies_returns_empty_delta() {
+    let parent = r#"<shreddit-comment thingid="t1_parent" postid="t3_a1" parentid="t3_a1"><div slot="comment">parent</div></shreddit-comment>"#;
+    let focus = FOCUS_MARKER.replace(r#"parentid="t3_a1""#, r#"parentid="t1_parent""#);
+    let html = format!("{parent}{focus}");
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert!(delta.is_empty());
+}
+
+#[test]
 fn focused_comment_page_with_only_the_focus_returns_an_empty_delta() {
     let bodyless_focus = FOCUS_MARKER.replace(r#"<div slot="comment">focus</div>"#, "");
     for marker in [FOCUS_MARKER, bodyless_focus.as_str()] {

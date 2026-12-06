@@ -180,7 +180,28 @@ pub fn parse_focused_comment_page(
     };
     collect_comments_inner(&document, &mut thread, false);
     let included = branch_descendant_ids(&thread.comments, focus_id);
-    if included.is_empty() && thread.comments.iter().any(|comment| comment.id != focus_id) {
+    let mut ancestors = HashSet::new();
+    let mut parent_id = thread
+        .comments
+        .iter()
+        .find(|comment| comment.id == focus_id)
+        .map(|comment| comment.parent_id.as_str());
+    while let Some(parent) = parent_id {
+        if parent == post_id || !ancestors.insert(parent.to_owned()) {
+            break;
+        }
+        parent_id = thread
+            .comments
+            .iter()
+            .find(|comment| comment.id == parent)
+            .map(|comment| comment.parent_id.as_str());
+    }
+    if included.is_empty()
+        && thread
+            .comments
+            .iter()
+            .any(|comment| comment.id != focus_id && !ancestors.contains(&comment.id))
+    {
         return Err("Focused response had no usable descendants".into());
     }
     let mut budget = 0;
