@@ -95,6 +95,34 @@ fn focused_comment_page_charges_body_budget_only_to_requested_branch() {
 }
 
 #[test]
+fn focused_comment_page_prunes_descendants_of_a_truncated_parent() {
+    let body = "x".repeat(3000);
+    let mut html = comment("focus", None, "alice", 0, &body, "");
+    // The focus is free. Both nested replies and 115 direct replies fit, but
+    // the nested replies' common ancestor arrives after the budget runs out.
+    html.push_str(&comment("greatgrandchild", Some("t1_grandchild"), "alice", 3, "short", ""));
+    html.push_str(&comment("grandchild", Some("t1_parent"), "alice", 2, &body, ""));
+    for index in 0..115 {
+        html.push_str(&comment(
+            &format!("reply{index}"),
+            Some("t1_focus"),
+            "alice",
+            1,
+            &body,
+            "",
+        ));
+    }
+    html.push_str(&comment("parent", Some("t1_focus"), "alice", 1, &body, ""));
+
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_eq!(delta.len(), 115);
+    for (index, reply) in delta.iter().enumerate() {
+        assert_eq!(reply.id, format!("t1_reply{index}"));
+        assert_eq!(reply.parent_id, "t1_focus");
+    }
+}
+
+#[test]
 fn focused_comment_page_rejects_target_for_different_post_or_focus() {
     let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
     let valid = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
@@ -144,6 +172,15 @@ fn focused_comment_page_preserves_parent_when_focus_has_no_body() {
     let html = format!("{bodyless_focus}{FOCUSED_CHILD}");
     let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
     assert_focused_child(&delta);
+}
+
+#[test]
+fn focused_comment_page_with_only_the_focus_returns_an_empty_delta() {
+    let bodyless_focus = FOCUS_MARKER.replace(r#"<div slot="comment">focus</div>"#, "");
+    for marker in [FOCUS_MARKER, bodyless_focus.as_str()] {
+        let delta = focused_page(response_at(FOCUSED_TARGET, marker), FOCUSED_TARGET).unwrap();
+        assert!(delta.is_empty());
+    }
 }
 
 #[test]
@@ -416,6 +453,32 @@ fn post_page_reads_nested_comments_and_ignores_related_posts() {
             ("t1_c3", "t3_a1", Some("carol"), "Second thread"),
         ]
     );
+}
+
+#[test]
+fn post_page_keeps_the_comment_prefix_within_the_original_body_budget() {
+    let body = "x".repeat(3000);
+    let comments = (0..170)
+        .map(|index| {
+            // The first reply's parent lies just outside the retained prefix.
+            let parent = (index == 0).then_some("t1_c116");
+            comment(&format!("c{index}"), parent, "alice", 0, &body, "")
+        })
+        .collect::<String>();
+    let detail_post = post("a1", "soccer", "text", "", "");
+    let html = format!("{detail_post}<shreddit-comment-tree>{comments}</shreddit-comment-tree>");
+    let page = reddit_html::parse(response("/r/soccer/comments/a1/story_a1/", &html)).unwrap();
+
+    assert_eq!(page.threads.len(), 1);
+    let thread = &page.threads[0];
+    assert_eq!(thread.id, "t3_a1");
+    assert_eq!(thread.comments_status.as_deref(), Some("partial_proxy"));
+    assert_eq!(thread.comments.len(), 116);
+    for (index, reply) in thread.comments.iter().enumerate() {
+        assert_eq!(reply.id, format!("t1_c{index}"));
+        assert_eq!(reply.parent_id, "t3_a1");
+        assert_eq!(reply.body.len(), 3000);
+    }
 }
 
 #[test]
