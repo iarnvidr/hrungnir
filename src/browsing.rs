@@ -199,8 +199,10 @@ pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
             "t" => "all",
             _ => "",
         };
-        let expected = requested.get(key).copied().unwrap_or(default);
-        fields.get(key).is_some_and(|value| expected == value)
+        let expected: &str = requested.get(key).map(|value| value.as_ref()).unwrap_or(default);
+        fields
+            .get(key)
+            .is_some_and(|value| value.as_ref() == expected)
     })
 }
 
@@ -370,6 +372,22 @@ pub struct PageCapture {
     /// or exchanged capture.
     #[serde(skip)]
     pub more_url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_partial_matches;
+    use url::Url;
+
+    #[test]
+    fn search_partial_matches_cow_query_values() {
+        let scope = Url::parse("https://www.reddit.com/search/?q=rust").unwrap();
+        let matching = Url::parse("https://www.reddit.com/svc/shreddit/search?cursor=next&q=rust&sort=relevance&t=all").unwrap();
+        let mismatching = Url::parse("https://www.reddit.com/svc/shreddit/search?cursor=next&q=other&sort=relevance&t=all").unwrap();
+
+        assert!(search_partial_matches(&scope, &matching));
+        assert!(!search_partial_matches(&scope, &mismatching));
+    }
 }
 
 impl PageCapture {
