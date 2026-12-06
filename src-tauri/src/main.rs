@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 mod browser;
+mod browser_api;
 mod web_links;
 mod connection_test;
 mod native_cli;
@@ -1282,6 +1283,7 @@ fn main() {
         .is_some_and(|arg| matches!(arg.as_str(), "--support-export" | "--connection-test"))
         || live_cli_request.is_some()
         || (cfg!(debug_assertions) && std::env::var_os("HRUNGNIR_NATIVE_PROBE").is_some());
+    let browser_preview = !utility && arguments.iter().any(|arg| arg == "--browser-preview");
     let mut builder = tauri::Builder::default().manage(PendingAppLinks::default());
     if !utility {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -1434,6 +1436,14 @@ fn main() {
                     }
                 }
             });
+            if browser_preview {
+                match browser_api::start(app.state::<DesktopStore>().inner().clone()) {
+                    Ok(server) => {
+                        app.manage(server);
+                    }
+                    Err(_) => eprintln!("Hrungnir browser preview unavailable"),
+                }
+            }
             if let Some(request) = live_cli_request.take() {
                 tauri::async_runtime::spawn(native_cli::run(
                     app.handle().clone(),
@@ -1513,8 +1523,11 @@ fn main() {
         .build(desktop_context())
         .expect("could not start Hrungnir");
     app.run(|handle, event| {
-        #[cfg(unix)]
         if matches!(&event, tauri::RunEvent::Exit) {
+            if let Some(server) = handle.try_state::<browser_api::Server>() {
+                server.shutdown();
+            }
+            #[cfg(unix)]
             if let Some(server) = handle.try_state::<local_api::Server>() {
                 server.shutdown();
             }

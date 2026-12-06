@@ -41,11 +41,12 @@ func (m *HrungnirCi) CoreRustTests(ctx context.Context, source *dagger.Directory
 		WithExec([]string{"cargo", "test", "--locked"}).Stdout(ctx)
 }
 
-// TauriTests runs Tauri clippy and the Unix-only local API socket tests.
+// TauriTests runs Tauri clippy and the local socket and browser preview API tests.
 func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (string, error) {
 	return rustContainer(source).
 		WithExec([]string{"cargo", "clippy", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--all-targets"}).
-		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).Stdout(ctx)
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "browser_api"}).Stdout(ctx)
 }
 
 // Hygiene runs packaging policy checks.
