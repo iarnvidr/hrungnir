@@ -255,6 +255,15 @@ fn search_continuations_are_exact_and_bound_to_query_scope_sort_and_period() {
     assert!(search_partial_path(global_next.path(), global_next.query()));
     assert!(search_partial_matches(&global, &global_next));
 
+    let default_scope = Url::parse("https://www.reddit.com/search/?q=rust").unwrap();
+    assert!(search_partial_matches(&default_scope, &global_next));
+    for (sort, period) in [("new", "all"), ("relevance", "week")] {
+        let different = Url::parse(&format!(
+            "https://www.reddit.com/svc/shreddit/search/?cursor=x&q=rust&sort={sort}&t={period}"
+        )).unwrap();
+        assert!(!search_partial_matches(&default_scope, &different));
+    }
+
     let scoped = Url::parse(&search_url("borrow checker", Some("rust"), "new", "week").unwrap()).unwrap();
     let scoped_next = Url::parse(
         "https://www.reddit.com/svc/shreddit/r/rust/search/?cursor=opaque2&q=borrow+checker&sort=new&t=week",

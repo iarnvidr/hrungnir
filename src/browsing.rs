@@ -194,7 +194,13 @@ pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
     let fields: std::collections::HashMap<_, _> = continuation.query_pairs().collect();
     let requested: std::collections::HashMap<_, _> = scope.query_pairs().collect();
     ["q", "sort", "t"].into_iter().all(|key| {
-        fields.get(key).is_some_and(|value| requested.get(key).is_some_and(|requested| requested == value))
+        let default = match key {
+            "sort" => "relevance",
+            "t" => "all",
+            _ => "",
+        };
+        let expected = requested.get(key).copied().unwrap_or(default);
+        fields.get(key).is_some_and(|value| expected == value)
     })
 }
 
