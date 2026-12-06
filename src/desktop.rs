@@ -366,6 +366,10 @@ impl DesktopStore {
     }
 
     pub fn capture_page(&self, json: &str) -> Result<usize> {
+        self.capture_page_inner(json, || {})
+    }
+
+    fn capture_page_inner(&self, json: &str, before_listing_write: impl FnOnce()) -> Result<usize> {
         if json.len() > 512 * 1024 {
             return Err("Page capture exceeds 512 KiB".into());
         }
@@ -376,10 +380,35 @@ impl DesktopStore {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        let mut threads = Vec::with_capacity(page.threads.len());
-        for mut thread in page.threads {
+        if listing && !page.threads.is_empty() {
+            // A comment merge must either commit before these reads or wait
+            // until the refreshed listing has been written.
+            cache.import_batch_immediate(PAYLOAD_BUDGET, |tx| {
+                let threads = Self::prepare_capture_threads(page.threads, now, true, |id| {
+                    Cache::read_from(tx, id)
+                })?;
+                before_listing_write();
+                Ok(threads)
+            })?;
+        } else {
+            let threads =
+                Self::prepare_capture_threads(page.threads, now, listing, |id| cache.read(id))?;
+            cache.import_batch(&threads, PAYLOAD_BUDGET)?;
+        }
+        cache.save_browser(&page.url, page.scroll_y)?;
+        Ok(cache.list()?.len())
+    }
+
+    fn prepare_capture_threads(
+        captured: Vec<Thread>,
+        now: i64,
+        listing: bool,
+        mut read: impl FnMut(&str) -> Result<Option<Thread>>,
+    ) -> Result<Vec<Thread>> {
+        let mut threads = Vec::with_capacity(captured.len());
+        for mut thread in captured {
             thread.captured_at = now;
-            if let Some(previous) = cache.read(&thread.id)? {
+            if let Some(previous) = read(&thread.id)? {
                 // Listings and search results describe a post, not a freshly
                 // acquired discussion. Keep its complete cached content and
                 // media identity until a real detail response replaces them.
@@ -465,9 +494,20 @@ impl DesktopStore {
             }
             threads.push(thread);
         }
-        cache.import_batch(&threads, PAYLOAD_BUDGET)?;
-        cache.save_browser(&page.url, page.scroll_y)?;
-        Ok(cache.list()?.len())
+        Ok(threads)
+    }
+
+    /// Append unseen comments and refresh retention in one cache transaction.
+    pub fn merge_comment_page(
+        &self,
+        id: &str,
+        permalink: &str,
+        requested_parent: &str,
+        page: Vec<crate::Comment>,
+    ) -> Result<(Thread, usize)> {
+        let mut cache = Cache::open(&self.path)?;
+        let now = (crate::diagnostics::now_ms() / 1000) as i64;
+        cache.merge_comment_page(id, permalink, requested_parent, page, now, PAYLOAD_BUDGET)
     }
 
     pub fn browser_position(&self) -> Result<Option<(String, f64)>> {
@@ -671,6 +711,85 @@ mod tests {
         let sqlite = error.downcast_ref::<rusqlite::Error>().unwrap();
         assert_eq!(sqlite.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn listing_refresh_blocks_comment_merge_between_read_and_write() {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let mut merger = Cache::open(store.path()).unwrap();
+        // In WAL mode a read-only transaction would not block the merge.
+        let journal_mode: String = merger
+            .0
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        merger.0.busy_timeout(Duration::ZERO).unwrap();
+
+        let now = (crate::diagnostics::now_ms() / 1000) as i64;
+        let permalink = "https://www.reddit.com/r/offline_lab/comments/fixture/title/";
+        let mut original: Thread =
+            serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+        original.captured_at = now;
+        original.permalink = Some(permalink.into());
+        original.source = Some("proxy".into());
+        original.comments_status = Some("partial_proxy".into());
+        original.comments.truncate(1);
+        merger.import(&original, PAYLOAD_BUDGET).unwrap();
+
+        let mut listing = serde_json::to_value(&original).unwrap();
+        listing["title"] = serde_json::json!("Refreshed title");
+        listing["comments"] = serde_json::json!([]);
+        listing["missing"] = serde_json::json!([]);
+        listing["comments_status"] = serde_json::json!("not_loaded");
+        let page = serde_json::json!({
+            "url": "https://www.reddit.com/r/offline_lab/hot/",
+            "scroll_y": 0.0,
+            "threads": [listing],
+        })
+        .to_string();
+        let mut merge = || {
+            merger.merge_comment_page(
+                &original.id,
+                permalink,
+                "t1_parent",
+                vec![crate::Comment {
+                    id: "t1_reply".into(),
+                    parent_id: "t1_parent".into(),
+                    body: "concurrentreplyneedle".into(),
+                    ..Default::default()
+                }],
+                now,
+                PAYLOAD_BUDGET,
+            )
+        };
+
+        let mut attempted = false;
+        store
+            .capture_page_inner(&page, || {
+                attempted = true;
+                let error = merge().unwrap_err();
+                let sqlite = error.downcast_ref::<rusqlite::Error>().unwrap();
+                assert_eq!(
+                    sqlite.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+            })
+            .unwrap();
+        assert!(attempted);
+
+        // The merge can commit after the listing writes. The next listing must
+        // then see that committed reply in its preservation read.
+        let (merged, added) = merge().unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(merged.title, "Refreshed title");
+        store.capture_page(&page).unwrap();
+        let cached = merger.read(&original.id).unwrap().unwrap();
+        assert_eq!(cached.comments, merged.comments);
+        let hits = merger.search("concurrentreplyneedle", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, original.id);
+        assert_eq!(hits[0].comment_id.as_deref(), Some("t1_reply"));
     }
 
     #[test]
