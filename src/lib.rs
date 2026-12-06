@@ -11,6 +11,7 @@ pub mod app_links;
 pub mod browsing;
 pub mod search_query;
 pub mod ca;
+pub mod comment_pages;
 pub mod cli;
 pub mod desktop;
 pub mod diagnostics;
