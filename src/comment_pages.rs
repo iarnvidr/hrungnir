@@ -18,7 +18,10 @@ pub fn merge_page(thread: &mut Thread, requested_parent: &str, page: Vec<Comment
             || comment.body.chars().count() > 3000 {
             return Err("comment page contains an invalid comment identity".into());
         }
-        if !fresh.contains_key(&comment.id) { order.push(comment.id.clone()); }
+        if fresh.contains_key(&comment.id) {
+            return Err("comment page contains duplicate comment IDs".into());
+        }
+        order.push(comment.id.clone());
         fresh.insert(comment.id.clone(), comment);
     }
     for comment in fresh.values() {

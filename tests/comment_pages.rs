@@ -32,13 +32,20 @@ fn rejects_cycle() {
 }
 
 #[test]
-fn duplicate_ids_are_deduped_in_first_order_with_fresh_value() {
+fn rejects_duplicate_ids_atomically() {
     let mut t = thread();
-    let mut newer = c("t1_new", "t1_parent");
-    newer.body = "newest".into();
-    assert_eq!(merge_page(&mut t, "t1_parent", vec![c("t1_new", "t1_parent"), c("t1_next", "t1_parent"), newer]).unwrap(), 2);
-    assert_eq!(t.comments.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["t1_parent", "t1_new", "t1_next"]);
-    assert_eq!(t.comments[1].body, "newest");
+    let before = serde_json::to_string(&t).unwrap();
+    let mut later = c("t1_new", "t1_parent");
+    later.body = "later representation".into();
+    assert!(merge_page(
+        &mut t,
+        "t1_parent",
+        vec![c("t1_new", "t1_parent"), later],
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("duplicate comment IDs"));
+    assert_eq!(serde_json::to_string(&t).unwrap(), before);
 }
 
 #[test]

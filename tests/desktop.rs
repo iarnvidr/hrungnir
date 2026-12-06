@@ -300,8 +300,12 @@ fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
     reddit_offline::Cache::open(&path).unwrap().import(&thread, reddit_offline::desktop::PAYLOAD_BUDGET).unwrap();
     store.save_position(&thread.id, "t1_parent").unwrap();
     let delta = vec![reddit_offline::Comment { id: "t1_reply".into(), parent_id: "t1_parent".into(), body: "unique reply needle".into(), ..Default::default() }];
+    let old_captured_at = store.read(&thread.id).unwrap().unwrap().captured_at;
+    std::thread::sleep(std::time::Duration::from_secs(1));
     let (_, added) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", delta).unwrap();
     assert_eq!(added, 1);
+    let refreshed_captured_at = store.read(&thread.id).unwrap().unwrap().captured_at;
+    assert!(refreshed_captured_at > old_captured_at, "successful page merge refreshes retention");
     let (_, replayed) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", vec![]).unwrap();
     assert_eq!(replayed, 0);
     drop(store);

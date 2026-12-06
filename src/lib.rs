@@ -250,11 +250,11 @@ impl Cache {
         budget: u64,
     ) -> Result<(Thread, usize)> {
         let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<(String, i64)> = tx.query_row(
-            "SELECT payload,bytes FROM threads WHERE id=?1", [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+        let payload: Option<String> = tx.query_row(
+            "SELECT payload FROM threads WHERE id=?1", [id],
+            |r| r.get(0),
         ).optional()?;
-        let (payload, old_bytes) = row.ok_or("thread not cached")?;
+        let payload = payload.ok_or("thread not cached")?;
         let mut thread: Thread = serde_json::from_str(&payload)?;
         if !matches!(thread.source.as_deref(), Some("browser" | "proxy"))
             || thread.permalink.as_deref() != Some(permalink)
@@ -271,6 +271,7 @@ impl Cache {
         )?;
         if frozen { return Err("cannot merge comments into keep-forever thread".into()); }
         let added = crate::comment_pages::merge_page(&mut thread, requested_parent, page)?;
+        thread.captured_at = now;
         let payload = serde_json::to_string(&thread)?;
         let bytes = payload.len() as i64;
         if bytes as u64 > crate::desktop::IMPORT_LIMIT as u64 { return Err("thread exceeds 4 MiB per-thread import limit".into()); }
@@ -282,7 +283,6 @@ impl Cache {
             if removed == 0 { return Err("Insufficient unprotected content cache space".into()); }
         }
         tx.commit()?;
-        let _ = old_bytes;
         Ok((thread, added))
     }
 
