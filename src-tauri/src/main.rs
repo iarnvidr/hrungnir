@@ -1203,6 +1203,24 @@ fn prune_cache(store: State<'_, DesktopStore>, before: i64) -> Result<Snapshot, 
 
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if arguments.first().map(String::as_str) == Some("--cli") && arguments.get(1).map(String::as_str) == Some("--running") {
+        let executable = std::env::current_exe().expect("Could not locate Hrungnir executable");
+        let data = std::env::var_os("HRUNGNIR_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| executable);
+        let data = if let Some(position) = arguments.iter().position(|arg| arg == "--data-dir") { std::path::PathBuf::from(&arguments[position + 1]) } else { data };
+        let command = &arguments[2..];
+        let (op, request) = match command {
+            [library, list] if library == "library" && list == "list" => ("library_list", serde_json::json!({"v":1,"op":"library_list"})),
+            [search, query] if search == "search" => ("search_cached", serde_json::json!({"v":1,"op":"search_cached","query":query})),
+            _ => { eprintln!("Usage: --cli --running library list | search <query>"); std::process::exit(2); }
+        };
+        let _ = op;
+        match local_api::client(&data, &request) {
+            Ok(value) => println!("{}", serde_json::to_string(&value).unwrap_or_else(|_| "null".into())),
+            Err(error) => { eprintln!("Hrungnir: {error}"); std::process::exit(1); }
+        }
+        return;
+    }
     let live_cli_request = if arguments.first().map(String::as_str) == Some("--cli") {
         match native_cli::parse(&arguments[1..]) {
             Ok(request) => request,

@@ -6,6 +6,8 @@ The installed app has a CLI for local cache/library operations and live public R
 alias hrungnir='/Applications/Hrungnir.app/Contents/MacOS/offline-reader-desktop'
 hrungnir --cli --help
 hrungnir --cli library list
+hrungnir --cli --running library list
+hrungnir --cli --running search 'cached comment'
 hrungnir --cli library search 'goal clip'
 hrungnir --cli search 'cached comment'
 hrungnir --cli fetch-reddit soccer --sort hot --period day

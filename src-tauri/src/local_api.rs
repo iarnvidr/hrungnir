@@ -361,6 +361,65 @@ pub(super) fn start(root: &Path, store: DesktopStore) -> io::Result<Server> {
     Server::launch(Endpoint::bind(path, uid)?, store)
 }
 
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum ClientError {
+    NotRunning,
+    Io(io::Error),
+    Protocol(String),
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => write!(formatter, "Hrungnir is not running"),
+            Self::Io(error) => write!(formatter, "local API I/O error: {error}"),
+            Self::Protocol(error) => write!(formatter, "local API protocol error: {error}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn client(root: &Path, request: &Value) -> Result<Value, ClientError> {
+    let temp = std::env::temp_dir().canonicalize().map_err(ClientError::Io)?;
+    let uid = effective_uid(&temp).map_err(ClientError::Io)?;
+    let path = socket_path(root, &temp, uid).map_err(ClientError::Io)?;
+    check_private_dir(path.parent().ok_or_else(|| ClientError::Protocol("invalid socket path".into()))?, uid).map_err(ClientError::Io)?;
+    let socket = fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound { ClientError::NotRunning } else { ClientError::Io(error) }
+    })?;
+    if !socket.file_type().is_socket() || socket.uid() != uid || socket.mode() & 0o7777 != 0o600 {
+        return Err(ClientError::Io(denied("unsafe local API socket")));
+    }
+    let mut stream = UnixStream::connect(&path).map_err(|error| {
+        if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) { ClientError::NotRunning } else { ClientError::Io(error) }
+    })?;
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).map_err(ClientError::Io)?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT)).map_err(ClientError::Io)?;
+    let mut encoded = serde_json::to_vec(request).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    encoded.push(b'\\n');
+    stream.write_all(&encoded).map_err(ClientError::Io)?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() <= MAX_LINE {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\\n' => break,
+            Ok(_) => line.push(byte[0]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ClientError::Io(error)),
+        }
+    }
+    if line.len() > MAX_LINE { return Err(ClientError::Protocol("response too large".into())); }
+    let response: Value = serde_json::from_slice(&line).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    if response.get("v").and_then(Value::as_u64) != Some(1) { return Err(ClientError::Protocol("unsupported response version".into())); }
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(ClientError::Protocol(response.get("error").and_then(Value::as_str).unwrap_or("request failed").to_owned()));
+    }
+    Ok(response.get("data").cloned().unwrap_or(Value::Null))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +458,22 @@ mod tests {
 
     fn deadline() -> Instant {
         Instant::now() + REQUEST_TIMEOUT
+    }
+
+    #[test]
+    fn client_round_trips_supported_operations() {
+        let dir = TestDir::new();
+        let server = start(&dir.0, dir.store()).unwrap();
+        assert_eq!(client(&dir.0, &json!({"v":1,"op":"ping"})).unwrap()["pong"], true);
+        assert!(client(&dir.0, &json!({"v":1,"op":"library_list"})).unwrap().is_array());
+        assert!(client(&dir.0, &json!({"v":1,"op":"search_cached","query":"nothing"})).unwrap().is_array());
+        server.shutdown();
+    }
+
+    #[test]
+    fn missing_socket_reports_not_running() {
+        let dir = TestDir::new();
+        assert!(matches!(client(&dir.0, &json!({"v":1,"op":"ping"})), Err(ClientError::NotRunning)));
     }
 
     #[test]
