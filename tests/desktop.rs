@@ -297,7 +297,8 @@ fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
     thread.captured_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs() as i64;
+        .as_secs() as i64
+        - 3600;
     thread.permalink = Some("https://www.reddit.com/r/test/comments/fixture/title/".into());
     thread.comment_count = Some(25);
     thread.comments = vec![reddit_offline::Comment { id: "t1_parent".into(), parent_id: thread.id.clone(), body: "parent".into(), ..Default::default() }];
