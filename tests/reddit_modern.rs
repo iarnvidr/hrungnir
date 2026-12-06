@@ -70,6 +70,31 @@ fn assert_focused_child(delta: &[Comment]) {
 }
 
 #[test]
+fn focused_comment_page_strips_url_fragments_in_shared_validation() {
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    let target_with_fragment = format!("{FOCUSED_TARGET}#comment-thing");
+    let delta = focused_page(
+        response_at(FOCUSED_TARGET, &html),
+        &target_with_fragment,
+    )
+    .unwrap();
+    assert_focused_child(&delta);
+}
+
+#[test]
+fn focused_comment_page_charges_body_budget_only_to_requested_branch() {
+    let unrelated = (0..120)
+        .map(|index| format!(
+            r#"<shreddit-comment thingid="t1_other{index}" postid="t3_a1" parentid="t3_a1"><div slot="comment">{}</div></shreddit-comment>"#,
+            "x".repeat(3000)
+        ))
+        .collect::<String>();
+    let html = format!("{FOCUS_MARKER}{unrelated}{FOCUSED_CHILD}");
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_focused_child(&delta);
+}
+
+#[test]
 fn focused_comment_page_rejects_target_for_different_post_or_focus() {
     let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
     let valid = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();

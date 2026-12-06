@@ -32,6 +32,8 @@ fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url
     {
         return None;
     }
+    let mut url = url;
+    url.set_fragment(None);
     let path = url.path().strip_suffix('/').unwrap_or(url.path());
     let parts: Vec<_> = path.split('/').take(8).collect();
     let &["", "r", subreddit, "comments", post, "comment", focus] = parts.as_slice() else {
@@ -175,11 +177,18 @@ pub fn parse_focused_comment_page(
     if !thread.comments.is_empty() && included.is_empty() {
         return Err("Focused response had no usable descendants".into());
     }
-    Ok(thread
-        .comments
-        .into_iter()
-        .filter(|c| included.contains(&c.id))
-        .collect())
+    let mut budget = 0;
+    let mut descendants = Vec::new();
+    for comment in thread.comments {
+        if included.contains(&comment.id) {
+            budget += comment.body.len();
+            if budget > 350000 {
+                break;
+            }
+            descendants.push(comment);
+        }
+    }
+    Ok(descendants)
 }
 
 pub fn is_modern(document: &Html) -> bool {
@@ -374,7 +383,6 @@ fn collect_comments(document: &Html, thread: &mut Thread) {
 
 fn collect_comments_inner(document: &Html, thread: &mut Thread, reparent_missing: bool) {
     let post_id = thread.id.clone();
-    let mut budget = 0;
     for comment in document
         .select(&selector("shreddit-comment[thingid]"))
         .take(MAX_COMMENTS)
@@ -402,10 +410,6 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, reparent_missing
             .unwrap_or_default();
         if body.is_empty() || thread.comments.iter().any(|existing| existing.id == comment_id) {
             continue;
-        }
-        budget += body.len();
-        if budget > 350000 {
-            break;
         }
         thread.comments.push(Comment {
             id: comment_id.into(),
