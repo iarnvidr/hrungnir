@@ -36,7 +36,11 @@ pub fn focused_comment_targets(document: &Html, post_id: &str) -> std::collectio
 pub fn parse_focused_comment_page(response: crate::response_capture::CapturedResponse, post_id: &str, focus_id: &str, target: &str) -> Result<Vec<Comment>> {
     let requested = Url::parse(target)?;
     let captured = Url::parse(&response.url)?;
+    let parts: Vec<_> = requested.path().trim_matches('/').split('/').collect();
     if requested.scheme() != "https" || requested.host_str() != Some("www.reddit.com")
+        || parts.len() != 6 || parts[0] != "r" || parts[2] != "comments"
+        || parts[3] != post_id.strip_prefix("t3_").unwrap_or("")
+        || parts[5] != focus_id.strip_prefix("t1_").unwrap_or("")
         || captured.as_str() != requested.as_str() || response.bytes.len() > 8 * 1024 * 1024
     { return Err("Focused comment response did not match the requested branch".into()); }
     let html = if response.encoding.is_empty() || response.encoding == "identity" {
@@ -52,7 +56,7 @@ pub fn parse_focused_comment_page(response: crate::response_capture::CapturedRes
         || comments.iter().any(|c| c.value().attr("postid").is_some_and(|id| id != post_id))
     { return Err("Focused comment response had unusable ancestry".into()); }
     let mut thread = Thread { id: post_id.to_owned(), subreddit: String::new(), title: String::new(), body: String::new(), captured_at: 0, comments: Vec::new(), missing: Vec::new(), permalink: None, link_url: None, thumbnail_url: None, flair: None, source: None, comments_status: None, comment_count: None, media_urls: Vec::new() };
-    collect_comments(&document, &mut thread);
+    collect_comments_inner(&document, &mut thread, false);
     let mut included = std::collections::HashSet::new();
     loop {
         let before = included.len();
@@ -252,6 +256,10 @@ fn thread_from_post(
 }
 
 fn collect_comments(document: &Html, thread: &mut Thread) {
+    collect_comments_inner(document, thread, true);
+}
+
+fn collect_comments_inner(document: &Html, thread: &mut Thread, reparent_missing: bool) {
     let post_id = thread.id.clone();
     let mut budget = 0;
     for comment in document.select(&selector("shreddit-comment[thingid]")).take(300) {
@@ -289,7 +297,7 @@ fn collect_comments(document: &Html, thread: &mut Thread) {
                 .value()
                 .attr("parentid")
                 .filter(|parent| parent.starts_with("t1_"))
-                .unwrap_or(&post_id)
+                .unwrap_or(if reparent_missing { &post_id } else { "" })
                 .to_owned(),
             body,
             author: comment
@@ -302,9 +310,11 @@ fn collect_comments(document: &Html, thread: &mut Thread) {
     }
     let ids: std::collections::HashSet<_> =
         thread.comments.iter().map(|comment| comment.id.clone()).collect();
-    for comment in &mut thread.comments {
-        if comment.parent_id != post_id && !ids.contains(&comment.parent_id) {
-            comment.parent_id = post_id.clone();
+    if reparent_missing {
+        for comment in &mut thread.comments {
+            if comment.parent_id != post_id && !ids.contains(&comment.parent_id) {
+                comment.parent_id = post_id.clone();
+            }
         }
     }
     if !thread.comments.is_empty() {

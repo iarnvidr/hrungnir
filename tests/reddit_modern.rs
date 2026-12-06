@@ -41,7 +41,20 @@ fn focused_comment_page_preserves_child_and_grandchild_ancestry() {
       <shreddit-comment thingid="t1_sibling" postid="t3_a1" parentid="t1_context"><div slot="comment">sibling</div></shreddit-comment>
     </shreddit-comment-tree>"#);
     let delta = reddit_html::parse_focused_comment_page(response("/r/soccer/comments/a1/comment/c1", &html), "t3_a1", "t1_c1", target);
-    assert!(delta.is_err());
+    let delta = delta.unwrap();
+    let ancestry: Vec<_> = delta.iter().map(|comment| (comment.id.as_str(), comment.parent_id.as_str())).collect();
+    assert_eq!(ancestry, [("t1_c2", "t1_c1"), ("t1_c3", "t1_c2")]);
+}
+
+#[test]
+fn focused_comment_page_rejects_target_for_different_post_or_focus() {
+    let html = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t3_a1"><div slot="comment">focus</div></shreddit-comment>"#;
+    for (target, post_id, focus_id) in [
+        ("https://www.reddit.com/r/soccer/comments/a2/comment/focus", "t3_a1", "t1_focus"),
+        ("https://www.reddit.com/r/soccer/comments/a1/comment/other", "t3_a1", "t1_focus"),
+    ] {
+        assert!(reddit_html::parse_focused_comment_page(response("/r/soccer/comments/a1/comment/focus", html), post_id, focus_id, target).is_err());
+    }
 }
 
 #[test]
