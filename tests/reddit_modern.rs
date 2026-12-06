@@ -29,6 +29,31 @@ fn post(id: &str, sub: &str, kind: &str, extra_attrs: &str, inner: &str) -> Stri
 const MORE: &str = r#"<faceplate-partial slot="load-after" id="partial-more-posts-x" loading="programmatic" src="/svc/shreddit/community-more-posts/best/?after=abc%3D%3D&amp;t=DAY&amp;name=soccer&amp;adDistance=2"></faceplate-partial>"#;
 
 #[test]
+fn focused_comment_page_preserves_child_and_grandchild_ancestry() {
+    let target = "https://www.reddit.com/r/soccer/comments/a1/comment/c1";
+    let html = format!(r#"<shreddit-comment-tree post-id="t3_a1">
+      <shreddit-comment thingid="t1_context" postid="t3_a1" parentid="t3_a1"><div slot="comment">context</div></shreddit-comment>
+      <shreddit-comment thingid="t1_c1" postid="t3_a1" parentid="t1_context" permalink="/r/soccer/comments/a1/comment/c1"><div slot="comment">focus</div>
+       <shreddit-comment thingid="t1_c2" postid="t3_a1" parentid="t1_c1" permalink="/r/soccer/comments/a1/comment/c2"><div slot="comment">child</div>
+        <shreddit-comment thingid="t1_c3" postid="t3_a1" parentid="t1_c2" permalink="/r/soccer/comments/a1/comment/c3"><div slot="comment">grandchild</div></shreddit-comment>
+       </shreddit-comment>
+      </shreddit-comment>
+      <shreddit-comment thingid="t1_sibling" postid="t3_a1" parentid="t1_context"><div slot="comment">sibling</div></shreddit-comment>
+    </shreddit-comment-tree>"#);
+    let delta = reddit_html::parse_focused_comment_page(response("/r/soccer/comments/a1/comment/c1", &html), "t3_a1", "t1_c1", target);
+    assert!(delta.is_err());
+}
+
+#[test]
+fn focused_comment_page_rejects_wrong_scope_and_unusable_ancestry() {
+    let html = r#"<shreddit-comment-tree><shreddit-comment thingid="t1_x" postid="t3_a1" parentid="t1_missing"><div slot="comment">child</div></shreddit-comment></shreddit-comment-tree>"#;
+    let target = "https://www.reddit.com/r/soccer/comments/a1/comment/focus";
+    assert!(reddit_html::parse_focused_comment_page(response("/r/tennis/comments/a1/comment/focus", html), "t3_a1", "t1_focus", target).is_err());
+    let overflow = format!("{}{}", html, "<shreddit-comment thingid=\"t1_overflow\" postid=\"t3_a1\"><div slot=\"comment\">x</div></shreddit-comment>".repeat(300));
+    assert!(reddit_html::parse_focused_comment_page(response("/r/soccer/comments/a1/comment/focus", &overflow), "t3_a1", "t1_focus", target).is_err());
+}
+
+#[test]
 fn listing_reads_posts_flair_thumbnail_and_skips_ads() {
     let html = format!(
         r#"<html><body><shreddit-feed>

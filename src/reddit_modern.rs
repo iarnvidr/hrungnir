@@ -12,6 +12,59 @@ use url::Url;
 
 pub const MAX_THREADS: usize = 25;
 
+/// Source-rendered child permalink targets, keyed by their owning comment.
+pub fn focused_comment_targets(document: &Html, post_id: &str) -> std::collections::HashMap<String, String> {
+    let mut targets = std::collections::HashMap::new();
+    for comment in document.select(&selector("shreddit-comment[thingid]")) {
+        let Some(id) = comment.value().attr("thingid").filter(|id| id.starts_with("t1_")) else { continue };
+        if comment.value().attr("postid") != Some(post_id) { continue; }
+        let Some(href) = comment.value().attr("permalink") else { continue };
+        let Ok(url) = Url::parse(&format!("https://www.reddit.com{}", href)) else { continue };
+        let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
+        if url.scheme() == "https" && url.host_str() == Some("www.reddit.com")
+            && parts.len() == 6 && parts[0] == "r" && parts[2] == "comments"
+            && parts[3].bytes().all(|b| b.is_ascii_alphanumeric())
+            && parts[4] == "comment" && parts[5].bytes().all(|b| b.is_ascii_alphanumeric())
+            && parts[3] == post_id.strip_prefix("t3_").unwrap_or("")
+            && parts[5] == id.strip_prefix("t1_").unwrap_or("")
+        { targets.insert(id.to_owned(), url.to_string()); }
+    }
+    targets
+}
+
+/// Parse a bounded focused-comment response as descendants of the requested branch.
+pub fn parse_focused_comment_page(response: crate::response_capture::CapturedResponse, post_id: &str, focus_id: &str, target: &str) -> Result<Vec<Comment>> {
+    let requested = Url::parse(target)?;
+    let captured = Url::parse(&response.url)?;
+    if requested.scheme() != "https" || requested.host_str() != Some("www.reddit.com")
+        || captured.as_str() != requested.as_str() || response.bytes.len() > 8 * 1024 * 1024
+    { return Err("Focused comment response did not match the requested branch".into()); }
+    let html = if response.encoding.is_empty() || response.encoding == "identity" {
+        String::from_utf8(response.bytes)?
+    } else { return Err("Unsupported focused comment encoding".into()); };
+    if html.len() > 8 * 1024 * 1024 { return Err("Focused comment response is too large".into()); }
+    let document = Html::parse_document(&html);
+    if document.select(&selector("shreddit-comment[thingid]")).count() > 300 {
+        return Err("Focused comment response exceeded its comment limit".into());
+    }
+    let comments: Vec<_> = document.select(&selector("shreddit-comment[thingid]")).collect();
+    if !comments.iter().any(|c| c.value().attr("thingid") == Some(focus_id))
+        || comments.iter().any(|c| c.value().attr("postid").is_some_and(|id| id != post_id))
+    { return Err("Focused comment response had unusable ancestry".into()); }
+    let mut thread = Thread { id: post_id.to_owned(), subreddit: String::new(), title: String::new(), body: String::new(), captured_at: 0, comments: Vec::new(), missing: Vec::new(), permalink: None, link_url: None, thumbnail_url: None, flair: None, source: None, comments_status: None, comment_count: None, media_urls: Vec::new() };
+    collect_comments(&document, &mut thread);
+    let mut included = std::collections::HashSet::new();
+    loop {
+        let before = included.len();
+        for comment in &thread.comments {
+            if comment.parent_id == focus_id || included.contains(&comment.parent_id) { included.insert(comment.id.clone()); }
+        }
+        if before == included.len() { break; }
+    }
+    if thread.comments.len() > 0 && included.is_empty() { return Err("Focused response had no usable descendants".into()); }
+    Ok(thread.comments.into_iter().filter(|c| included.contains(&c.id)).collect())
+}
+
 pub fn is_modern(document: &Html) -> bool {
     document
         .select(&selector(
