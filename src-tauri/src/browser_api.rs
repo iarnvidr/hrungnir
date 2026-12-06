@@ -1,7 +1,6 @@
 //! Opt-in HTTP preview on IPv4 loopback. Unlike the native socket API, it
-//! needs no endpoint files: the bootstrap credential and sessions live in RAM.
+//! needs no endpoint files: the server keeps its bootstrap token and session in RAM.
 use reddit_offline::desktop::DesktopStore;
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -11,23 +10,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 8 * 1024;
+const MAX_SESSION_BODY: usize = 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECTIONS: usize = 8;
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(5 * 60);
 const SESSION_SECONDS: u64 = 3600;
-const MAX_SESSIONS: usize = 4;
 // Match the native local API's row cap and JSON array budget (its 64 KiB
 // limit includes an envelope and newline; ours returns just the array).
 const LIST_LIMIT: usize = 500;
 const LIST_ARRAY_BUDGET: usize = 64 * 1024 - (b"{\"v\":1,\"ok\":true,\"data\":[]}\n".len() - 2);
 const PAGE: &str = include_str!("../../reader/pwa/index.html");
 const SCRIPT: &str = include_str!("../../reader/pwa/app.js");
-const COOKIE: &str = "hrungnir_session";
 const BAD_REQUEST: &str = "400 Bad Request";
 const UNAUTHORIZED: &str = "401 Unauthorized";
 const FORBIDDEN: &str = "403 Forbidden";
 const NOT_FOUND: &str = "404 Not Found";
 const METHOD_NOT_ALLOWED: &str = "405 Method Not Allowed";
+const BODY_TOO_LARGE: &str = "413 Payload Too Large";
 const HEAD_TOO_LARGE: &str = "431 Request Header Fields Too Large";
 const UNAVAILABLE: &str = "503 Service Unavailable";
 
@@ -73,44 +72,45 @@ struct Credential {
 
 struct Auth {
     bootstrap: Option<Credential>,
-    sessions: Vec<Credential>,
+    session: Option<Credential>,
 }
 
 impl Auth {
     fn redeem(&mut self, candidate: &str, now: Instant) -> Result<Secret, &'static str> {
+        if self
+            .bootstrap
+            .as_ref()
+            .is_some_and(|token| token.expires <= now)
+        {
+            self.bootstrap = None;
+        }
         if !self
             .bootstrap
             .as_ref()
-            .is_some_and(|token| token.expires > now && token.secret.matches(candidate))
+            .is_some_and(|token| token.secret.matches(candidate))
         {
             return Err(UNAUTHORIZED);
         }
-        self.sessions.retain(|session| session.expires > now);
-        if self.sessions.len() >= MAX_SESSIONS {
-            return Err(UNAVAILABLE);
-        }
         let secret = Secret::generate().map_err(|_| UNAVAILABLE)?;
         self.bootstrap = None;
-        self.sessions.push(Credential {
+        self.session = Some(Credential {
             secret,
             expires: now + Duration::from_secs(SESSION_SECONDS),
         });
         Ok(secret)
     }
 
-    fn authenticated(&mut self, cookie: Option<&str>, now: Instant) -> bool {
-        self.sessions.retain(|session| session.expires > now);
-        let Some(cookie) = cookie else {
-            return false;
-        };
-        let mut pairs = cookie.split(';').filter_map(|pair| {
-            let (name, value) = pair.trim_matches([' ', '\t']).split_once('=')?;
-            (name == COOKIE).then_some(value)
-        });
-        let Some(id) = pairs.next() else {
-            return false;
-        };
-        pairs.next().is_none() && self.sessions.iter().any(|session| session.secret.matches(id))
+    fn authenticated(&mut self, bearer: &str, now: Instant) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.expires <= now)
+        {
+            self.session = None;
+        }
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.secret.matches(bearer))
     }
 }
 
@@ -126,8 +126,10 @@ struct Request<'a> {
     target: &'a str,
     host: &'a str,
     origin: Option<&'a str>,
-    cookie: Option<&'a str>,
-    has_body: bool,
+    authorization: Option<&'a str>,
+    content_type: Option<&'a str>,
+    length: Option<usize>,
+    transfer_encoding: bool,
 }
 
 fn http_token(value: &str) -> bool {
@@ -153,7 +155,8 @@ impl<'a> Request<'a> {
             return Err(BAD_REQUEST);
         }
 
-        let (mut host, mut origin, mut cookie, mut length) = (None, None, None, None);
+        let (mut host, mut origin, mut authorization) = (None, None, None);
+        let (mut content_type, mut length) = (None, None);
         let mut transfer_encoding = false;
         for line in lines {
             let (name, value) = line.split_once(':').ok_or(BAD_REQUEST)?;
@@ -165,8 +168,10 @@ impl<'a> Request<'a> {
                 (&mut host, FORBIDDEN)
             } else if name.eq_ignore_ascii_case("Origin") {
                 (&mut origin, FORBIDDEN)
-            } else if name.eq_ignore_ascii_case("Cookie") {
-                (&mut cookie, BAD_REQUEST)
+            } else if name.eq_ignore_ascii_case("Authorization") {
+                (&mut authorization, BAD_REQUEST)
+            } else if name.eq_ignore_ascii_case("Content-Type") {
+                (&mut content_type, BAD_REQUEST)
             } else if name.eq_ignore_ascii_case("Content-Length") {
                 (&mut length, BAD_REQUEST)
             } else {
@@ -177,14 +182,35 @@ impl<'a> Request<'a> {
                 return Err(duplicate);
             }
         }
+        let length = length
+            .map(|value| {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(BAD_REQUEST);
+                }
+                value.parse::<usize>().map_err(|_| BAD_REQUEST)
+            })
+            .transpose()?;
         Ok(Self {
             method,
             target,
             host: host.ok_or(FORBIDDEN)?,
             origin,
-            cookie,
-            has_body: transfer_encoding || length.is_some_and(|value| value != "0"),
+            authorization,
+            content_type,
+            length,
+            transfer_encoding,
         })
+    }
+
+    fn is_session_endpoint(&self) -> bool {
+        self.target == "/api/session"
+    }
+
+    fn bearer(&self) -> Option<&'a str> {
+        let (scheme, id) = self.authorization?.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("Bearer")
+            .then_some(id.trim_start_matches(' '))
     }
 }
 
@@ -200,7 +226,7 @@ fn read_head<'a>(
     stream: &mut TcpStream,
     buf: &'a mut [u8; MAX_HEAD],
     deadline: Instant,
-) -> Result<&'a str, &'static str> {
+) -> Result<(&'a str, &'a [u8]), &'static str> {
     let mut used: usize = 0;
     while used < buf.len() {
         let time = remaining(deadline).map_err(|_| BAD_REQUEST)?;
@@ -215,21 +241,58 @@ fn read_head<'a>(
         let start = used.saturating_sub(3);
         used += count;
         if let Some(end) = buf[start..used].windows(4).position(|w| w == b"\r\n\r\n") {
-            return std::str::from_utf8(&buf[..start + end]).map_err(|_| BAD_REQUEST);
+            let end = start + end;
+            let head = std::str::from_utf8(&buf[..end]).map_err(|_| BAD_REQUEST)?;
+            return Ok((head, &buf[end + 4..used]));
         }
     }
     Err(HEAD_TOO_LARGE)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionRequest {
+    token: String,
+}
+
+fn read_session_request(
+    stream: &mut TcpStream,
+    buffered: &[u8],
+    length: usize,
+    deadline: Instant,
+) -> Result<SessionRequest, &'static str> {
+    let mut body = [0; MAX_SESSION_BODY];
+    let body = body.get_mut(..length).ok_or(BODY_TOO_LARGE)?;
+    // The final head read can also contain some or all of the framed body.
+    let mut used = buffered.len().min(length);
+    body[..used].copy_from_slice(&buffered[..used]);
+    while used < body.len() {
+        let time = remaining(deadline).map_err(|_| BAD_REQUEST)?;
+        stream.set_read_timeout(Some(time)).map_err(|_| BAD_REQUEST)?;
+        match stream.read(&mut body[used..]) {
+            Ok(0) => return Err(BAD_REQUEST),
+            Ok(count) => used += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(BAD_REQUEST),
+        }
+    }
+    serde_json::from_slice(body).map_err(|_| BAD_REQUEST)
+}
+
 enum Response {
-    Redirect(Secret),
     Page,
     Script,
-    Library(Vec<u8>),
+    Json(Vec<u8>),
 }
 
 impl Preview {
-    fn route(&self, request: Request<'_>, deadline: Instant) -> Result<Response, &'static str> {
+    fn route(
+        &self,
+        request: Request<'_>,
+        stream: &mut TcpStream,
+        buffered: &[u8],
+        deadline: Instant,
+    ) -> Result<Response, &'static str> {
         if request.host != self.ip_host.as_str() && request.host != self.localhost_host.as_str() {
             return Err(FORBIDDEN);
         }
@@ -239,30 +302,55 @@ impl Preview {
         {
             return Err(FORBIDDEN);
         }
+        if request.is_session_endpoint() {
+            if request.method != "POST" {
+                return Err(METHOD_NOT_ALLOWED);
+            }
+            if request.origin.is_none() {
+                return Err(FORBIDDEN);
+            }
+            if request.transfer_encoding
+                || !request.content_type.is_some_and(|value| {
+                    value
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .eq_ignore_ascii_case("application/json")
+                })
+            {
+                return Err(BAD_REQUEST);
+            }
+            let length = request.length.ok_or(BAD_REQUEST)?;
+            let body = read_session_request(stream, buffered, length, deadline)?;
+            let mut auth = self.auth.lock().map_err(|_| UNAVAILABLE)?;
+            remaining(deadline).map_err(|_| UNAVAILABLE)?;
+            let secret = auth.redeem(&body.token, Instant::now())?;
+            // Secret is fixed-length ASCII hex, safe to include in a JSON string.
+            let body = format!("{{\"session\":\"{}\"}}", secret.as_str()).into_bytes();
+            return Ok(Response::Json(body));
+        }
         if request.method != "GET" {
             return Err(METHOD_NOT_ALLOWED);
         }
-        if !request.target.starts_with('/') || request.has_body {
-            return Err(BAD_REQUEST);
-        }
+        if !request.target.starts_with('/')
+            || request.transfer_encoding
+            || request.length.unwrap_or(0) != 0
         {
-            let mut auth = self.auth.lock().map_err(|_| UNAVAILABLE)?;
-            remaining(deadline).map_err(|_| UNAVAILABLE)?;
-            let now = Instant::now();
-            if auth.bootstrap.as_ref().is_some_and(|token| token.expires <= now) {
-                auth.bootstrap = None;
-            }
-            if let Some(token) = request.target.strip_prefix("/?t=") {
-                return auth.redeem(token, now).map(Response::Redirect);
-            }
-            if !auth.authenticated(request.cookie, now) {
-                return Err(UNAUTHORIZED);
-            }
+            return Err(BAD_REQUEST);
         }
         match request.target {
             "/" => Ok(Response::Page),
             "/app.js" => Ok(Response::Script),
             "/api/library" => {
+                let bearer = request.bearer().ok_or(UNAUTHORIZED)?;
+                {
+                    let mut auth = self.auth.lock().map_err(|_| UNAVAILABLE)?;
+                    remaining(deadline).map_err(|_| UNAVAILABLE)?;
+                    if !auth.authenticated(bearer, Instant::now()) {
+                        return Err(UNAUTHORIZED);
+                    }
+                }
                 let items = self
                     .store
                     .library_list(LIST_LIMIT, LIST_ARRAY_BUDGET, deadline)
@@ -271,7 +359,7 @@ impl Preview {
                 if body.len() > LIST_ARRAY_BUDGET {
                     return Err(UNAVAILABLE);
                 }
-                Ok(Response::Library(body))
+                Ok(Response::Json(body))
             }
             _ => Err(NOT_FOUND),
         }
@@ -281,35 +369,32 @@ impl Preview {
 fn serve(mut stream: TcpStream, preview: &Preview, deadline: Instant) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut buf = [0; MAX_HEAD];
-    let response = read_head(&mut stream, &mut buf, deadline)
-        .and_then(Request::parse)
-        .and_then(|request| preview.route(request, deadline));
-    let (status, extra, body): (&str, Cow<'_, str>, &[u8]) = match &response {
-        Ok(Response::Redirect(id)) => (
-            "303 See Other",
-            Cow::Owned(format!(
-                "Location: /\r\nSet-Cookie: {COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}\r\n",
-                id.as_str()
-            )),
-            b"",
-        ),
+    let mut allow = "Allow: GET\r\n";
+    let response = read_head(&mut stream, &mut buf, deadline).and_then(|(head, buffered)| {
+        let request = Request::parse(head)?;
+        if request.is_session_endpoint() {
+            allow = "Allow: POST\r\n";
+        }
+        preview.route(request, &mut stream, buffered, deadline)
+    });
+    let (status, extra, body): (&str, &str, &[u8]) = match &response {
         Ok(Response::Page) => (
             "200 OK",
-            "Content-Type: text/html; charset=utf-8\r\n".into(),
+            "Content-Type: text/html; charset=utf-8\r\n",
             PAGE.as_bytes(),
         ),
         Ok(Response::Script) => (
             "200 OK",
-            "Content-Type: text/javascript; charset=utf-8\r\n".into(),
+            "Content-Type: text/javascript; charset=utf-8\r\n",
             SCRIPT.as_bytes(),
         ),
-        Ok(Response::Library(body)) => (
+        Ok(Response::Json(body)) => (
             "200 OK",
-            "Content-Type: application/json\r\n".into(),
+            "Content-Type: application/json\r\n",
             body.as_slice(),
         ),
-        Err(status) if *status == METHOD_NOT_ALLOWED => (*status, "Allow: GET\r\n".into(), b""),
-        Err(status) => (*status, "".into(), b""),
+        Err(status) if *status == METHOD_NOT_ALLOWED => (*status, allow, b""),
+        Err(status) => (*status, "", b""),
     };
     let head = format!(
         "HTTP/1.1 {status}\r\n\
@@ -392,7 +477,7 @@ impl Server {
                     secret: token,
                     expires: Instant::now() + BOOTSTRAP_TTL,
                 }),
-                sessions: Vec::new(),
+                session: None,
             }),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -426,7 +511,7 @@ impl Drop for Server {
 pub(super) fn start(store: DesktopStore) -> io::Result<Server> {
     let token = Secret::generate()?;
     let (server, port) = Server::launch(store, token)?;
-    let url = format!("http://127.0.0.1:{port}/?t={}", token.as_str());
+    let url = format!("http://127.0.0.1:{port}/#t={}", token.as_str());
     // This is the only announcement. Do not send it through diagnostics.
     let _ = writeln!(io::stdout().lock(), "Browser preview: {url}");
     #[cfg(target_os = "macos")]
@@ -522,6 +607,7 @@ mod tests {
         }
         assert_eq!(reply.header("Connection"), Some("close"));
         assert_eq!(reply.header("Cache-Control"), Some("no-store"));
+        assert!(reply.header("Set-Cookie").is_none());
         assert_eq!(reply.header("X-Content-Type-Options"), Some("nosniff"));
         assert_eq!(reply.header("Referrer-Policy"), Some("no-referrer"));
         assert_eq!(
@@ -540,6 +626,14 @@ mod tests {
         // the TCP socket, so closing the server may reset rather than send EOF.
         stream.read_exact(&mut reply.body).unwrap();
         reply
+    }
+
+    fn post_session(body: &str, host: &str, origin: Option<&str>) -> String {
+        let origin = origin.map_or_else(String::new, |value| format!("Origin: {value}\r\n"));
+        format!(
+            "POST /api/session HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
     }
 
     #[test]
@@ -569,26 +663,75 @@ mod tests {
             )
         };
 
-        for target in ["/api/library", "/", "/app.js"] {
-            let reply = get(target, "");
-            assert_eq!(reply.status, 401);
-            assert!(reply.body.is_empty());
-            assert!(reply.header("Set-Cookie").is_none());
-        }
-        assert_eq!(get("/?t=wrong", "").status, 401);
-        let bootstrap = format!("/?t={}", token.as_str());
-        let reply = get(bootstrap.as_str(), "");
-        assert_eq!(reply.status, 303);
-        assert!(reply.header("Location") == Some("/"));
+        let reply = get("/api/library", "");
+        assert_eq!(reply.status, 401);
         assert!(reply.body.is_empty());
-        let (cookie, attrs) = reply.header("Set-Cookie").unwrap().split_once(';').unwrap();
-        assert!(attrs == " HttpOnly; SameSite=Strict; Path=/; Max-Age=3600");
-        let id = cookie.strip_prefix("hrungnir_session=").unwrap();
+        let reply = get("/", "");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.as_slice(), PAGE.as_bytes());
+        let reply = get("/app.js", "");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.as_slice(), SCRIPT.as_bytes());
+        assert_eq!(get("/other", "").status, 404);
+
+        let origin = format!("http://{host}");
+        let post = |body: &str| post_session(body, &host, Some(&origin));
+        let body = json!({ "token": token.as_str() }).to_string();
+        let session_request = post(&body);
+        let reply = get("/api/session", "");
+        assert_eq!(reply.status, 405);
+        assert_eq!(reply.header("Allow"), Some("POST"));
+        assert_eq!(get("/?t=unused", "").status, 404);
+        let wrong_token = post(r#"{"token":"wrong"}"#);
+        let reply = exchange(port, &wrong_token);
+        assert_eq!(reply.status, 401);
+        assert!(reply.body.is_empty());
+
+        let wrong_host = format!("wrong.example:{port}");
+        let wrong_host_origin = format!("http://{wrong_host}");
+        for denied in [
+            post_session(&body, &wrong_host, Some(&wrong_host_origin)),
+            post_session(&body, &host, Some("https://wrong.example")),
+            post_session(&body, &host, Some("http://127.0.0.1")),
+            post_session(&body, &host, Some(&format!("http://localhost:{port}"))),
+            post_session(&body, &host, Some("null")),
+            post_session(&body, &host, None),
+        ] {
+            let reply = exchange(port, &denied);
+            assert_eq!(reply.status, 403);
+            assert!(reply.body.is_empty());
+        }
+
+        let reply = exchange(port, &session_request);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("Content-Type"), Some("application/json"));
+        assert!(reply.header("Location").is_none());
+        let issued: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(issued.as_object().unwrap().len(), 1);
+        let id = issued["session"].as_str().unwrap();
         assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(!token.matches(id));
-        let cookie = format!("Cookie: {cookie}\r\n");
+        let bearer = format!("Authorization: Bearer {id}\r\n");
 
-        let reply = get("/api/library", cookie.as_str());
+        let replay = exchange(port, &session_request);
+        assert_eq!(replay.status, 401);
+        assert!(replay.body.is_empty());
+        for headers in [
+            String::new(),
+            format!("Cookie: hrungnir_session={id}\r\n"),
+            format!("Authorization: Basic {id}\r\n"),
+            format!("Authorization: Bearer {}\r\n", token.as_str()),
+        ] {
+            let reply = get("/api/library", &headers);
+            assert_eq!(reply.status, 401);
+            assert!(reply.body.is_empty());
+        }
+        assert_eq!(
+            get("/api/library", &format!("{bearer}{bearer}")).status,
+            400
+        );
+
+        let reply = get("/api/library", &bearer);
         assert_eq!(reply.status, 200);
         assert_eq!(reply.header("Content-Type"), Some("application/json"));
         let data: Value = serde_json::from_slice(&reply.body).unwrap();
@@ -598,50 +741,39 @@ mod tests {
         assert_eq!(data[0]["thread"]["subreddit"], "test");
         assert_eq!(data[0]["thread"]["comment_count"], 12);
         assert_eq!(data[0]["collection"], "Test");
-        let reply = get("/", cookie.as_str());
-        assert_eq!(reply.status, 200);
-        assert_eq!(reply.body.as_slice(), PAGE.as_bytes());
-        let reply = get("/app.js", cookie.as_str());
-        assert_eq!(reply.status, 200);
-        assert_eq!(reply.body.as_slice(), SCRIPT.as_bytes());
-        assert_eq!(get("/other", cookie.as_str()).status, 404);
 
-        let replay = get(bootstrap.as_str(), cookie.as_str());
-        assert!(matches!(replay.status, 401 | 404));
-        assert!(replay.body.is_empty());
-        assert!(replay.header("Set-Cookie").is_none());
         let wrong_host = exchange(
             port,
-            &format!("GET /api/library HTTP/1.1\r\nHost: wrong.example:{port}\r\n{cookie}\r\n"),
+            &format!("GET /api/library HTTP/1.1\r\nHost: wrong.example:{port}\r\n{bearer}\r\n"),
         );
         assert_eq!(wrong_host.status, 403);
         assert!(wrong_host.body.is_empty());
         assert_eq!(
-            get("/api/library", &format!("Host: {host}\r\n{cookie}")).status,
+            get("/api/library", &format!("Host: {host}\r\n{bearer}")).status,
             403
         );
         let wrong_origin = get(
             "/api/library",
-            &format!("Origin: https://wrong.example\r\n{cookie}"),
+            &format!("Origin: https://wrong.example\r\n{bearer}"),
         );
         assert_eq!(wrong_origin.status, 403);
         assert!(wrong_origin.body.is_empty());
         let same_origin = exchange(
             port,
             &format!(
-                "GET /api/library HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\n{cookie}\r\n"
+                "GET /api/library HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\n{bearer}\r\n"
             ),
         );
         assert_eq!(same_origin.status, 200);
         let post = exchange(
             port,
-            &format!("POST /api/library HTTP/1.1\r\nHost: {host}\r\n{cookie}\r\n"),
+            &format!("POST /api/library HTTP/1.1\r\nHost: {host}\r\n{bearer}\r\n"),
         );
         assert_eq!(post.status, 405);
         assert_eq!(post.header("Allow"), Some("GET"));
 
         // An exactly full head is accepted; one extra byte is not.
-        let prefix = format!("GET /api/library HTTP/1.1\r\nHost: {host}\r\n{cookie}X-Pad: ");
+        let prefix = format!("GET /api/library HTTP/1.1\r\nHost: {host}\r\n{bearer}X-Pad: ");
         let padding = MAX_HEAD - prefix.len() - 4;
         assert_eq!(
             exchange(port, &format!("{prefix}{}\r\n\r\n", "x".repeat(padding))).status,
@@ -656,6 +788,48 @@ mod tests {
     }
 
     #[test]
+    fn browser_session_requires_bounded_json_body() {
+        let dir = TestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let token = Secret::generate().unwrap();
+        let (_server, port) = Server::launch(store, token).unwrap();
+        let host = format!("localhost:{port}");
+        let origin = format!("http://{host}");
+        let post = |body: &str| post_session(body, &host, Some(&origin));
+        let body = json!({ "token": token.as_str() }).to_string();
+        let request = post(&body);
+        let (head, _) = request.split_once("\r\n\r\n").unwrap();
+        for invalid in [
+            post("{"),
+            post(r#"{"token":123}"#),
+            format!("{}\r\n\r\n", head.replacen("application/json", "text/plain", 1)),
+            format!("{head}\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            format!("{head}\r\nContent-Length: {}\r\n\r\n", body.len()),
+            format!("{}\r\n\r\n", head.rsplit_once("\r\n").unwrap().0),
+        ] {
+            let reply = exchange(port, &invalid);
+            assert_eq!(reply.status, 400);
+            assert!(reply.body.is_empty());
+        }
+
+        let body = format!("{body}{}", " ".repeat(MAX_SESSION_BODY - body.len()));
+        let oversized = post(&format!("{body} "));
+        // Reject an oversized declared length without waiting for any body bytes.
+        let (head, _) = oversized.split_once("\r\n\r\n").unwrap();
+        let reply = exchange(port, &format!("{head}\r\n\r\n"));
+        assert_eq!(reply.status, 413);
+        assert!(reply.body.is_empty());
+
+        let request = post(&body);
+        let (head, _) = request.split_once("\r\n\r\n").unwrap();
+        // An exactly full head forces the body to be read separately, rather
+        // than relying on the final head read to have buffered any body bytes.
+        let padding = MAX_HEAD - head.len() - "\r\nX-Pad: \r\n\r\n".len();
+        let request = format!("{head}\r\nX-Pad: {}\r\n\r\n{body}", "x".repeat(padding));
+        assert_eq!(exchange(port, &request).status, 200);
+    }
+
+    #[test]
     fn browser_preview_script_does_not_use_inner_html() {
         assert!(SCRIPT.contains("textContent"));
         assert!(!SCRIPT.to_ascii_lowercase().contains("innerhtml"));
@@ -666,23 +840,27 @@ mod tests {
         let now = Instant::now();
         let token = Secret::generate().unwrap();
         let expires = now + BOOTSTRAP_TTL;
-        let mut auth = Auth {
+        let auth_with_bootstrap = || Auth {
             bootstrap: Some(Credential {
                 secret: token,
                 expires,
             }),
-            sessions: Vec::new(),
+            session: None,
         };
+        let mut expired = auth_with_bootstrap();
         assert!(matches!(
-            auth.redeem(token.as_str(), expires),
+            expired.redeem(token.as_str(), expires),
             Err(UNAUTHORIZED)
         ));
+        assert!(expired.bootstrap.is_none());
+        let mut auth = auth_with_bootstrap();
         let issued = expires - Duration::from_secs(1);
         let id = auth.redeem(token.as_str(), issued).unwrap();
-        let cookie = format!("{COOKIE}={}", id.as_str());
+        assert!(auth.bootstrap.is_none());
         let end = issued + Duration::from_secs(SESSION_SECONDS);
-        assert!(auth.authenticated(Some(&cookie), end - Duration::from_secs(1)));
-        assert!(!auth.authenticated(Some(&cookie), end));
-        assert!(auth.sessions.is_empty());
+        assert!(auth.authenticated(id.as_str(), end - Duration::from_secs(1)));
+        assert!(!auth.authenticated(id.as_str(), end));
+        assert!(auth.session.is_none());
+        assert!(matches!(auth.redeem(token.as_str(), end), Err(UNAUTHORIZED)));
     }
 }

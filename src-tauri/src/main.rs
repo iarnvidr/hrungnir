@@ -1283,9 +1283,7 @@ fn main() {
         .is_some_and(|arg| matches!(arg.as_str(), "--support-export" | "--connection-test"))
         || live_cli_request.is_some()
         || (cfg!(debug_assertions) && std::env::var_os("HRUNGNIR_NATIVE_PROBE").is_some());
-    let browser_preview = !utility
-        && (arguments.iter().any(|arg| arg == "--browser-preview")
-            || std::env::var_os("HRUNGNIR_BROWSER_PREVIEW").is_some_and(|value| value == "1"));
+    let browser_preview = !utility && arguments.iter().any(|arg| arg == "--browser-preview");
     let mut builder = tauri::Builder::default().manage(PendingAppLinks::default());
     if !utility {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
