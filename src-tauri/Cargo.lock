@@ -2657,6 +2657,7 @@ version = "0.6.15"
 dependencies = [
  "block2",
  "core-foundation 0.10.1",
+ "dirs",
  "getrandom 0.3.4",
  "objc2",
  "objc2-foundation",

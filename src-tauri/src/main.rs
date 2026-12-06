@@ -1201,39 +1201,82 @@ fn prune_cache(store: State<'_, DesktopStore>, before: i64) -> Result<Snapshot, 
     store.prune(before).map_err(|e| e.to_string())
 }
 
+// Tauri's desktop app_data_dir is dirs::data_dir() joined with the configured
+// identifier. Resolve it from the same generated config for both processes,
+// including any build-time config overlays, without constructing a Tauri app.
+fn app_data_root(identifier: &str) -> std::io::Result<std::path::PathBuf> {
+    dirs::data_dir()
+        .map(|base| base.join(identifier))
+        .ok_or_else(|| std::io::Error::other("could not resolve app data directory; use --data-dir"))
+}
+
+fn desktop_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+fn cli_argument_error(error: &str) -> ! {
+    println!("{}", serde_json::json!({"ok":false,"error":error}));
+    std::process::exit(2);
+}
+
 fn main() {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
-    let live_cli_request = if arguments.first().map(String::as_str) == Some("--cli") {
-        match native_cli::parse(&arguments[1..]) {
-            Ok(request) => request,
-            Err(error) => {
-                println!("{}", serde_json::json!({"ok":false,"error":error}));
-                std::process::exit(2);
+    let live_cli_request = if arguments.first().is_some_and(|arg| arg == "--cli") {
+        match native_cli::dispatch(&arguments[1..], cfg!(unix)) {
+            Ok(native_cli::Mode::Running { data_dir, request }) => {
+                #[cfg(unix)]
+                {
+                    let root = data_dir
+                        .or_else(|| std::env::var_os("HRUNGNIR_DATA_DIR").map(std::path::PathBuf::from))
+                        .map_or_else(|| app_data_root(&desktop_context().config().identifier), Ok);
+                    let result = root
+                        .map_err(local_api::ClientError::Io)
+                        .and_then(|root| local_api::client(&root, &request));
+                    match result {
+                        Ok(value) => println!("{value}"),
+                        Err(error) => {
+                            eprintln!("Hrungnir: {error}");
+                            std::process::exit(1);
+                        }
+                    }
+                    return;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (data_dir, request);
+                    cli_argument_error("--running is only supported on Unix");
+                }
             }
+            Ok(native_cli::Mode::Live(request)) => Some(request),
+            Ok(native_cli::Mode::Legacy) => {
+                // Preserve the standalone CLI's argument handling for this mode.
+                let executable =
+                    std::env::current_exe().expect("Could not locate Hrungnir executable");
+                #[cfg(target_os = "macos")]
+                let tools = executable
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("Resources/bin");
+                #[cfg(not(target_os = "macos"))]
+                let tools = executable.parent().unwrap().join("bin");
+                if let Err(error) =
+                    reddit_offline::cli::run(arguments.into_iter().skip(1).collect(), tools)
+                {
+                    eprintln!("Hrungnir: {error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Err(error) => cli_argument_error(&error),
         }
     } else {
+        if native_cli::has_running_flag(&arguments) {
+            cli_argument_error("--running requires --cli");
+        }
         None
     };
-    if arguments.first().map(String::as_str) == Some("--cli")
-        && live_cli_request.is_none()
-    {
-
-        let executable = std::env::current_exe().expect("Could not locate Hrungnir executable");
-        #[cfg(target_os = "macos")]
-        let tools = executable
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("Resources/bin");
-        #[cfg(not(target_os = "macos"))]
-        let tools = executable.parent().unwrap().join("bin");
-        if let Err(error) = reddit_offline::cli::run(arguments.into_iter().skip(1).collect(), tools) {
-            eprintln!("Hrungnir: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let utility = arguments
         .first()
         .is_some_and(|arg| matches!(arg.as_str(), "--support-export" | "--connection-test"))
@@ -1270,8 +1313,8 @@ fn main() {
                         std::env::var_os("HRUNGNIR_DATA_DIR").map(std::path::PathBuf::from)
                     })
                 })
-                .or_else(|| probe_data_dir.clone())
-                .unwrap_or(app.path().app_data_dir()?);
+                .or(probe_data_dir.clone())
+                .map_or_else(|| app_data_root(&app.config().identifier), Ok)?;
             std::fs::create_dir_all(&directory)?;
             let args: Vec<_> = std::env::args_os().skip(1).collect();
             if args.first().is_some_and(|arg| arg == "--support-export") {
@@ -1467,7 +1510,7 @@ fn main() {
             import_library_bundle,
             validate_cached_media,
         ])
-        .build(tauri::generate_context!())
+        .build(desktop_context())
         .expect("could not start Hrungnir");
     app.run(|handle, event| {
         #[cfg(unix)]
@@ -1487,4 +1530,21 @@ fn main() {
         #[cfg(not(target_os = "macos"))]
         let _ = (handle, event);
     });
+}
+
+#[cfg(all(test, unix))]
+mod local_api_root_tests {
+    use super::{app_data_root, desktop_context};
+
+    #[test]
+    fn default_root_uses_the_compiled_identifier_and_os_data_dir() {
+        let context = desktop_context();
+        let base = dirs::data_dir().unwrap();
+        let identifier = &context.config().identifier;
+        assert_eq!(app_data_root(identifier).unwrap(), base.join(identifier));
+        assert_ne!(
+            app_data_root("io.github.iarnvidr.hrungnir").unwrap(),
+            app_data_root("io.github.iarnvidr.hrungnir.dev").unwrap()
+        );
+    }
 }
