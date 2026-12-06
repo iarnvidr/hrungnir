@@ -294,6 +294,10 @@ fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
     let store = DesktopStore::new(path.clone());
     let mut thread: reddit_offline::Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
     thread.source = Some("proxy".into());
+    thread.captured_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     thread.permalink = Some("https://www.reddit.com/r/test/comments/fixture/title/".into());
     thread.comment_count = Some(25);
     thread.comments = vec![reddit_offline::Comment { id: "t1_parent".into(), parent_id: thread.id.clone(), body: "parent".into(), ..Default::default() }];
@@ -328,6 +332,10 @@ fn desktop_comment_page_rejection_preserves_payload_index_and_budget() {
     let store = DesktopStore::new(path.clone());
     let mut thread: reddit_offline::Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
     thread.source = Some("proxy".into());
+    thread.captured_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     thread.permalink = Some("https://www.reddit.com/r/test/comments/fixture/title/".into());
     thread.comments = vec![reddit_offline::Comment { id: "t1_parent".into(), parent_id: thread.id.clone(), body: "parent".into(), ..Default::default() }];
     reddit_offline::Cache::open(&path).unwrap().import(&thread, reddit_offline::desktop::PAYLOAD_BUDGET).unwrap();
