@@ -188,7 +188,7 @@ pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
     } else {
         format!("/svc/shreddit/r/{}/search/", scope_parts[1])
     };
-    if continuation.path() != expected_path {
+    if continuation.path().trim_end_matches('/') != expected_path.trim_end_matches('/') {
         return false;
     }
     let fields: std::collections::HashMap<_, _> = continuation.query_pairs().collect();
