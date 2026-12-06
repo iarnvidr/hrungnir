@@ -1,5 +1,5 @@
 //! Local structured content, independent media downloads and acquisition proxy.
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -29,7 +29,7 @@ pub mod reddit_modern;
 pub mod response_capture;
 pub mod trust_policy;
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Comment {
     pub id: String,
@@ -157,6 +157,23 @@ fn post_cache_expiry_predicate() -> String {
     )
 }
 
+fn permalink_matches_thread(permalink: &str, thread: &Thread) -> bool {
+    if !browsing::reddit_url(permalink) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(permalink) else {
+        return false;
+    };
+    let path = url.path();
+    if !browsing::public_content_path(path) {
+        return false;
+    }
+    let parts: Vec<_> = path.trim_end_matches('/').split('/').collect();
+    matches!(parts.as_slice(), ["", "r", subreddit, "comments", post, ..]
+        if subreddit.eq_ignore_ascii_case(&thread.subreddit)
+            && thread.id.strip_prefix("t3_") == Some(*post))
+}
+
 impl Cache {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut db = Connection::open(path)?;
@@ -237,6 +254,57 @@ impl Cache {
             &format!("DELETE FROM threads WHERE {}", post_cache_expiry_predicate()),
             params![now, self.post_cache_hours()?],
         )?)
+    }
+
+    /// Atomically merge a bounded comment page into an existing cached thread.
+    pub fn merge_comment_page(
+        &mut self,
+        id: &str,
+        permalink: &str,
+        requested_parent: &str,
+        page: Vec<Comment>,
+        now: i64,
+        budget: u64,
+    ) -> Result<(Thread, usize)> {
+        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let payload: Option<String> = tx.query_row(
+            "SELECT payload FROM threads WHERE id=?1", [id],
+            |r| r.get(0),
+        ).optional()?;
+        let payload = payload.ok_or("thread not cached")?;
+        let mut thread: Thread = serde_json::from_str(&payload)?;
+        if !matches!(thread.source.as_deref(), Some("browser" | "proxy"))
+            || thread.permalink.as_deref() != Some(permalink)
+            || !permalink_matches_thread(permalink, &thread)
+        {
+            return Err("comment page target does not match cached public post".into());
+        }
+        let expired: bool = tx.query_row(
+            &format!("SELECT ({}) IS TRUE FROM threads WHERE id=?3", post_cache_expiry_predicate()),
+            params![now, read_post_cache_hours(&tx)?, id], |r| r.get(0),
+        )?;
+        if expired { return Err("thread cache entry has expired".into()); }
+        let frozen: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM saved_items WHERE id=?1 AND keep_forever=1)", [id], |r| r.get(0),
+        )?;
+        if frozen { return Err("cannot merge comments into keep-forever thread".into()); }
+        thread.captured_at = now;
+        let added = crate::comment_pages::merge_page(&mut thread, requested_parent, page)?;
+        let payload = serde_json::to_string(&thread)?;
+        let bytes = payload.len() as i64;
+        if bytes as u64 > crate::desktop::IMPORT_LIMIT as u64 { return Err("thread exceeds 4 MiB per-thread import limit".into()); }
+        tx.execute(
+            "UPDATE threads SET payload=?1, bytes=?2, captured_at=?3 WHERE id=?4",
+            params![payload, bytes, thread.captured_at, id],
+        )?;
+        loop {
+            let used: i64 = tx.query_row(&format!("SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {}", organization::UNPROTECTED), [], |r| r.get(0))?;
+            if used as u64 <= budget { break; }
+            let removed = tx.execute(&format!("DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE id!=?1 AND {} ORDER BY captured_at,id LIMIT 1)", organization::UNPROTECTED), [id])?;
+            if removed == 0 { return Err("Insufficient unprotected content cache space".into()); }
+        }
+        tx.commit()?;
+        Ok((thread, added))
     }
 
     /// Literal words joined with AND; only the last word is a prefix. Search
@@ -321,6 +389,25 @@ impl Cache {
             return Ok(());
         }
         let tx = self.0.transaction()?;
+        Self::write_batch(&tx, threads, budget)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prepare a listing batch under the same write lock that will apply it.
+    fn import_batch_immediate(
+        &mut self,
+        budget: u64,
+        prepare: impl FnOnce(&Transaction<'_>) -> Result<Vec<Thread>>,
+    ) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let threads = prepare(&tx)?;
+        Self::write_batch(&tx, &threads, budget)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_batch(tx: &Transaction<'_>, threads: &[Thread], budget: u64) -> Result<()> {
         for thread in threads {
             thread.validate()?;
             if matches!(thread.source.as_deref(), Some("browser" | "proxy")) {
@@ -392,12 +479,13 @@ impl Cache {
                 }
             }
         }
-        tx.commit()?;
         Ok(())
     }
     pub fn read(&self, id: &str) -> Result<Option<Thread>> {
-        let payload: Option<String> = self
-            .0
+        Self::read_from(&self.0, id)
+    }
+    fn read_from(db: &Connection, id: &str) -> Result<Option<Thread>> {
+        let payload: Option<String> = db
             .query_row("SELECT payload FROM threads WHERE id=?1", [id], |r| {
                 r.get(0)
             })
