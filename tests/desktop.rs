@@ -1,4 +1,7 @@
-use reddit_offline::desktop::{DesktopStore, IMPORT_LIMIT};
+use reddit_offline::{
+    desktop::{DesktopStore, IMPORT_LIMIT, PAYLOAD_BUDGET},
+    Cache, Comment, Thread,
+};
 
 fn capture(store: &DesktopStore, url: &str, thread: &reddit_offline::Thread) {
     store
@@ -285,6 +288,42 @@ fn oversized_partial_merge_rejects_refresh_without_replacing_cached_thread() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+const COMMENT_CAPTURED_AT: i64 = 1_800_000_000;
+const COMMENT_PERMALINK: &str = "https://www.reddit.com/r/offline_lab/comments/fixture/title/";
+
+fn comment_page_thread() -> Thread {
+    let mut thread: Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+    thread.source = Some("proxy".into());
+    thread.captured_at = COMMENT_CAPTURED_AT;
+    thread.permalink = Some(COMMENT_PERMALINK.into());
+    thread.comments.truncate(1);
+    thread.comments[0].body = "originalparent".into();
+    thread
+}
+
+fn comment_page_peer() -> Thread {
+    Thread {
+        id: "t3_peer".into(),
+        permalink: Some("https://www.reddit.com/r/offline_lab/comments/peer/title/".into()),
+        comments: vec![Comment {
+            id: "t1_peer".into(),
+            parent_id: "t3_peer".into(),
+            body: "originalpeer".into(),
+            ..Default::default()
+        }],
+        ..comment_page_thread()
+    }
+}
+
+fn comment_page_reply(body: &str) -> Comment {
+    Comment {
+        id: "t1_reply".into(),
+        parent_id: "t1_parent".into(),
+        body: body.into(),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
     let root = std::env::temp_dir().join(format!("hrungnir-comment-page-{}", std::process::id()));
@@ -292,71 +331,291 @@ fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("cache.sqlite");
     let store = DesktopStore::new(path.clone());
-    let mut thread: reddit_offline::Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
-    thread.source = Some("proxy".into());
+    let mut thread = comment_page_thread();
+    // The desktop wrapper uses the wall clock; check retention separately with
+    // Cache's injected clock rather than bracketing the wrapper's timestamp.
     thread.captured_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs() as i64
-        - 3600;
-    thread.permalink = Some("https://www.reddit.com/r/test/comments/fixture/title/".into());
+        .as_secs() as i64;
     thread.comment_count = Some(25);
-    thread.comments = vec![reddit_offline::Comment { id: "t1_parent".into(), parent_id: thread.id.clone(), body: "parent".into(), ..Default::default() }];
-    reddit_offline::Cache::open(&path).unwrap().import(&thread, reddit_offline::desktop::PAYLOAD_BUDGET).unwrap();
+    Cache::open(&path)
+        .unwrap()
+        .import(&thread, PAYLOAD_BUDGET)
+        .unwrap();
     store.save_position(&thread.id, "t1_parent").unwrap();
-    let delta = vec![reddit_offline::Comment { id: "t1_reply".into(), parent_id: "t1_parent".into(), body: "unique reply needle".into(), ..Default::default() }];
-    let old_captured_at = store.read(&thread.id).unwrap().unwrap().captured_at;
-    let before_merge_time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let (_, added) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", delta).unwrap();
+    let delta = vec![comment_page_reply("unique reply needle")];
+    let (_, added) = store
+        .merge_comment_page(&thread.id, COMMENT_PERMALINK, "t1_parent", delta.clone())
+        .unwrap();
     assert_eq!(added, 1);
-    let refreshed_captured_at = store.read(&thread.id).unwrap().unwrap().captured_at;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    assert!(refreshed_captured_at >= before_merge_time);
-    assert!(refreshed_captured_at <= now + 2);
-    assert!(refreshed_captured_at > old_captured_at, "successful page merge refreshes retention");
-    let (_, replayed) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", vec![]).unwrap();
+    let (replayed_thread, replayed) = store
+        .merge_comment_page(&thread.id, COMMENT_PERMALINK, "t1_parent", delta.clone())
+        .unwrap();
     assert_eq!(replayed, 0);
     drop(store);
-    let reopened = DesktopStore::new(path.clone());
+
+    let reopened = DesktopStore::new(path);
     let cached = reopened.read(&thread.id).unwrap().unwrap();
-    assert!(cached.captured_at >= before_merge_time);
-    assert!(cached.captured_at <= now + 2);
+    assert_eq!(cached, replayed_thread);
+    assert_eq!(&cached.comments[1..], delta.as_slice());
     assert_eq!(cached.comment_count, Some(25));
-    assert_eq!(reopened.snapshot_for_ids(Some(&[thread.id.clone()])).unwrap().position.unwrap().1, "t1_parent");
-    let hits = reddit_offline::Cache::open(&path).unwrap().search("needle", None, 10).unwrap();
+    let snapshot = reopened.snapshot_for_ids(Some(&[thread.id.clone()])).unwrap();
+    assert_eq!(snapshot.position.unwrap().1, "t1_parent");
+    let hits = reopened.search("needle", None, 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, thread.id);
     assert_eq!(hits[0].comment_id.as_deref(), Some("t1_reply"));
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
+fn comment_page_refresh_survives_expiry_at_original_capture_deadline() {
+    let mut cache = Cache::open(":memory:").unwrap();
+    cache.set_post_cache_hours(1).unwrap();
+    let thread = comment_page_thread();
+    let peer = comment_page_peer();
+    cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+    cache.import(&peer, PAYLOAD_BUDGET).unwrap();
+
+    let delta = vec![comment_page_reply("unique reply needle")];
+    let merge_at = COMMENT_CAPTURED_AT + 1800;
+    let (merged, added) = cache
+        .merge_comment_page(
+            &thread.id,
+            COMMENT_PERMALINK,
+            "t1_parent",
+            delta.clone(),
+            merge_at,
+            PAYLOAD_BUDGET,
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    assert_eq!(merged.captured_at, merge_at);
+
+    // Both rows were originally due to expire. Only the refreshed row survives.
+    let expiry_at = COMMENT_CAPTURED_AT + 3601;
+    assert_eq!(cache.expire_post_cache(expiry_at).unwrap(), 1);
+    assert!(cache.read(&peer.id).unwrap().is_none());
+    assert_eq!(cache.read(&thread.id).unwrap().unwrap(), merged);
+
+    let (replayed_thread, replayed) = cache
+        .merge_comment_page(
+            &thread.id,
+            COMMENT_PERMALINK,
+            "t1_parent",
+            delta,
+            expiry_at,
+            PAYLOAD_BUDGET,
+        )
+        .unwrap();
+    assert_eq!(replayed, 0);
+    assert_eq!(replayed_thread.captured_at, expiry_at);
+    assert_eq!(replayed_thread.comments, merged.comments);
+    assert_eq!(cache.read(&thread.id).unwrap().unwrap(), replayed_thread);
+    let hits = cache.search("needle", None, 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].captured_at, expiry_at);
+}
+
+#[test]
 fn desktop_comment_page_rejection_preserves_payload_index_and_budget() {
+    const BUDGET: u64 = 1024;
     let root = std::env::temp_dir().join(format!("hrungnir-comment-reject-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("cache.sqlite");
     let store = DesktopStore::new(path.clone());
-    let mut thread: reddit_offline::Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
-    thread.source = Some("proxy".into());
-    thread.captured_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    thread.permalink = Some("https://www.reddit.com/r/test/comments/fixture/title/".into());
-    thread.comments = vec![reddit_offline::Comment { id: "t1_parent".into(), parent_id: thread.id.clone(), body: "parent".into(), ..Default::default() }];
-    reddit_offline::Cache::open(&path).unwrap().import(&thread, reddit_offline::desktop::PAYLOAD_BUDGET).unwrap();
-    let before = store.read(&thread.id).unwrap().unwrap();
-    assert!(store.merge_comment_page(&thread.id, "https://different.invalid/", "t1_parent", vec![]).is_err());
-    assert!(store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_other", vec![reddit_offline::Comment { id: "t1_bad".into(), parent_id: thread.id.clone(), body: "bad".into(), ..Default::default() }]).is_err());
-    assert!(store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", vec![reddit_offline::Comment { id: "t1_bad".into(), parent_id: "t1_other".into(), body: "bad".into(), ..Default::default() }]).is_err());
-    assert_eq!(store.read(&thread.id).unwrap().unwrap(), before);
-    assert!(reddit_offline::Cache::open(&path).unwrap().search("bad", None, 10).unwrap().is_empty());
+    let mut cache = Cache::open(&path).unwrap();
+    let thread = comment_page_thread();
+    let peer = comment_page_peer();
+    cache.import(&thread, BUDGET).unwrap();
+    cache.import(&peer, BUDGET).unwrap();
+    let before = cache.read(&thread.id).unwrap().unwrap();
+    let peer_before = cache.read(&peer.id).unwrap().unwrap();
+    let usage_before = cache.summary().unwrap();
+    let index_rows = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut statement = db
+            .prepare("SELECT thread_id, comment_id, title, subreddit, body FROM cached_search ORDER BY rowid")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let index_before = index_rows();
+    let search = |cache: &Cache, query: &str| {
+        let hits = cache.search(query, None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        serde_json::to_value(hits).unwrap()
+    };
+    let parent_index_before = search(&cache, "originalparent");
+    let peer_index_before = search(&cache, "originalpeer");
+    let now = COMMENT_CAPTURED_AT + 1;
+
+    assert!(store
+        .merge_comment_page(&thread.id, "https://different.invalid/", "t1_parent", vec![])
+        .unwrap_err()
+        .to_string()
+        .contains("does not match cached public post"));
+    for (requested_parent, parent_id, expected_error) in [
+        (
+            "t1_other",
+            thread.id.as_str(),
+            "parent is not in the cached discussion",
+        ),
+        ("t1_parent", "t1_other", "unresolved or cyclic ancestry"),
+    ] {
+        let page = vec![Comment {
+            id: "t1_bad".into(),
+            parent_id: parent_id.into(),
+            body: "bad".into(),
+            ..Default::default()
+        }];
+        assert!(cache
+            .merge_comment_page(
+                &thread.id,
+                COMMENT_PERMALINK,
+                requested_parent,
+                page,
+                now,
+                BUDGET,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains(expected_error));
+    }
+    assert_eq!(cache.read(&thread.id).unwrap().unwrap(), before);
+    assert!(cache.search("bad", None, 10).unwrap().is_empty());
+
+    // A valid reply is larger than the total budget, but within the per-comment
+    // and per-thread limits. The budget loop fails only after updating the thread
+    // and evicting the other unprotected row, including their FTS trigger writes.
+    let body = "rollbackneedle ".repeat(120);
+    assert!(body.len() as u64 > BUDGET);
+    assert!(cache
+        .merge_comment_page(
+            &thread.id,
+            COMMENT_PERMALINK,
+            "t1_parent",
+            vec![comment_page_reply(&body)],
+            now,
+            BUDGET,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Insufficient unprotected content cache space"));
+    drop(cache);
+
+    let reopened = Cache::open(&path).unwrap();
+    assert_eq!(reopened.read(&thread.id).unwrap().unwrap(), before);
+    assert_eq!(reopened.read(&peer.id).unwrap().unwrap(), peer_before);
+    assert_eq!(reopened.summary().unwrap(), usage_before);
+    assert_eq!(index_rows(), index_before);
+    assert_eq!(search(&reopened, "originalparent"), parent_index_before);
+    assert_eq!(search(&reopened, "originalpeer"), peer_index_before);
+    assert!(reopened.search("rollbackneedle", None, 10).unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn comment_page_requires_exact_public_permalink_for_cached_post() {
+    let mut cache = Cache::open(":memory:").unwrap();
+    let now = COMMENT_CAPTURED_AT + 1;
+    for (stored, supplied) in [
+        (
+            COMMENT_PERMALINK,
+            "https://www.reddit.com/r/offline_lab/comments/fixture/another_title/",
+        ),
+        (
+            "https://www.reddit.com/r/offline_lab/comments/different/title/",
+            "https://www.reddit.com/r/offline_lab/comments/different/title/",
+        ),
+        (
+            "https://www.reddit.com/r/test/comments/fixture/title/",
+            "https://www.reddit.com/r/test/comments/fixture/title/",
+        ),
+        (
+            "https://example.org/r/offline_lab/comments/fixture/title/",
+            "https://example.org/r/offline_lab/comments/fixture/title/",
+        ),
+        (
+            "https://www.reddit.com/r/offline_lab/new/",
+            "https://www.reddit.com/r/offline_lab/new/",
+        ),
+    ] {
+        let mut imported = comment_page_thread();
+        imported.permalink = Some(stored.into());
+        cache.import(&imported, PAYLOAD_BUDGET).unwrap();
+        assert!(cache
+            .merge_comment_page(
+                &imported.id,
+                supplied,
+                "t1_parent",
+                vec![comment_page_reply("nevermerged")],
+                now,
+                PAYLOAD_BUDGET,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("does not match cached public post"));
+        assert_eq!(cache.read(&imported.id).unwrap().unwrap(), imported);
+        assert!(cache.search("nevermerged", None, 10).unwrap().is_empty());
+    }
+
+    let mut thread = comment_page_thread();
+    thread.permalink = Some("https://old.reddit.com/r/Offline_Lab/comments/fixture/".into());
+    cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+    let (_, added) = cache
+        .merge_comment_page(
+            &thread.id,
+            thread.permalink.as_deref().unwrap(),
+            "t1_parent",
+            vec![comment_page_reply("valid")],
+            now,
+            PAYLOAD_BUDGET,
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+}
+
+#[test]
+fn comment_page_rejects_expired_and_keep_forever_targets_at_fixed_time() {
+    for (keep_forever, expected_error) in [
+        (false, "thread cache entry has expired"),
+        (true, "cannot merge comments into keep-forever thread"),
+    ] {
+        let mut cache = Cache::open(":memory:").unwrap();
+        cache.set_post_cache_hours(1).unwrap();
+        let thread = comment_page_thread();
+        cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+        if keep_forever {
+            cache.save_item(&thread.id, "post", "Reading", true).unwrap();
+        }
+        assert!(cache
+            .merge_comment_page(
+                &thread.id,
+                thread.permalink.as_deref().unwrap(),
+                "t1_parent",
+                vec![comment_page_reply("nevermerged")],
+                COMMENT_CAPTURED_AT + 3601,
+                PAYLOAD_BUDGET,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains(expected_error));
+        assert_eq!(cache.read(&thread.id).unwrap().unwrap(), thread);
+        assert!(cache.search("nevermerged", None, 10).unwrap().is_empty());
+    }
 }
 
 #[test]

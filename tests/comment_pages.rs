@@ -57,6 +57,52 @@ fn rejects_reparenting_cached_comment_atomically() {
 }
 
 #[test]
+fn rejects_reparenting_cached_descendant_within_requested_branch() {
+    let mut t = thread();
+    t.comments.push(c("t1_descendant", "t1_parent"));
+    t.comments.push(c("t1_sibling", "t1_parent"));
+    let before = serde_json::to_string(&t).unwrap();
+    let error = merge_page(
+        &mut t,
+        "t1_parent",
+        vec![c("t1_descendant", "t1_sibling")],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("changes a cached comment parent"));
+    assert_eq!(serde_json::to_string(&t).unwrap(), before);
+}
+
+#[test]
+fn replay_keeps_cached_comment_representation_and_appends_only_unseen_ids() {
+    let mut t = thread();
+    let mut original = c("t1_child", "t1_parent");
+    original.body = "original body".into();
+    original.author = Some("original author".into());
+    original.author_flair = Some("original flair".into());
+    assert_eq!(
+        merge_page(&mut t, "t1_parent", vec![original.clone()]).unwrap(),
+        1
+    );
+
+    let mut changed = original.clone();
+    changed.body = "changed body".into();
+    changed.author = None;
+    changed.author_flair = Some("changed flair".into());
+    assert_eq!(
+        merge_page(&mut t, "t1_parent", vec![changed.clone()]).unwrap(),
+        0
+    );
+    assert_eq!(t.comments[1], original);
+
+    let next = c("t1_next", "t1_child");
+    assert_eq!(
+        merge_page(&mut t, "t1_parent", vec![changed, next.clone()]).unwrap(),
+        1
+    );
+    assert_eq!(t.comments, vec![c("t1_parent", "t3_post"), original, next]);
+}
+
+#[test]
 fn failed_merge_leaves_cached_thread_unchanged() {
     let mut t = thread();
     let before = t.comments.iter().map(|c| c.id.clone()).collect::<Vec<_>>();

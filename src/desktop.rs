@@ -470,6 +470,7 @@ impl DesktopStore {
         Ok(cache.list()?.len())
     }
 
+    /// Append unseen comments and refresh retention in one cache transaction.
     pub fn merge_comment_page(
         &self,
         id: &str,
