@@ -305,17 +305,27 @@ fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
     store.save_position(&thread.id, "t1_parent").unwrap();
     let delta = vec![reddit_offline::Comment { id: "t1_reply".into(), parent_id: "t1_parent".into(), body: "unique reply needle".into(), ..Default::default() }];
     let old_captured_at = store.read(&thread.id).unwrap().unwrap().captured_at;
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    let before_merge_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let (_, added) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", delta).unwrap();
     assert_eq!(added, 1);
     let refreshed_captured_at = store.read(&thread.id).unwrap().unwrap().captured_at;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(refreshed_captured_at >= before_merge_time);
+    assert!(refreshed_captured_at <= now + 2);
     assert!(refreshed_captured_at > old_captured_at, "successful page merge refreshes retention");
     let (_, replayed) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", vec![]).unwrap();
     assert_eq!(replayed, 0);
     drop(store);
     let reopened = DesktopStore::new(path.clone());
     let cached = reopened.read(&thread.id).unwrap().unwrap();
-    assert_eq!(cached.captured_at, thread.captured_at);
+    assert!(cached.captured_at >= before_merge_time);
+    assert!(cached.captured_at <= now + 2);
     assert_eq!(cached.comment_count, Some(25));
     assert_eq!(reopened.snapshot_for_ids(Some(&[thread.id.clone()])).unwrap().position.unwrap().1, "t1_parent");
     let hits = reddit_offline::Cache::open(&path).unwrap().search("needle", None, 10).unwrap();
