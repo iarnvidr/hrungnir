@@ -286,6 +286,57 @@ fn oversized_partial_merge_rejects_refresh_without_replacing_cached_thread() {
 }
 
 #[test]
+fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
+    let root = std::env::temp_dir().join(format!("hrungnir-comment-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("cache.sqlite");
+    let store = DesktopStore::new(path.clone());
+    let mut thread: reddit_offline::Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+    thread.source = Some("proxy".into());
+    thread.permalink = Some("https://www.reddit.com/r/test/comments/fixture/title/".into());
+    thread.comment_count = Some(25);
+    thread.comments = vec![reddit_offline::Comment { id: "t1_parent".into(), parent_id: thread.id.clone(), body: "parent".into(), ..Default::default() }];
+    reddit_offline::Cache::open(&path).unwrap().import(&thread, reddit_offline::desktop::PAYLOAD_BUDGET).unwrap();
+    store.save_position(&thread.id, "t1_parent").unwrap();
+    let delta = vec![reddit_offline::Comment { id: "t1_reply".into(), parent_id: "t1_parent".into(), body: "unique reply needle".into(), ..Default::default() }];
+    let (_, added) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", delta).unwrap();
+    assert_eq!(added, 1);
+    let (_, replayed) = store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", vec![]).unwrap();
+    assert_eq!(replayed, 0);
+    drop(store);
+    let reopened = DesktopStore::new(path.clone());
+    let cached = reopened.read(&thread.id).unwrap().unwrap();
+    assert_eq!(cached.captured_at, thread.captured_at);
+    assert_eq!(cached.comment_count, Some(25));
+    assert_eq!(reopened.snapshot_for_ids(Some(&[thread.id.clone()])).unwrap().position.unwrap().1, "t1_parent");
+    let hits = reddit_offline::Cache::open(&path).unwrap().search("needle", None, 10).unwrap();
+    assert_eq!(hits[0].comment_id.as_deref(), Some("t1_reply"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn desktop_comment_page_rejection_preserves_payload_index_and_budget() {
+    let root = std::env::temp_dir().join(format!("hrungnir-comment-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("cache.sqlite");
+    let store = DesktopStore::new(path.clone());
+    let mut thread: reddit_offline::Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+    thread.source = Some("proxy".into());
+    thread.permalink = Some("https://www.reddit.com/r/test/comments/fixture/title/".into());
+    thread.comments = vec![reddit_offline::Comment { id: "t1_parent".into(), parent_id: thread.id.clone(), body: "parent".into(), ..Default::default() }];
+    reddit_offline::Cache::open(&path).unwrap().import(&thread, reddit_offline::desktop::PAYLOAD_BUDGET).unwrap();
+    let before = store.read(&thread.id).unwrap().unwrap();
+    assert!(store.merge_comment_page(&thread.id, "https://different.invalid/", "t1_parent", vec![]).is_err());
+    assert!(store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_other", vec![reddit_offline::Comment { id: "t1_bad".into(), parent_id: thread.id.clone(), body: "bad".into(), ..Default::default() }]).is_err());
+    assert!(store.merge_comment_page(&thread.id, thread.permalink.as_deref().unwrap(), "t1_parent", vec![reddit_offline::Comment { id: "t1_bad".into(), parent_id: "t1_other".into(), body: "bad".into(), ..Default::default() }]).is_err());
+    assert_eq!(store.read(&thread.id).unwrap().unwrap(), before);
+    assert!(reddit_offline::Cache::open(&path).unwrap().search("bad", None, 10).unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn startup_snapshot_is_a_summary_but_selected_discussion_remains_complete() {
     let path = std::env::temp_dir().join(format!("hrungnir-summary-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&path);

@@ -470,6 +470,18 @@ impl DesktopStore {
         Ok(cache.list()?.len())
     }
 
+    pub fn merge_comment_page(
+        &self,
+        id: &str,
+        permalink: &str,
+        requested_parent: &str,
+        page: Vec<crate::Comment>,
+    ) -> Result<(Thread, usize)> {
+        let mut cache = Cache::open(&self.path)?;
+        let now = (crate::diagnostics::now_ms() / 1000) as i64;
+        cache.merge_comment_page(id, permalink, requested_parent, page, now, PAYLOAD_BUDGET)
+    }
+
     pub fn browser_position(&self) -> Result<Option<(String, f64)>> {
         Cache::open(&self.path)?.browser_position()
     }
