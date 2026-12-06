@@ -146,6 +146,15 @@ fn focused_comment_page_rejects_a_cycle_back_to_the_focus() {
 }
 
 #[test]
+fn focused_comment_page_rejects_a_cycle_through_a_bodyless_parent() {
+    let cyclic_focus = FOCUS_MARKER.replace(r#"parentid="t3_a1""#, r#"parentid="t1_hidden""#);
+    let bodyless_parent = r#"<shreddit-comment thingid="t1_hidden" postid="t3_a1" parentid="t1_child"></shreddit-comment>"#;
+    let html = format!("{cyclic_focus}{bodyless_parent}{FOCUSED_CHILD}");
+    let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
+    assert!(error.to_string().contains("cyclic ancestry"));
+}
+
+#[test]
 fn focused_comment_page_rejects_matching_urls_outside_the_public_focused_route() {
     let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
     let default_port = "https://www.reddit.com:443/r/soccer/comments/a1/comment/focus";
@@ -155,11 +164,58 @@ fn focused_comment_page_rejects_matching_urls_outside_the_public_focused_route()
         "https://old.reddit.com/r/soccer/comments/a1/comment/focus",
         "https://www.reddit.com:444/r/soccer/comments/a1/comment/focus",
         "https://reader@www.reddit.com/r/soccer/comments/a1/comment/focus",
-        "https://@www.reddit.com/r/soccer/comments/a1/comment/focus",
         "https://www.reddit.com/r/soccer/comments/a1/story/focus",
     ] {
         assert!(focused_page(response_at(target, &html), target).is_err(), "{target}");
     }
+}
+
+// `Url` normalizes this to FOCUSED_TARGET, so test each input independently.
+const EMPTY_USERINFO_TARGET: &str = "https://@www.reddit.com/r/soccer/comments/a1/comment/focus";
+
+#[test]
+fn focused_comment_page_rejects_empty_userinfo_in_request_only() {
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    assert!(focused_page(response_at(FOCUSED_TARGET, &html), EMPTY_USERINFO_TARGET).is_err());
+}
+
+#[test]
+fn focused_comment_page_rejects_empty_userinfo_in_capture_only() {
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}");
+    assert!(focused_page(response_at(EMPTY_USERINFO_TARGET, &html), FOCUSED_TARGET).is_err());
+}
+
+#[test]
+fn focused_comment_discovery_stops_after_300_markers() {
+    let skipped = r#"<shreddit-comment thingid="t1_other" postid="t3_other"></shreddit-comment>"#;
+    let html = format!(
+        r#"{}<shreddit-comment thingid="t1_focus" postid="t3_a1" permalink="/r/soccer/comments/a1/comment/focus"></shreddit-comment>
+        <shreddit-comment thingid="t1_child" postid="t3_a1" permalink="/r/soccer/comments/a1/comment/child"></shreddit-comment>"#,
+        skipped.repeat(299),
+    );
+    let document = scraper::Html::parse_document(&html);
+    let targets = reddit_modern::focused_comment_targets(&document, "t3_a1");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(
+        targets.get("t1_focus").map(String::as_str),
+        Some(FOCUSED_TARGET)
+    );
+}
+
+#[test]
+fn focused_comment_discovery_rejects_oversized_permalinks() {
+    let prefix = "/r/soccer/comments/a1/comment/focus?q=";
+    let at_limit = format!("{prefix}{}", "x".repeat(2048 - prefix.len()));
+    let marker = |path: &str| {
+        format!(r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" permalink="{path}"></shreddit-comment>"#)
+    };
+    let document = scraper::Html::parse_document(&marker(&at_limit));
+    let targets = reddit_modern::focused_comment_targets(&document, "t3_a1");
+    let expected = format!("https://www.reddit.com{at_limit}");
+    assert_eq!(targets.get("t1_focus"), Some(&expected));
+
+    let document = scraper::Html::parse_document(&marker(&format!("{at_limit}x")));
+    assert!(reddit_modern::focused_comment_targets(&document, "t3_a1").is_empty());
 }
 
 #[test]

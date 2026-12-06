@@ -8,10 +8,12 @@ use crate::{
     Comment, Result, Thread,
 };
 use scraper::{ElementRef, Html};
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 pub const MAX_THREADS: usize = 25;
 const MAX_COMMENTS: usize = 300;
+const MAX_FOCUSED_PERMALINK_BYTES: usize = 2048;
 
 fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url> {
     let url = Url::parse(input).ok()?;
@@ -45,12 +47,12 @@ fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url
 }
 
 /// Source-rendered child permalink targets, keyed by their owning comment.
-pub fn focused_comment_targets(
-    document: &Html,
-    post_id: &str,
-) -> std::collections::HashMap<String, String> {
-    let mut targets = std::collections::HashMap::new();
-    for comment in document.select(&selector("shreddit-comment[thingid]")) {
+pub fn focused_comment_targets(document: &Html, post_id: &str) -> HashMap<String, String> {
+    let mut targets = HashMap::new();
+    for comment in document
+        .select(&selector("shreddit-comment[thingid]"))
+        .take(MAX_COMMENTS)
+    {
         let value = comment.value();
         if value.attr("postid") != Some(post_id) {
             continue;
@@ -58,12 +60,52 @@ pub fn focused_comment_targets(
         let (Some(id), Some(href)) = (value.attr("thingid"), value.attr("permalink")) else {
             continue;
         };
+        if href.len() > MAX_FOCUSED_PERMALINK_BYTES {
+            continue;
+        }
         if let Some(url) = focused_comment_url(&format!("https://www.reddit.com{href}"), post_id, id)
         {
             targets.insert(id.to_owned(), url.to_string());
         }
     }
     targets
+}
+
+fn has_cyclic_ancestry(comments: &[ElementRef<'_>], focus_id: &str) -> bool {
+    fn visit<'a>(
+        id: &'a str,
+        parents: &HashMap<&'a str, Vec<&'a str>>,
+        active: &mut HashSet<&'a str>,
+        seen: &mut HashSet<&'a str>,
+    ) -> bool {
+        if active.contains(id) {
+            return true;
+        }
+        if !seen.insert(id) {
+            return false;
+        }
+        active.insert(id);
+        if let Some(links) = parents.get(id) {
+            for &parent in links {
+                if visit(parent, parents, active, seen) {
+                    return true;
+                }
+            }
+        }
+        active.remove(id);
+        false
+    }
+
+    // Raw markers carry ancestry even without a body. Keep every parent link
+    // so duplicate markers cannot hide a cycle. The marker limit bounds recursion.
+    let mut parents: HashMap<_, Vec<_>> = HashMap::new();
+    for comment in comments {
+        let marker = comment.value();
+        if let (Some(id), Some(parent)) = (marker.attr("thingid"), marker.attr("parentid")) {
+            parents.entry(id).or_default().push(parent);
+        }
+    }
+    visit(focus_id, &parents, &mut HashSet::new(), &mut HashSet::new())
 }
 
 /// Parse a bounded focused-comment response as descendants of the requested branch.
@@ -95,6 +137,9 @@ pub fn parse_focused_comment_page(
     {
         return Err("Focused comment response had unusable ancestry".into());
     }
+    if has_cyclic_ancestry(&comments, focus_id) {
+        return Err("Focused comment response had cyclic ancestry".into());
+    }
     let mut thread = Thread {
         id: post_id.to_owned(),
         subreddit: String::new(),
@@ -113,7 +158,7 @@ pub fn parse_focused_comment_page(
         media_urls: Vec::new(),
     };
     collect_comments_inner(&document, &mut thread, false);
-    let mut included = std::collections::HashSet::new();
+    let mut included = HashSet::new();
     loop {
         let before = included.len();
         for comment in &thread.comments {
@@ -126,16 +171,6 @@ pub fn parse_focused_comment_page(
         if before == included.len() {
             break;
         }
-    }
-    // A focus marker can carry ancestry even when it has no collected body.
-    if comments.iter().any(|marker| {
-        let value = marker.value();
-        value.attr("thingid") == Some(focus_id)
-            && value
-                .attr("parentid")
-                .is_some_and(|parent| parent == focus_id || included.contains(parent))
-    }) {
-        return Err("Focused comment response had cyclic ancestry".into());
     }
     if !thread.comments.is_empty() && included.is_empty() {
         return Err("Focused response had no usable descendants".into());
