@@ -4,13 +4,222 @@
 //! classic parser it only reads inert markup; no script is executed.
 use crate::{
     browsing::PageCapture,
-    reddit_html::{body_text, resolve, selector, text},
+    reddit_html::{body_text, decode, resolve, selector, text},
     Comment, Result, Thread,
 };
 use scraper::{ElementRef, Html};
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 pub const MAX_THREADS: usize = 25;
+const MAX_COMMENTS: usize = 300;
+const MAX_COMMENT_BODY_BYTES: usize = 350_000;
+const MAX_FOCUSED_PERMALINK_BYTES: usize = 2048;
+
+fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url> {
+    let url = Url::parse(input).ok()?;
+    // Url normalizes away empty userinfo as well as the default HTTPS port.
+    let (_, after_scheme) = input.split_once(':')?;
+    let authority = after_scheme
+        .trim_start_matches(|c: char| c <= ' ' || c == '/' || c == '\\')
+        .split(['/', '\\', '?', '#'])
+        .next()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("www.reddit.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || authority.contains('@')
+    {
+        return None;
+    }
+    let mut url = url;
+    url.set_fragment(None);
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let parts: Vec<_> = path.split('/').take(8).collect();
+    let &["", "r", subreddit, "comments", post, "comment", focus] = parts.as_slice() else {
+        return None;
+    };
+    (crate::browsing::subreddit_url(subreddit).is_ok()
+        && [post, focus]
+            .into_iter()
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && post_id.strip_prefix("t3_") == Some(post)
+        && focus_id.strip_prefix("t1_") == Some(focus))
+    .then_some(url)
+}
+
+/// Source-rendered child permalink targets, keyed by their owning comment.
+pub fn focused_comment_targets(document: &Html, post_id: &str) -> HashMap<String, String> {
+    let mut targets = HashMap::new();
+    for comment in document
+        .select(&selector("shreddit-comment[thingid]"))
+        .take(MAX_COMMENTS)
+    {
+        let value = comment.value();
+        if value.attr("postid") != Some(post_id) {
+            continue;
+        }
+        let (Some(id), Some(href)) = (value.attr("thingid"), value.attr("permalink")) else {
+            continue;
+        };
+        if href.len() > MAX_FOCUSED_PERMALINK_BYTES {
+            continue;
+        }
+        if let Some(url) = focused_comment_url(&format!("https://www.reddit.com{href}"), post_id, id)
+        {
+            targets.insert(id.to_owned(), url.to_string());
+        }
+    }
+    targets
+}
+
+fn has_cyclic_ancestry(comments: &[ElementRef<'_>], focus_id: &str) -> bool {
+    fn visit<'a>(
+        id: &'a str,
+        parents: &HashMap<&'a str, Vec<&'a str>>,
+        active: &mut HashSet<&'a str>,
+        seen: &mut HashSet<&'a str>,
+    ) -> bool {
+        if active.contains(id) {
+            return true;
+        }
+        if !seen.insert(id) {
+            return false;
+        }
+        active.insert(id);
+        if let Some(links) = parents.get(id) {
+            for &parent in links {
+                if visit(parent, parents, active, seen) {
+                    return true;
+                }
+            }
+        }
+        active.remove(id);
+        false
+    }
+
+    // Raw markers carry ancestry even without a body. Keep every parent link
+    // so duplicate markers cannot hide a cycle. The marker limit bounds recursion.
+    let mut parents: HashMap<_, Vec<_>> = HashMap::new();
+    for comment in comments {
+        let marker = comment.value();
+        if let (Some(id), Some(parent)) = (marker.attr("thingid"), marker.attr("parentid")) {
+            parents.entry(id).or_default().push(parent);
+        }
+    }
+    visit(focus_id, &parents, &mut HashSet::new(), &mut HashSet::new())
+}
+
+fn branch_descendant_ids(comments: &[Comment], focus_id: &str) -> HashSet<String> {
+    let mut included = HashSet::new();
+    // Parents may appear after their children in the response.
+    loop {
+        let before = included.len();
+        for comment in comments {
+            if comment.id != focus_id
+                && (comment.parent_id == focus_id || included.contains(&comment.parent_id))
+            {
+                included.insert(comment.id.clone());
+            }
+        }
+        if before == included.len() {
+            return included;
+        }
+    }
+}
+
+/// Parse a bounded focused-comment response as descendants of the requested branch.
+pub fn parse_focused_comment_page(
+    response: crate::response_capture::CapturedResponse,
+    post_id: &str,
+    focus_id: &str,
+    target: &str,
+) -> Result<Vec<Comment>> {
+    let mismatch = "Focused comment response did not match the requested branch";
+    let requested = focused_comment_url(target, post_id, focus_id).ok_or(mismatch)?;
+    let captured = focused_comment_url(&response.url, post_id, focus_id).ok_or(mismatch)?;
+    if captured != requested || response.bytes.len() > 8 * 1024 * 1024 {
+        return Err(mismatch.into());
+    }
+    let html = decode(&response)?;
+    let document = Html::parse_document(&html);
+    let comments: Vec<_> = document
+        .select(&selector("shreddit-comment[thingid]"))
+        .take(MAX_COMMENTS + 1)
+        .collect();
+    if comments.len() > MAX_COMMENTS {
+        return Err("Focused comment response exceeded its comment limit".into());
+    }
+    if !comments.iter().any(|c| c.value().attr("thingid") == Some(focus_id))
+        || comments
+            .iter()
+            .any(|c| c.value().attr("postid").is_some_and(|id| id != post_id))
+    {
+        return Err("Focused comment response had unusable ancestry".into());
+    }
+    if has_cyclic_ancestry(&comments, focus_id) {
+        return Err("Focused comment response had cyclic ancestry".into());
+    }
+    let mut thread = Thread {
+        id: post_id.to_owned(),
+        subreddit: String::new(),
+        title: String::new(),
+        body: String::new(),
+        captured_at: 0,
+        comments: Vec::new(),
+        missing: Vec::new(),
+        permalink: None,
+        link_url: None,
+        thumbnail_url: None,
+        flair: None,
+        source: None,
+        comments_status: None,
+        comment_count: None,
+        media_urls: Vec::new(),
+    };
+    collect_comments_inner(&document, &mut thread, false);
+    let included = branch_descendant_ids(&thread.comments, focus_id);
+    let mut ancestors = HashSet::new();
+    let mut parent_id = thread
+        .comments
+        .iter()
+        .find(|comment| comment.id == focus_id)
+        .map(|comment| comment.parent_id.as_str());
+    while let Some(parent) = parent_id {
+        if parent == post_id || !ancestors.insert(parent.to_owned()) {
+            break;
+        }
+        parent_id = thread
+            .comments
+            .iter()
+            .find(|comment| comment.id == parent)
+            .map(|comment| comment.parent_id.as_str());
+    }
+    if included.is_empty()
+        && thread
+            .comments
+            .iter()
+            .any(|comment| comment.id != focus_id && !ancestors.contains(&comment.id))
+    {
+        return Err("Focused response had no usable descendants".into());
+    }
+    let mut budget = 0;
+    let mut descendants = Vec::new();
+    for comment in thread.comments {
+        if included.contains(&comment.id) {
+            budget += comment.body.len();
+            if budget > MAX_COMMENT_BODY_BYTES {
+                // A retained child can lose its parent when the budget cuts off the branch.
+                let retained = branch_descendant_ids(&descendants, focus_id);
+                descendants.retain(|comment| retained.contains(&comment.id));
+                break;
+            }
+            descendants.push(comment);
+        }
+    }
+    Ok(descendants)
+}
 
 pub fn is_modern(document: &Html) -> bool {
     document
@@ -199,9 +408,16 @@ fn thread_from_post(
 }
 
 fn collect_comments(document: &Html, thread: &mut Thread) {
+    collect_comments_inner(document, thread, true);
+}
+
+fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: bool) {
     let post_id = thread.id.clone();
     let mut budget = 0;
-    for comment in document.select(&selector("shreddit-comment[thingid]")).take(300) {
+    for comment in document
+        .select(&selector("shreddit-comment[thingid]"))
+        .take(MAX_COMMENTS)
+    {
         let Some(comment_id) = comment
             .value()
             .attr("thingid")
@@ -226,9 +442,12 @@ fn collect_comments(document: &Html, thread: &mut Thread) {
         if body.is_empty() || thread.comments.iter().any(|existing| existing.id == comment_id) {
             continue;
         }
-        budget += body.len();
-        if budget > 350000 {
-            break;
+        // Focused parsing budgets the branch only after resolving its membership.
+        if detail_page {
+            budget += body.len();
+            if budget > MAX_COMMENT_BODY_BYTES {
+                break;
+            }
         }
         thread.comments.push(Comment {
             id: comment_id.into(),
@@ -236,7 +455,7 @@ fn collect_comments(document: &Html, thread: &mut Thread) {
                 .value()
                 .attr("parentid")
                 .filter(|parent| parent.starts_with("t1_"))
-                .unwrap_or(&post_id)
+                .unwrap_or(if detail_page { &post_id } else { "" })
                 .to_owned(),
             body,
             author: comment
@@ -247,11 +466,12 @@ fn collect_comments(document: &Html, thread: &mut Thread) {
             author_flair: None,
         });
     }
-    let ids: std::collections::HashSet<_> =
-        thread.comments.iter().map(|comment| comment.id.clone()).collect();
-    for comment in &mut thread.comments {
-        if comment.parent_id != post_id && !ids.contains(&comment.parent_id) {
-            comment.parent_id = post_id.clone();
+    if detail_page {
+        let ids: HashSet<_> = thread.comments.iter().map(|comment| comment.id.clone()).collect();
+        for comment in &mut thread.comments {
+            if comment.parent_id != post_id && !ids.contains(&comment.parent_id) {
+                comment.parent_id = post_id.clone();
+            }
         }
     }
     if !thread.comments.is_empty() {

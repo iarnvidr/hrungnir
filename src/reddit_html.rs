@@ -103,7 +103,7 @@ pub fn is_interim(error: &str) -> bool {
     error.starts_with(INTERIM)
 }
 
-fn decode(response: &crate::response_capture::CapturedResponse) -> Result<String> {
+pub(crate) fn decode(response: &crate::response_capture::CapturedResponse) -> Result<String> {
     let mut decoded = Vec::new();
     match response.encoding.as_str() {
         "" | "identity" => decoded = response.bytes.clone(),
@@ -132,6 +132,16 @@ fn interim_page(document: &Html, post: bool) -> Option<&'static str> {
         && document.select(&selector("shreddit-post")).next().is_none()
         && document.select(&selector("#canonical-url-updater")).next().is_some())
     .then_some("post address redirect")
+}
+
+/// Parse a captured focused-comment document without changing detail parsing.
+pub fn parse_focused_comment_page(
+    response: crate::response_capture::CapturedResponse,
+    post_id: &str,
+    focus_id: &str,
+    target: &str,
+) -> Result<Vec<crate::Comment>> {
+    crate::reddit_modern::parse_focused_comment_page(response, post_id, focus_id, target)
 }
 
 /// Posts from the follow-up fragment a modern listing requests for itself.
