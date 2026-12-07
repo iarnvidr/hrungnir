@@ -8,7 +8,7 @@ use crate::{
     Comment, Result, Thread,
 };
 use scraper::{ElementRef, Html};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use url::Url;
 
 pub const MAX_THREADS: usize = 25;
@@ -173,25 +173,7 @@ fn validate_focused_descendant_links(parents: &RawCommentParents<'_>, focus_id: 
     Ok(())
 }
 
-fn branch_descendant_ids(comments: &[Comment], focus_id: &str) -> HashSet<String> {
-    let mut included = HashSet::new();
-    // Parents may appear after their children in the response.
-    loop {
-        let before = included.len();
-        for comment in comments {
-            if comment.id != focus_id
-                && (comment.parent_id == focus_id || included.contains(&comment.parent_id))
-            {
-                included.insert(comment.id.clone());
-            }
-        }
-        if before == included.len() {
-            return included;
-        }
-    }
-}
-
-/// Parse a bounded focused-comment response as descendants of the requested branch.
+/// Parse a bounded focused-comment response as a parent-first delta of the requested branch.
 pub fn parse_focused_comment_page(
     response: crate::response_capture::CapturedResponse,
     post_id: &str,
@@ -241,28 +223,40 @@ pub fn parse_focused_comment_page(
         media_urls: Vec::new(),
     };
     collect_comments_inner(&document, &mut thread, false);
-    let included = branch_descendant_ids(&thread.comments, focus_id);
-    if included.is_empty()
-        && thread
-            .comments
-            .iter()
-            .any(|comment| comment.id != focus_id && !ancestors.contains(comment.id.as_str()))
-    {
-        return Err("Focused response had no usable descendants".into());
+    let mut children: HashMap<String, Vec<Comment>> = HashMap::new();
+    for comment in thread.comments {
+        if comment.id != focus_id {
+            children
+                .entry(comment.parent_id.clone())
+                .or_default()
+                .push(comment);
+        }
     }
+    let Some(replies) = children.remove(focus_id) else {
+        if children
+            .values()
+            .flatten()
+            .any(|comment| !ancestors.contains(comment.id.as_str()))
+        {
+            return Err("Focused response had no usable descendants".into());
+        }
+        return Ok(Vec::new());
+    };
+
+    // Walk breadth-first in source order among siblings. Children only become
+    // eligible once their parent's body fits in the budget.
+    let mut pending = VecDeque::from(replies);
     let mut budget = 0;
     let mut descendants = Vec::new();
-    for comment in thread.comments {
-        if included.contains(&comment.id) {
-            budget += comment.body.len();
-            if budget > MAX_COMMENT_BODY_BYTES {
-                // A retained child can lose its parent when the budget cuts off the branch.
-                let retained = branch_descendant_ids(&descendants, focus_id);
-                descendants.retain(|comment| retained.contains(&comment.id));
-                break;
-            }
-            descendants.push(comment);
+    while let Some(comment) = pending.pop_front() {
+        budget += comment.body.len();
+        if budget > MAX_COMMENT_BODY_BYTES {
+            break;
         }
+        if let Some(replies) = children.remove(comment.id.as_str()) {
+            pending.extend(replies);
+        }
+        descendants.push(comment);
     }
     Ok(descendants)
 }

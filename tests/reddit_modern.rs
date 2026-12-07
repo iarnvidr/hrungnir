@@ -97,11 +97,44 @@ fn focused_comment_page_charges_body_budget_only_to_requested_branch() {
 }
 
 #[test]
-fn focused_comment_page_prunes_descendants_of_a_truncated_parent() {
+fn focused_comment_page_budgets_the_parent_before_earlier_grandchildren() {
+    let mut html = FOCUS_MARKER.to_owned();
+    // A three-digit prefix plus this padding is 3000 bytes, not 3000 chars.
+    let padding = format!("{}x", "é".repeat(1498));
+    // In source order, the grandchildren alone can exhaust the budget before
+    // the only direct reply is seen. Reverse ID order to check sibling order.
+    for index in (0..117).rev() {
+        html.push_str(&comment(
+            &format!("grandchild{index:03}"),
+            Some("t1_parent"),
+            "alice",
+            2,
+            &format!("{index:03}{padding}"),
+            "",
+        ));
+    }
+    html.push_str(&comment("parent", Some("t1_focus"), "alice", 1, "parent", ""));
+
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    let (parent, grandchildren) = delta.split_first().expect("branch must not be empty");
+    assert_eq!(parent.id, "t1_parent");
+    assert_eq!(parent.parent_id, "t1_focus");
+    assert_eq!(parent.body, "parent");
+    assert_eq!(grandchildren.len(), 116);
+    for (reply, index) in grandchildren.iter().zip((1..117).rev()) {
+        assert_eq!(reply.id, format!("t1_grandchild{index:03}"));
+        assert_eq!(reply.parent_id, parent.id);
+        assert_eq!(reply.body.len(), 3000);
+    }
+    assert!(delta.iter().map(|reply| reply.body.len()).sum::<usize>() <= 350_000);
+}
+
+#[test]
+fn focused_comment_page_keeps_parent_when_its_descendants_exceed_the_budget() {
     let body = "x".repeat(3000);
     let mut html = comment("focus", None, "alice", 0, &body, "");
-    // The focus is free. Both nested replies and 115 direct replies fit, but
-    // the nested replies' common ancestor arrives after the budget runs out.
+    // The focus is free. All 116 direct replies fit, but the nested replies
+    // cannot spend the remaining budget before their common ancestor.
     html.push_str(&comment("greatgrandchild", Some("t1_grandchild"), "alice", 3, "short", ""));
     html.push_str(&comment("grandchild", Some("t1_parent"), "alice", 2, &body, ""));
     for index in 0..115 {
@@ -117,11 +150,18 @@ fn focused_comment_page_prunes_descendants_of_a_truncated_parent() {
     html.push_str(&comment("parent", Some("t1_focus"), "alice", 1, &body, ""));
 
     let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
-    assert_eq!(delta.len(), 115);
-    for (index, reply) in delta.iter().enumerate() {
+    assert_eq!(delta.len(), 116);
+    let (parent, earlier_replies) = delta.split_last().unwrap();
+    for (index, reply) in earlier_replies.iter().enumerate() {
         assert_eq!(reply.id, format!("t1_reply{index}"));
         assert_eq!(reply.parent_id, "t1_focus");
     }
+    assert_eq!(parent.id, "t1_parent");
+    assert_eq!(parent.parent_id, "t1_focus");
+    assert_eq!(
+        delta.iter().map(|reply| reply.body.len()).sum::<usize>(),
+        348_000
+    );
 }
 
 #[test]
