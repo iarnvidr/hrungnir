@@ -1040,6 +1040,7 @@
     ui.libraryStatus.textContent = 'Saving to the local library…';
     try {
       const state = await invoke(command, args);
+      if (command === 'save_library_post' && args.keep_forever) setFocusedOwners(args.id, [], true);
       acceptLibraryState(state);
       ui.libraryStatus.textContent = success;
       return state;
@@ -1821,6 +1822,18 @@
   }
 
   const focusedCommentIdsByThread = new Map();
+  const focusedOwnerGeneration = new Map();
+  const ownerGeneration = (id) => focusedOwnerGeneration.get(id) || 0;
+  const advanceOwnerGeneration = (id) => focusedOwnerGeneration.set(id, ownerGeneration(id) + 1);
+
+  function setFocusedOwners(id, ids, reconcile, authoritative = true) {
+    const eligible = Array.isArray(ids) ? [...new Set(ids.filter((commentId) => typeof commentId === 'string'))] : [];
+    const previous = focusedCommentIdsByThread.get(id) || [];
+    const changed = eligible.length !== previous.length || eligible.some((commentId) => !previous.includes(commentId));
+    if (authoritative || changed) advanceOwnerGeneration(id);
+    focusedCommentIdsByThread.set(id, eligible);
+    if (reconcile && changed) reconcileFocusedReplyButtons(id, eligible);
+  }
   const focusedRepliesInFlight = new Map();
 
   function renderComment(thread, comment, byParent, depth, flat = false, ancestors = new Set()) {
@@ -1939,9 +1952,11 @@
     if (!thread || activeId !== postId || !ui.readerPanel || ui.readerPanel.hidden) return;
     const button = mountedView.querySelector(`[data-testid="focused-replies-${CSS.escape(commentId)}"]`);
     if (!discussion?.contains(button) || !invoke || discussionRefreshInFlight.has(postId) || focusedRepliesInFlight.has(postId)) return;
+    let expectedOwners = ownerGeneration(postId);
     const flight = {};
     focusedRepliesInFlight.set(postId, flight);
-    const ownsDiscussion = () => searchVisitGeneration === visit && operationSequence === operation && activeId === postId &&
+    const ownsDiscussion = () => searchVisitGeneration === visit && operationSequence === operation &&
+      ownerGeneration(postId) === expectedOwners && activeId === postId &&
       !ui.readerPanel.hidden && !mountedView.hidden && discussion.isConnected && mountedView.contains(discussion) &&
       discussion.contains(button);
     const showReplyStatus = (message, error = false) => {
@@ -2013,6 +2028,8 @@
       });
       const byParent = makeCommentTree({ ...thread, comments: [...originalRows, ...accepted] });
       const staged = plans.map(({ node, item, depth }) => ({ node, rendered: renderComment(thread, item, byParent, depth) }));
+      advanceOwnerGeneration(postId);
+      expectedOwners = ownerGeneration(postId);
       thread.comments = [...originalRows, ...accepted];
       thread.missing = missing;
       thread.comments_status = commentsStatus;
@@ -2455,25 +2472,17 @@
     }
   }
 
-  function acceptThreadDownload(result, id, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false } = {}) {
+  function acceptThreadDownload(result, id, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false, acceptOwners = true } = {}) {
     let thread = validateThreadDownload(result, id, { allowNotLoaded });
     const focusedIds = result.snapshot.focused_comment_ids;
     if (preserveDiscussion && threadCache.has(id)) {
       // Keep the discussion object shared with the mounted reader while adopting
       // media metadata from a response whose source revision was checked.
       const current = threadCache.get(id);
-      if (mediaSourceKey(current) !== mediaSourceKey(thread)) {
-        const eligible = Array.isArray(focusedIds) ? focusedIds.filter((commentId) => typeof commentId === 'string') : [];
-        focusedCommentIdsByThread.set(id, eligible);
-        reconcileFocusedReplyButtons(id, eligible);
-      }
       for (const key of ['source', 'permalink', 'link_url', 'media_urls']) current[key] = thread[key];
       thread = current;
     }
-    else {
-      focusedCommentIdsByThread.delete(id);
-      if (Array.isArray(focusedIds)) focusedCommentIdsByThread.set(id, focusedIds.filter((commentId) => typeof commentId === 'string'));
-    }
+    if (acceptOwners) setFocusedOwners(id, focusedIds, preserveDiscussion, !preserveDiscussion);
     const mergedThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((item) => [item.id, item]));
     for (const returned of result.snapshot.threads) mergedThreads.set(returned.id, returned.id === id ? thread : (threadCache.get(returned.id) || returned));
     snapshot = mergeSnapshot(result.snapshot, { threads: [...mergedThreads.values()] });
@@ -2817,6 +2826,7 @@
       const memoryReady = loadedThreadIds.has(id) && mediaByThread.has(id) && threadCache.has(id) && threadCache.get(id).comments_status !== 'not_loaded';
       const fetch = () => {
         const requestSource = mediaSourceKey(threadCache.get(id));
+        const requestOwners = ownerGeneration(id);
         return invoke('fetch_thread', { id }).then((result) => {
           const current = threadCache.get(id);
           const currentSource = mediaSourceKey(current);
@@ -2825,7 +2835,9 @@
             throw new Error('The post media changed while loading. Try loading it again.');
           }
           const preserveDiscussion = Boolean(current && loadedThreadIds.has(id) && current.comments_status !== 'not_loaded');
-          const thread = acceptThreadDownload(result, id, { preserveDiscussion });
+          // Native snapshots owners before the media wait; don't roll back a newer discussion transaction.
+          const acceptOwners = ownerGeneration(id) === requestOwners;
+          const thread = acceptThreadDownload(result, id, { preserveDiscussion, acceptOwners });
           if (mediaSourceKey(thread) !== currentSource) videoStreamCandidates.delete(id);
           const media = result.media;
           mediaByThread.set(id, media);

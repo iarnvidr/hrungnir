@@ -150,6 +150,7 @@
           if (!search.provideMedia) return new Promise(() => {}); // Simulate a stalled media download.
           const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [] };
           const mediaSnapshot = snap([thread]);
+          if (search.mediaFocusedCommentIds) mediaSnapshot.focused_comment_ids = [...search.mediaFocusedCommentIds];
           if (search.holdMedia) await new Promise(resolve => { search.releaseMedia = resolve; });
           return { snapshot: mediaSnapshot, media: [{ kind: 'video', name: 'Fixture clip', url: `https://asset.localhost/${'a'.repeat(64)}/${args.id}/clip.mp4` }], cache: { comments_hit: true, media_hit: true } };
         }

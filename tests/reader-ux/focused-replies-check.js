@@ -9,6 +9,7 @@ async (page) => {
     window.__ux.mediaHints.t3_article = {kind:'video', count:1};
     search.provideMedia = true;
     search.holdMedia = true;
+    search.mediaFocusedCommentIds = []; // An older native snapshot must not revoke the live reply owner.
     search.comments = [{id:'t1_parent', parent_id:'t3_article', body:'Existing parent'}, {id:'t1_child', parent_id:'t1_parent', body:'Existing child'}];
   });
   await page.locator('[data-thread-id="t3_article"] .thread-open').click();
@@ -111,5 +112,38 @@ async (page) => {
   await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_stale"]'));
   assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false', 'cached reply replay expanded the comment');
   assert(await page.locator('.comment-list > [data-comment-id="t1_sibling"]').count() === 1, 'persisted sibling branch was not reconciled');
+  // Same media identity, but the newer native owner list is empty. A held reply
+  // must not commit into this mounted discussion after the owner is revoked.
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    search.mediaFocusedCommentIds = [];
+    search.comments = [{id:'t1_parent', parent_id:'t3_article', body:'Existing parent'}];
+    search.provideMedia = true;
+    search.holdMedia = true;
+    search.holdCommentPage = true;
+    search.commentPage = { thread: { id:'t3_article', missing:[], comments_status:'partial_proxy', comments:[...search.comments, {id:'t1_late', parent_id:'t1_parent', body:'Late reply'}] }, added:1 };
+    window.__ux.mediaHints.t3_article = {kind:'video', count:1};
+  });
+  await page.locator('#tab-browse').click();
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => typeof window.__ux.search.releaseMedia === 'function');
+  await page.locator('[data-testid="focused-replies-t1_parent"]').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCommentPage === 'function');
+  await page.evaluate(() => {
+    window.__focusedBefore = document.querySelector('[data-comment-id="t1_parent"]');
+    window.__ux.search.releaseMedia();
+  });
+  await page.waitForFunction(() => document.querySelector('.reader-media-slot video'));
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'same-source media did not revoke the reply owner');
+  await page.evaluate(() => window.__ux.search.releaseCommentPage());
+  await page.waitForFunction(() => window.__ux.search.completedCommentPages === 1);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert(await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]') === window.__focusedBefore && !document.querySelector('[data-comment-id="t1_late"]')), 'revocation remounted the discussion or let the held reply append');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero']};
 }
