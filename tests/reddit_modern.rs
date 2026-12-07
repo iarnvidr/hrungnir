@@ -773,6 +773,29 @@ fn search_sort_dropdown_does_not_make_a_classic_listing_modern() {
     assert_eq!(page.threads[0].id, "t3_a1");
 }
 
+#[test]
+fn search_sort_dropdown_does_not_override_valid_classic_search_rows() {
+    let html = format!(
+        r#"{SEARCH_SORT_DROPDOWN}<div class="search-result-listing">
+        <div class="search-result-link">
+            <a class="search-title" href="/r/rust/comments/a1/story/">Classic result</a>
+        </div></div>"#,
+    );
+    let page = reddit_html::parse(response("/search/?q=rust", &html)).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("classic"));
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_a1");
+    assert_eq!(page.threads[0].title, "Classic result");
+    assert!(page.more_url.is_none());
+
+    // Existing modern signals still take priority in a mixed document.
+    let html = format!("{html}{}", search_result("modern", "rust", 0));
+    let page = reddit_html::parse(response("/search/?q=rust", &html)).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("modern"));
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_modern");
+}
+
 // Repository history (99ef2d8, c4dcf3f) uses faceplate-partial[src] for
 // search paging, including nested markers. These fixtures use synthetic cursors.
 fn search_marker(target: &str, content: &str) -> String {
@@ -787,6 +810,31 @@ const SCOPED_SEARCH: &str =
     "https://www.reddit.com/r/rust/search/?q=borrow+checker&restrict_sr=on&sort=new&t=week";
 const SCOPED_PARTIAL: &str =
     "/svc/shreddit/r/rust/search/?cursor=opaque1&q=borrow%20checker&sort=new&t=week";
+
+#[test]
+fn aggregate_initial_search_keeps_cross_community_rows_without_paging() {
+    for scope in ["popular", "all"] {
+        let parent = SCOPED_SEARCH.replace("/r/rust/", &format!("/r/{scope}/"));
+        let target = SCOPED_PARTIAL.replace("/r/rust/", &format!("/r/{scope}/"));
+        let html = format!(
+            "{}{}{}{}",
+            search_result("first", "rust", 3),
+            search_preview_result("second", "golang"),
+            search_marker(&target, ""),
+            search_preview_result("first", "rust"),
+        );
+        let page = reddit_html::parse(response_at(&parent, &html)).unwrap();
+        assert_eq!(page.url, parent);
+        assert_eq!(page.layout.as_deref(), Some("modern"));
+        let rows: Vec<_> = page
+            .threads
+            .iter()
+            .map(|thread| (thread.id.as_str(), thread.subreddit.as_str()))
+            .collect();
+        assert_eq!(rows, [("t3_first", "rust"), ("t3_second", "golang")]);
+        assert!(page.more_url.is_none(), "advertised a cursor for /r/{scope}");
+    }
+}
 
 #[test]
 fn global_search_advertises_only_the_scoped_target_and_keeps_it_internal() {
@@ -883,12 +931,35 @@ fn community_search_fragment_keeps_only_its_community_and_can_end_paging() {
     assert_eq!(page.threads[0].id, "t3_last");
     assert!(page.more_url.is_none());
     page.validate().unwrap();
+}
 
-    // Unlike listing captures, searches with restrict_sr=on are never aggregate.
-    let aggregate_parent = SCOPED_SEARCH.replace("/r/rust/", "/r/popular/");
-    let aggregate_target = SCOPED_PARTIAL.replace("/r/rust/", "/r/popular/");
-    assert!(reddit_html::parse_search_partial(response(&aggregate_target, &html), &aggregate_parent)
-        .is_err());
+#[test]
+fn search_fragments_still_require_literal_community_matches_for_aggregate_names() {
+    let other_rows = format!(
+        "{}{}",
+        search_result("first", "rust", 3),
+        search_preview_result("second", "golang"),
+    );
+    for scope in ["popular", "all"] {
+        let parent = SCOPED_SEARCH.replace("/r/rust/", &format!("/r/{scope}/"));
+        let target = SCOPED_PARTIAL.replace("/r/rust/", &format!("/r/{scope}/"));
+        let error = err_of(reddit_html::parse_search_partial(
+            response(&target, &other_rows),
+            &parent,
+        ));
+        assert!(
+            error.contains("did not contain public search results"),
+            "{scope}: {error}"
+        );
+
+        let html = format!("{other_rows}{}", search_preview_result("literal", scope));
+        let page = reddit_html::parse_search_partial(response(&target, &html), &parent).unwrap();
+        assert_eq!(page.url, parent);
+        assert_eq!(page.threads.len(), 1);
+        assert_eq!(page.threads[0].id, "t3_literal");
+        assert_eq!(page.threads[0].subreddit, scope);
+        assert!(page.more_url.is_none());
+    }
 }
 
 #[test]

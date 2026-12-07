@@ -263,7 +263,7 @@ pub fn parse_focused_comment_page(
     Ok(descendants)
 }
 
-pub fn is_modern(document: &Html, searching: bool) -> bool {
+pub fn is_modern(document: &Html) -> bool {
     document
         .select(&selector(
             "shreddit-post, shreddit-comment-tree, \
@@ -273,11 +273,6 @@ pub fn is_modern(document: &Html, searching: bool) -> bool {
         ))
         .next()
         .is_some()
-        || (searching
-            && document
-                .select(&selector("search-sort-dropdown-menu"))
-                .next()
-                .is_some())
 }
 
 /// A server-rendered listing holds only a few posts and names the read-only
@@ -601,8 +596,7 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
     }
 }
 
-fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
-    let scope = listing_subreddit(base);
+fn search_threads(document: &Html, base: &Url, scope: &str) -> Vec<Thread> {
     let mut threads: Vec<Thread> = Vec::new();
     // Reddit currently renders one full SDUI result plus additional lightweight
     // preview cards on global search pages. Both carry the same post-title
@@ -696,7 +690,13 @@ pub(crate) fn parse_search(
         return Err("Invalid public search path".into());
     }
     crate::browsing::validate_search_url(search)?;
-    let threads = search_threads(document, search);
+    let scope = listing_subreddit(search);
+    // Initial aggregate searches historically accepted rows from any community.
+    // The fragment parser still requires a literal community match and cannot
+    // safely page through such results.
+    let aggregate_initial = continuation.is_none() && matches!(scope.as_str(), "popular" | "all");
+    let row_scope = if aggregate_initial { "" } else { scope.as_str() };
+    let threads = search_threads(document, search, row_scope);
     let row_overflow = threads.len() > MAX_THREADS;
     if row_overflow && continuation.is_some() {
         return Err("Search response exceeded the 25-post page limit".into());
@@ -738,7 +738,7 @@ pub(crate) fn parse_search(
             }
         }
     }
-    if !truncated {
+    if !truncated && !aggregate_initial {
         page.more_url = search_more_url(document, search, continuation)?;
     }
     if serde_json::to_vec(&page)?.len() > MAX_SEARCH_CAPTURE_BYTES {

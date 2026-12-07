@@ -370,7 +370,7 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
     if let Some(waiting) = interim_page(&document, post_id.is_some()) {
         return Err(format!("{INTERIM}{waiting}").into());
     }
-    if crate::reddit_modern::is_modern(&document, searching) {
+    if crate::reddit_modern::is_modern(&document) {
         let mut page =
             crate::reddit_modern::parse(&document, &base, searching, post_id.as_deref())?;
         if !searching && post_id.is_none() {
@@ -649,6 +649,17 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
             page.threads.pop();
             break;
         }
+    }
+    // A sort dropdown can identify a modern search shell, but it does not
+    // override accepted classic rows in the absence of stronger modern markup.
+    if searching
+        && page.threads.is_empty()
+        && document
+            .select(&selector("search-sort-dropdown-menu"))
+            .next()
+            .is_some()
+    {
+        return crate::reddit_modern::parse_search(&document, &base, None);
     }
     if page.threads.is_empty()
         && !(searching
