@@ -36,7 +36,7 @@ async (page) => {
   await page.evaluate(() => document.querySelector('[data-testid="focused-replies-t1_parent"]').click());
   await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_nested"]'));
   assert(await page.locator('[data-comment-id="t1_nested"].depth-2').count() === 1, 'appended grandchild did not match its mounted depth');
-  assert((await page.locator('.comments-header').innerText()).includes('3 downloaded'), 'downloaded reply count was not updated');
+  assert((await page.locator('#discussion-comments .comments-header').innerText()).includes('3 downloaded'), 'downloaded reply count was not updated');
   assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Load replies', 'reply action label changed');
   assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
   assert((await page.locator('[data-testid="collapse-t1_parent"]').innerText()).includes('hide 1 reply'), 'existing collapse state/count was not preserved');
