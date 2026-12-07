@@ -31,7 +31,7 @@
       streamCandidateCalls: [], streamPlayCalls: [], streamPlayRejectOnce: false,
   };
   const pagedThreads = threads.map(thread => ({ ...thread, subreddit: 'space' }));
-  window.__ux = { calls, completed, posts, articles, threads, popularThreads, updates, search,
+  window.__ux = { mediaHints: hints, calls, completed, posts, articles, threads, popularThreads, updates, search,
     emit: (name, payload) => listeners.get(name)?.({payload}),
     releasePost: id => posts.get(id)?.(), releaseArticle: id => articles.get(id)?.() };
   const nativeCanPlayType = HTMLMediaElement.prototype.canPlayType;
@@ -149,7 +149,9 @@
         if (args.include_media !== false) {
           if (!search.provideMedia) return new Promise(() => {}); // Simulate a stalled media download.
           const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [] };
-          return { snapshot: snap([thread]), media: [{ kind: 'video', name: 'Fixture clip', url: `https://asset.localhost/${'a'.repeat(64)}/${args.id}/clip.mp4` }], cache: { comments_hit: true, media_hit: true } };
+          const mediaSnapshot = snap([thread]);
+          if (search.holdMedia) await new Promise(resolve => { search.releaseMedia = resolve; });
+          return { snapshot: mediaSnapshot, media: [{ kind: 'video', name: 'Fixture clip', url: `https://asset.localhost/${'a'.repeat(64)}/${args.id}/clip.mp4` }], cache: { comments_hit: true, media_hit: true } };
         }
         if (args.refresh) {
           if (search.refreshHold) await new Promise(resolve => { search.releaseRefresh = resolve; });

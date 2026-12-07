@@ -6,12 +6,16 @@ async (page) => {
   await page.evaluate(() => {
     const search = window.__ux.search;
     search.focusedCommentIds = ['t1_parent'];
+    window.__ux.mediaHints.t3_article = {kind:'video', count:1};
+    search.provideMedia = true;
+    search.holdMedia = true;
     search.comments = [{id:'t1_parent', parent_id:'t3_article', body:'Existing parent'}, {id:'t1_child', parent_id:'t1_parent', body:'Existing child'}];
   });
   await page.locator('[data-thread-id="t3_article"] .thread-open').click();
   await page.waitForFunction(() => window.__ux.calls.some(call => call.command === 'fetch_thread' && call.args.id === 't3_article'));
   await page.evaluate(() => window.__ux.releasePost('t3_article'));
   await page.waitForFunction(() => document.querySelector('[data-testid="focused-replies-t1_parent"]'));
+  await page.waitForFunction(() => typeof window.__ux.search.releaseMedia === 'function');
   await page.evaluate(() => {
     const search = window.__ux.search;
     search.focusedCommentIds = ['t1_other'];
@@ -42,6 +46,19 @@ async (page) => {
   assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
   assert((await page.locator('[data-testid="collapse-t1_parent"]').innerText()).includes('hide 1 reply'), 'existing collapse state/count was not preserved');
   assert(await page.locator('#thread-view h1').count() === 1 && await page.locator('[data-comment-id="t1_child"]').count() === 1, 'existing reader nodes were replaced');
+  // The held native download captured the original two rows before the reply commit.
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdMedia = false;
+    search.releaseMedia();
+  });
+  await page.waitForFunction(() => document.querySelector('.reader-media-slot video'));
+  await page.evaluate(() => {
+    window.__ux.search.commentPage.added = 0;
+    document.querySelector('[data-testid="focused-replies-t1_parent"]').click();
+  });
+  await page.waitForFunction(() => document.querySelector('[data-testid="focused-replies-status-t1_parent"]')?.textContent.includes('No new replies'));
+  assert(await page.locator('[data-comment-id="t1_nested"]').count() === 1, 'late media download rolled back the cached discussion');
   await page.evaluate(() => {
     const search = window.__ux.search;
     search.focusedCommentIds = ['t1_parent'];

@@ -539,7 +539,6 @@
   }
 
   function invalidateThreadMedia(id) {
-    loadedThreadIds.delete(id);
     mediaByThread.delete(id);
   }
 
@@ -775,6 +774,7 @@
     if (changed) {
       searchVisitGeneration++;
       retireSearchPageFlight();
+      if (activeRedditSearchOperation?.restartVisit !== undefined) cancelRedditSearch();
     }
     if (changed && scrollView) viewScrollPositions.set(scrollView, window.scrollY);
     ui.browsePanel.hidden = active !== 'browse';
@@ -2436,7 +2436,13 @@
   function acceptThreadDownload(result, id, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false } = {}) {
     let thread = validateThreadDownload(result, id, { allowNotLoaded });
     const focusedIds = result.snapshot.focused_comment_ids;
-    if (preserveDiscussion) thread = threadCache.get(id) || thread;
+    if (preserveDiscussion && threadCache.has(id)) {
+      // Keep the discussion object shared with the mounted reader while adopting
+      // media metadata from a response whose source revision was checked.
+      const current = threadCache.get(id);
+      for (const key of ['source', 'permalink', 'link_url', 'media_urls']) current[key] = thread[key];
+      thread = current;
+    }
     else {
       focusedCommentIdsByThread.delete(id);
       if (Array.isArray(focusedIds)) focusedCommentIdsByThread.set(id, focusedIds.filter((commentId) => typeof commentId === 'string'));
@@ -2782,18 +2788,24 @@
     let pending = threadDownloadsInFlight.get(id);
     if (!pending) {
       const memoryReady = loadedThreadIds.has(id) && mediaByThread.has(id) && threadCache.has(id) && threadCache.get(id).comments_status !== 'not_loaded';
-      const fetch = () => invoke('fetch_thread', { id }).then((result) => {
-        const current = threadCache.get(id);
-        const preserveDiscussion = Boolean(current && loadedThreadIds.has(id) && current.comments_status !== 'not_loaded');
-        if (preserveDiscussion && mediaSourceKey(validateThreadDownload(result, id)) !== mediaSourceKey(current)) {
-          throw new Error('The post media changed while loading. Try loading it again.');
-        }
-        const thread = acceptThreadDownload(result, id, { preserveDiscussion });
-        const media = result.media;
-        mediaByThread.set(id, media);
-        const cached = result.cache?.comments_hit === true && result.cache?.media_hit === true;
-        return { cached, thread, media };
-      });
+      const fetch = () => {
+        const requestSource = mediaSourceKey(threadCache.get(id));
+        return invoke('fetch_thread', { id }).then((result) => {
+          const current = threadCache.get(id);
+          const currentSource = mediaSourceKey(current);
+          const returned = validateThreadDownload(result, id);
+          if (currentSource !== requestSource && mediaSourceKey(returned) !== currentSource) {
+            throw new Error('The post media changed while loading. Try loading it again.');
+          }
+          const preserveDiscussion = Boolean(current && loadedThreadIds.has(id) && current.comments_status !== 'not_loaded');
+          const thread = acceptThreadDownload(result, id, { preserveDiscussion });
+          if (mediaSourceKey(thread) !== currentSource) videoStreamCandidates.delete(id);
+          const media = result.media;
+          mediaByThread.set(id, media);
+          const cached = result.cache?.comments_hit === true && result.cache?.media_hit === true;
+          return { cached, thread, media };
+        });
+      };
       pending = (memoryReady
         ? invoke('validate_cached_media', { id }).then((valid) => {
           if (typeof valid !== 'boolean') throw new Error('Native cache validation returned an invalid result.');
@@ -3266,6 +3278,7 @@
         redditSearch = { query: normalizedQuery, subreddit, sort: validSort, period: validPeriod, smart, threads: result.threads.slice(), search_page: normalizeSearchPage(result.search_page), searchPageError: '' };
       }
       pendingId = null;
+      operation.restartVisit = undefined;
       setTab('browse');
       updateSortNotice();
       refreshDiagnostics(snapshot);
@@ -3380,12 +3393,14 @@
         threadCache.set(thread.id, thread);
         unavailableThreadIds.delete(thread.id);
       }
+      const focusTerminalStatus = next.exhausted && document.activeElement === ui.listingLoadMore;
       search.threads = nextThreads;
       search.search_page = next;
       search.searchPageError = '';
       if (appended.length) requestLinkPreviews(appended);
       renderList({ appendOnly: true, appendedIds: new Set(appended.map((thread) => thread.id)) });
       updateListingPagination();
+      if (focusTerminalStatus) ui.listingPaginationStatus.focus({ preventScroll: true });
     } catch (error) {
       pageError = explainError(error);
       if (ownsView()) search.searchPageError = received ? 'Search cursor expired; start the search again' : pageError;

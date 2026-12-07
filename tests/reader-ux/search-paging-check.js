@@ -20,8 +20,10 @@ async (page) => {
   assert(await page.locator('#listing-load-more').isVisible(), 'native search continuation button is not visible');
   const initial = await page.evaluate(() => window.__ux.calls.findLast(call => call.command === 'search_reddit'));
   assert(initial.args.query === 'title: space OR body: fixture', 'native search grammar was altered');
+  await page.locator('#listing-load-more').focus();
   await page.locator('#listing-load-more').click();
   await page.waitForFunction(() => window.__ux.search.searchPageCalls.length === 1 && document.querySelectorAll('.thread-item').length === 3);
+  assert(await page.evaluate(() => document.activeElement?.id === 'listing-pagination-status'), 'terminal continuation did not move focus to pagination status');
   const call = await page.evaluate(() => window.__ux.search.searchPageCalls[0]);
   assert(call.query === initial.args.query && call.subreddit === null && call.sort === initial.args.sort && call.period === initial.args.period && call.cursor === '0123456789abcdef0123456789abcdef', 'native page request did not retain the original search spec and cursor');
   assert(await page.locator('.thread-item').count() === 3 && await page.locator('[data-thread-id="t3_video"]').count() === 1, 'fresh page did not append uniquely identified results');
