@@ -774,11 +774,7 @@
     const changed = scrollView !== nextView;
     if (changed) {
       searchVisitGeneration++;
-      if (searchPageFlight) {
-        const flight = searchPageFlight;
-        searchPageFlight = null;
-        if (flight.search && flight.search.search_page) flight.search.searchPageError = 'Search cursor expired; start the search again';
-      }
+      retireSearchPageFlight();
     }
     if (changed && scrollView) viewScrollPositions.set(scrollView, window.scrollY);
     ui.browsePanel.hidden = active !== 'browse';
@@ -1300,7 +1296,7 @@
     if (search && !search.cached) {
       const loading = Boolean(searchPageFlight && searchPageFlight.search === search);
       ui.listingLoadMore.hidden = !canSearchContinue && !searchRestartable;
-      ui.listingLoadMore.setAttribute('aria-disabled', String(loading || (!canSearchContinue && !searchRestartable)));
+      ui.listingLoadMore.setAttribute('aria-disabled', String(loading || Boolean(activeRedditSearchOperation) || (!canSearchContinue && !searchRestartable)));
       ui.listingLoadMore.textContent = loading ? 'Loading more posts…' : searchRestartable ? 'Restart search' : search.searchPageError ? 'Retry loading more posts' : 'Load more posts';
       ui.listingPaginationStatus.classList.toggle('error', Boolean(search.searchPageError));
       ui.listingPaginationStatus.textContent = search.searchPageError
@@ -1915,39 +1911,58 @@
   async function fetchFocusedReplies(postId, commentId) {
     const thread = threadCache.get(postId) || (snapshot && snapshot.threads?.find((item) => item.id === postId));
     const visit = searchVisitGeneration;
+    const operation = operationSequence;
     const mountedView = ui.view;
+    const discussion = mountedView.querySelector('#discussion-comments');
     if (!thread || activeId !== postId || !ui.readerPanel || ui.readerPanel.hidden) return;
     const button = mountedView.querySelector(`[data-testid="focused-replies-${CSS.escape(commentId)}"]`);
-    if (!button || !invoke || discussionRefreshInFlight.has(postId) || focusedRepliesInFlight.has(postId)) return;
+    if (!discussion?.contains(button) || !invoke || discussionRefreshInFlight.has(postId) || focusedRepliesInFlight.has(postId)) return;
     const flight = {};
     focusedRepliesInFlight.set(postId, flight);
-    button.disabled = true;
+    const ownsDiscussion = () => searchVisitGeneration === visit && operationSequence === operation && activeId === postId &&
+      !ui.readerPanel.hidden && !mountedView.hidden && discussion.isConnected && mountedView.contains(discussion) &&
+      discussion.contains(button);
+    const showReplyStatus = (message, error = false) => {
+      let status = button.nextElementSibling;
+      if (status?.dataset.testid !== `focused-replies-status-${commentId}`) {
+        status = element('span', 'small');
+        status.dataset.testid = `focused-replies-status-${commentId}`;
+        status.setAttribute('role', 'status');
+        button.after(status);
+      }
+      status.classList.toggle('error', error);
+      status.textContent = message;
+    };
+    button.setAttribute('aria-disabled', 'true');
+    showReplyStatus('Loading replies…');
     try {
       const page = await invoke('fetch_comment_page', { post_id: postId, comment_id: commentId });
-      if (searchVisitGeneration !== visit || activeId !== postId || ui.view !== mountedView || (threadCache.get(postId) || thread) !== thread || !button.isConnected) return;
-      if (!page || !page.thread || page.thread.id !== postId || !Array.isArray(page.thread.comments) || !Number.isSafeInteger(page.added)) return;
-      const old = new Set((thread.comments || []).map((item) => item.id));
+      if (!ownsDiscussion() || (threadCache.get(postId) || thread) !== thread) return;
+      if (!page || !page.thread || page.thread.id !== postId || !Array.isArray(page.thread.comments) || !Number.isSafeInteger(page.added) || page.added < 0) throw new Error('The reply page was invalid.');
+      const commentIdPattern = /^t1_[A-Za-z0-9]{1,29}$/;
+      const validId = (id) => typeof id === 'string' && commentIdPattern.test(id);
+      const { missing, comments_status: commentsStatus } = page.thread;
+      if (!Array.isArray(missing) || (commentsStatus != null && typeof commentsStatus !== 'string')) throw new Error('The reply page contained invalid discussion details.');
+      const originalRows = thread.comments || [];
+      const old = new Set(originalRows.map((item) => item.id));
       const incomingRows = page.thread.comments;
+      if (old.size !== originalRows.length || incomingRows.length !== old.size + page.added) throw new Error('The reply page did not match the current discussion.');
+      const originals = new Map(originalRows.map((item) => [item.id, item]));
+      const seen = new Set();
+      for (const item of incomingRows) {
+        if (!item || !validId(item.id) || (item.parent_id !== postId && !validId(item.parent_id)) || typeof item.body !== 'string' ||
+            (item.author != null && typeof item.author !== 'string') || (item.author_flair != null && typeof item.author_flair !== 'string') || seen.has(item.id)) {
+          throw new Error('The reply page contained invalid comments.');
+        }
+        seen.add(item.id);
+        if (old.has(item.id) && originals.get(item.id).parent_id !== item.parent_id) throw new Error('The reply page changed an existing comment.');
+      }
+      if ([...old].some((id) => !seen.has(id))) throw new Error('The reply page omitted existing comments.');
+      const missingSet = new Set(missing);
+      if (missingSet.size !== missing.length || missing.some((id) => !validId(id) || seen.has(id))) throw new Error('The reply page contained invalid missing comments.');
       const incoming = incomingRows.filter((item) => !old.has(item.id));
       const focus = old.has(commentId) && findComment(thread, commentId);
-      const pending = new Map();
-      for (const item of incoming) {
-        if (pending.has(item.id)) return;
-        pending.set(item.id, item);
-      }
-      if (!focus || incoming.length !== page.added || incomingRows.length !== old.size + incoming.length) return;
-      const accepted = [];
-      const available = new Set(old);
-      while (pending.size) {
-        let progress = false;
-        for (const [id, item] of pending) {
-          if (available.has(item.parent_id)) {
-            accepted.push(item); available.add(id); pending.delete(id); progress = true;
-          }
-        }
-        if (!progress) return;
-      }
-      if (accepted.some((item) => !available.has(item.parent_id) || !available.has(item.id))) return;
+      if (!focus || incoming.length !== page.added) throw new Error('The reply page did not match the requested comment.');
       const underFocus = new Set([commentId]);
       let expanded = true;
       while (expanded) {
@@ -1958,7 +1973,7 @@
       }
       const availableUnderFocus = new Set(underFocus);
       const ordered = [];
-      const pendingFocus = new Map(accepted.map((item) => [item.id, item]));
+      const pendingFocus = new Map(incoming.map((item) => [item.id, item]));
       while (pendingFocus.size) {
         let progress = false;
         for (const [id, item] of pendingFocus) {
@@ -1966,10 +1981,9 @@
             ordered.push(item); availableUnderFocus.add(id); pendingFocus.delete(id); progress = true;
           }
         }
-        if (!progress) return;
+        if (!progress) throw new Error('The reply page contained an invalid comment branch.');
       }
-      if (ordered.length !== incoming.length || accepted.length !== incoming.length) return;
-      accepted.splice(0, accepted.length, ...ordered);
+      const accepted = ordered;
       const focusChildren = mountedView.querySelector(`[data-comment-id="${CSS.escape(commentId)}"] > .children`);
       if (!focusChildren || !focusChildren.isConnected) return;
       const roots = accepted.filter((item) => old.has(item.parent_id));
@@ -1978,9 +1992,15 @@
         if (!node || !node.isConnected) throw new Error('A reply parent is no longer mounted.');
         return { node, item };
       });
-      const byParent = makeCommentTree({ ...thread, comments: accepted });
-      thread.comments = [...(thread.comments || []), ...accepted];
-      for (const { node, item } of plans) node.append(renderComment(thread, item, byParent, 1));
+      const byParent = makeCommentTree({ ...thread, comments: [...(thread.comments || []), ...accepted] });
+      const staged = plans.map(({ node, item }) => ({ node, rendered: renderComment(thread, item, byParent, 1) }));
+      thread.comments = [...originalRows, ...accepted];
+      thread.missing = missing;
+      thread.comments_status = commentsStatus;
+      if (snapshot?.threads) snapshot = { ...snapshot, threads: snapshot.threads.map((item) => item.id === postId ? thread : item) };
+      updateDiscussionSummary(discussion, thread);
+      updateThreadRowCommentCount(postId, thread);
+      for (const { node, rendered } of staged) node.append(rendered);
       for (const parentId of new Set(accepted.map((item) => item.parent_id))) {
         const parentChildren = mountedView.querySelector(`[data-comment-id="${CSS.escape(parentId)}"] > .children`);
         const collapse = mountedView.querySelector(`[data-testid="collapse-${CSS.escape(parentId)}"]`);
@@ -1993,12 +2013,19 @@
         collapse.setAttribute('aria-expanded', String(!collapsed));
         parentChildren.hidden = collapsed;
       }
-      button.disabled = true;
-      button.textContent = `Loaded ${accepted.length} ${accepted.length === 1 ? 'reply' : 'replies'}`;
-    } catch (error) { if (searchVisitGeneration === visit && activeId === postId && ui.view === mountedView) toast(`Could not load replies: ${explainError(error)}`); }
-    finally {
-      if (focusedRepliesInFlight.get(postId) === flight) focusedRepliesInFlight.delete(postId);
-      if (button.isConnected) button.disabled = false;
+      showReplyStatus(accepted.length ? `Loaded ${accepted.length} ${accepted.length === 1 ? 'reply' : 'replies'}.` : 'No new replies were returned.');
+    } catch (error) {
+      if (ownsDiscussion()) showReplyStatus(`Could not load replies: ${explainError(error)}`, true);
+    } finally {
+      if (focusedRepliesInFlight.get(postId) === flight) {
+        focusedRepliesInFlight.delete(postId);
+        if (button.isConnected) {
+          button.removeAttribute('aria-disabled');
+          if (!ownsDiscussion() && button.nextElementSibling?.dataset.testid === `focused-replies-status-${commentId}`) {
+            button.nextElementSibling.remove();
+          }
+        }
+      }
     }
   }
 
@@ -2409,13 +2436,16 @@
     }
   }
 
-  function acceptThreadDownload(result, id, { allowNotLoaded = false, updateListings = true, fetchPreviews = true } = {}) {
-    const thread = validateThreadDownload(result, id, { allowNotLoaded });
+  function acceptThreadDownload(result, id, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false } = {}) {
+    let thread = validateThreadDownload(result, id, { allowNotLoaded });
     const focusedIds = result.snapshot.focused_comment_ids;
-    focusedCommentIdsByThread.delete(id);
-    if (Array.isArray(focusedIds)) focusedCommentIdsByThread.set(id, focusedIds.filter((commentId) => typeof commentId === 'string'));
+    if (preserveDiscussion) thread = threadCache.get(id) || thread;
+    else {
+      focusedCommentIdsByThread.delete(id);
+      if (Array.isArray(focusedIds)) focusedCommentIdsByThread.set(id, focusedIds.filter((commentId) => typeof commentId === 'string'));
+    }
     const mergedThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((item) => [item.id, item]));
-    for (const returned of result.snapshot.threads) mergedThreads.set(returned.id, returned);
+    for (const returned of result.snapshot.threads) mergedThreads.set(returned.id, returned.id === id ? thread : (threadCache.get(returned.id) || returned));
     snapshot = mergeSnapshot(result.snapshot, { threads: [...mergedThreads.values()] });
     threadCache.set(id, thread);
     loadedThreadIds.add(id);
@@ -2457,19 +2487,32 @@
     return Boolean(thread && !['linked', 'linked_bookmark'].includes(thread.source));
   }
 
+  function updateDiscussionSummary(section, thread) {
+    const downloaded = thread.comments?.length || 0;
+    const total = thread.comment_count;
+    const hasTotal = Number.isSafeInteger(total) && total >= 0;
+    const header = section.querySelector('.comments-header');
+    header.textContent = hasTotal ? `${total} ${total === 1 ? 'comment' : 'comments'} · ${downloaded} downloaded`
+      : thread.comments_status === 'not_loaded' ? 'Comments' : `${downloaded} downloaded`;
+    const partial = ['partial_browser', 'partial_proxy'].includes(thread.comments_status);
+    let note = section.querySelector('.partial-comments-note');
+    if (!partial) { header.removeAttribute('title'); note?.remove(); return; }
+    header.title = 'Some additional replies may be unavailable.';
+    if (!note) {
+      note = element('p', 'muted comment-note partial-comments-note');
+      section.querySelector('.discussion-refresh-status').after(note);
+    }
+    note.textContent = `Downloaded ${downloaded}${hasTotal ? ` of ${total} comments reported by Reddit` : ' comments'}. This discussion is partial, so more replies may be unavailable.`;
+  }
+
   function renderDiscussion(thread) {
     const section = element('section', 'discussion-comments');
     section.id = 'discussion-comments';
     const comments = Array.isArray(thread.comments) ? thread.comments : [];
     const isPartial = thread.comments_status === 'partial_browser' || thread.comments_status === 'partial_proxy';
-    const totalComments = thread.comment_count !== null && thread.comment_count !== undefined ? Number(thread.comment_count) : NaN;
+    const totalComments = thread.comment_count;
     const hasTotalComments = Number.isSafeInteger(totalComments) && totalComments >= 0;
-    const downloadedLabel = `${comments.length} downloaded`;
-    const totalLabel = hasTotalComments ? `${totalComments} ${totalComments === 1 ? 'comment' : 'comments'}` : '';
-    const headerText = hasTotalComments
-      ? `${totalLabel} · ${downloadedLabel}`
-      : (thread.comments_status === 'not_loaded' ? 'Comments' : downloadedLabel);
-    const header = element('div', 'comments-header', headerText);
+    const header = element('div', 'comments-header');
     const refreshState = discussionRefreshStates.get(thread.id) || {};
     const heading = element('div', 'comments-heading');
     heading.append(header);
@@ -2487,13 +2530,7 @@
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
     section.append(status);
-    if (isPartial) {
-      header.title = 'Some additional replies may be unavailable.';
-      const partialNote = hasTotalComments
-        ? `Downloaded ${comments.length} of ${totalComments} comments reported by Reddit. This discussion is partial, so more replies may be unavailable.`
-        : `Downloaded ${comments.length} comments. This discussion is partial, so more replies may be unavailable.`;
-      section.append(element('p', 'muted comment-note partial-comments-note', partialNote));
-    }
+    updateDiscussionSummary(section, thread);
     if (thread.comments_status === 'not_loaded') {
       const note = hasTotalComments && totalComments > 0
         ? `No comments are downloaded yet. Reddit reports ${totalComments}.`
@@ -2749,7 +2786,9 @@
     if (!pending) {
       const memoryReady = loadedThreadIds.has(id) && mediaByThread.has(id) && threadCache.has(id) && threadCache.get(id).comments_status !== 'not_loaded';
       const fetch = () => invoke('fetch_thread', { id }).then((result) => {
-        const thread = acceptThreadDownload(result, id);
+        const current = threadCache.get(id);
+        const preserveDiscussion = Boolean(current && loadedThreadIds.has(id) && current.comments_status !== 'not_loaded');
+        const thread = acceptThreadDownload(result, id, { preserveDiscussion });
         const media = result.media;
         mediaByThread.set(id, media);
         const cached = result.cache?.comments_hit === true && result.cache?.media_hit === true;
@@ -3150,6 +3189,7 @@
           ui.topPeriod.disabled = !invoke || Boolean(redditSearch?.cached);
           ui.list.inert = false;
           ui.list.removeAttribute('aria-busy');
+          updateListingPagination();
           updateFetchAllMediaControl();
         } else if (!activeRedditSearchOperation && ui.list.getAttribute('aria-busy') === 'true') {
           // A newer navigation (for example opening Library) can supersede this
@@ -3178,6 +3218,7 @@
     const cached = original ? original.cached : $('#search-scope').value === 'cache';
     const sourceLabel = cached ? 'downloaded posts' : 'Reddit';
     cancelCacheSearch({ hide: true });
+    retireSearchPageFlight();
     const transition = ++operationSequence;
     const request = ++redditSearchSequence;
     const operation = { request, transition };
@@ -3193,6 +3234,7 @@
     ui.topPeriod.disabled = true;
     ui.list.inert = true;
     ui.list.setAttribute('aria-busy', 'true');
+    updateListingPagination();
     updateFetchAllMediaControl();
     setFeedback(`Searching ${sourceLabel} for “${normalizedQuery}”…`);
     setStatus(`Searching ${sourceLabel} · ${normalizedQuery}`);
@@ -3239,14 +3281,13 @@
       stopOperationProgress(transition);
       if (activeRedditSearchOperation === operation) {
         activeRedditSearchOperation = null;
-        if (request === redditSearchSequence) {
-          ui.cacheSearchSubmit.disabled = false;
-          ui.postSort.disabled = Boolean(redditSearch?.cached);
-          ui.topPeriod.disabled = Boolean(redditSearch?.cached);
-          ui.list.inert = false;
-          ui.list.removeAttribute('aria-busy');
-          updateFetchAllMediaControl();
-        }
+        ui.cacheSearchSubmit.disabled = false;
+        ui.postSort.disabled = Boolean(redditSearch?.cached);
+        ui.topPeriod.disabled = Boolean(redditSearch?.cached);
+        ui.list.inert = false;
+        ui.list.removeAttribute('aria-busy');
+        updateListingPagination();
+        updateFetchAllMediaControl();
       }
     }
   }
@@ -3254,10 +3295,35 @@
   function normalizeSearchPage(page) {
     if (!page || typeof page.exhausted !== 'boolean') return null;
     if (page.exhausted) return page.cursor == null ? { cursor: null, exhausted: true } : null;
-    return typeof page.cursor === 'string' && page.cursor.length ? { cursor: page.cursor, exhausted: false } : null;
+    return typeof page.cursor === 'string' && /^[a-f0-9]{32}$/.test(page.cursor) ? { cursor: page.cursor, exhausted: false } : null;
+  }
+
+  function validateSearchPageRows(posts, subreddit) {
+    if (!Array.isArray(posts) || posts.length > 25) return false;
+    const seen = new Set();
+    const empty = (value) => Array.isArray(value) && value.length === 0;
+    return posts.every((row) => {
+      if (!row || typeof row.id !== 'string' || !/^t3_[A-Za-z0-9]+$/.test(row.id) || typeof row.subreddit !== 'string' || !/^[a-z0-9_]{2,21}$/i.test(row.subreddit) ||
+          (subreddit && row.subreddit.toLowerCase() !== subreddit.toLowerCase()) ||
+          typeof row.title !== 'string' || !row.title.trim() || row.body !== '' || row.captured_at !== 0 ||
+          !empty(row.comments) || !empty(row.missing) || !empty(row.media_urls) ||
+          row.comments_status !== 'not_loaded' || row.source !== 'proxy' ||
+          row.thumbnail_url != null || row.flair != null || row.comment_count != null ||
+          typeof row.permalink !== 'string' || row.link_url !== row.permalink) return false;
+      const id = row.id.toLowerCase();
+      if (seen.has(id)) return false;
+      let url;
+      try { url = new URL(row.permalink); } catch (_) { return false; }
+      const route = url.pathname.match(/^\/r\/([^/]+)\/comments\/([^/]+)(?:\/|$)/);
+      if (url.origin !== 'https://www.reddit.com' || url.username || url.password || url.search || url.hash ||
+          !route || route[1] !== row.subreddit || `t3_${route[2]}` !== row.id) return false;
+      seen.add(id);
+      return true;
+    });
   }
 
   async function loadMoreSearchResults() {
+    if (activeRedditSearchOperation || !invoke || ui.browsePanel.hidden) return;
     const search = redditSearch;
     if (!search || search.cached || searchPageFlight) return;
     if (search.searchPageError === 'Search cursor expired; start the search again') {
@@ -3270,27 +3336,33 @@
     const request = ++redditSearchSequence;
     const cursor = search.search_page.cursor;
     const flight = { search, visit, operation, request };
-    const ownsView = () => visit === searchVisitGeneration && operation === operationSequence && search === redditSearch && request === redditSearchSequence;
+    const ownsView = () => searchPageFlight === flight && visit === searchVisitGeneration && operation === operationSequence && search === redditSearch && request === redditSearchSequence && !activeRedditSearchOperation;
     searchPageFlight = flight;
     updateListingPagination();
+    let received = false;
     try {
       const result = await invoke('fetch_search_page', {
         query: search.query, subreddit: search.subreddit, sort: search.sort, period: search.period, cursor,
       });
+      received = true;
       if (!ownsView()) return;
       const next = normalizeSearchPage(result?.search_page);
-      if (!result || !Array.isArray(result.posts) || !next || next.cursor === cursor) {
+      if (!next || next.cursor === cursor || !validateSearchPageRows(result.posts, search.subreddit)) {
         throw new Error('Native Reddit search page returned an invalid result.');
       }
-      const uniquePosts = [...new Map(result.posts.filter((thread) => thread && typeof thread.id === 'string').map((thread) => [thread.id, thread])).values()];
-      const snapshotThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((thread) => [thread.id, thread]));
-      for (const thread of uniquePosts) snapshotThreads.set(thread.id, mergeThreadListingData(threadCache.get(thread.id) || snapshotThreads.get(thread.id), thread));
+      const existing = new Map(search.threads.map((thread) => [thread.id.toLowerCase(), thread.id]));
+      const posts = result.posts.filter((thread) => !existing.has(thread.id.toLowerCase()) || existing.get(thread.id.toLowerCase()) === thread.id);
+      const snapshotThreads = new Map((snapshot?.threads || []).map((thread) => [thread.id, thread]));
+      const merges = posts.map((thread) => mergeThreadListingData(threadCache.get(thread.id) || snapshotThreads.get(thread.id), thread));
+      const appended = posts.filter((thread) => !existing.has(thread.id.toLowerCase()));
+      const nextThreads = search.threads.concat(appended);
+      for (const thread of merges) snapshotThreads.set(thread.id, thread);
       snapshot = { ...snapshot, threads: [...snapshotThreads.values()] };
-      for (const thread of uniquePosts) unavailableThreadIds.delete(thread.id);
-      rememberSnapshotThreads({ threads: uniquePosts });
-      const existing = new Set(search.threads.map((thread) => thread.id));
-      const appended = uniquePosts.filter((thread) => !existing.has(thread.id));
-      search.threads = search.threads.concat(appended);
+      for (const thread of merges) {
+        threadCache.set(thread.id, thread);
+        unavailableThreadIds.delete(thread.id);
+      }
+      search.threads = nextThreads;
       search.search_page = next;
       search.searchPageError = '';
       if (appended.length) requestLinkPreviews(appended);
@@ -3298,20 +3370,34 @@
       updateListingPagination();
     } catch (error) {
       if (ownsView()) {
-        search.searchPageError = explainError(error);
+        search.searchPageError = received ? 'Search cursor expired; start the search again' : explainError(error);
         if (search.searchPageError === 'Search cursor expired; start the search again') {
           search.search_page = { ...search.search_page, cursor: null };
           setFeedback(`Could not load more search results. ${search.searchPageError}`, true, () => void searchReddit(search.query, search.sort, search.period, search.smart, search));
         } else setFeedback(`Could not load more search results. ${search.searchPageError}`, true, () => void loadMoreSearchResults());
       }
     } finally {
-      if (searchPageFlight === flight) searchPageFlight = null;
-      if (ownsView()) updateListingPagination();
+      if (searchPageFlight === flight) {
+        if (!ownsView() && received) flight.search.searchPageError = 'Search cursor expired; start the search again';
+        searchPageFlight = null;
+        updateListingPagination();
+      }
     }
+  }
+
+  function retireSearchPageFlight() {
+    if (!searchPageFlight) return;
+    const flight = searchPageFlight;
+    searchPageFlight = null;
+    if (flight.search && flight.search.search_page) {
+      flight.search.searchPageError = 'Search cursor expired; start the search again';
+    }
+    updateListingPagination();
   }
 
   function cancelRedditSearch({ clearFeedback = false } = {}) {
     redditSearchSequence++;
+    retireSearchPageFlight();
     const operation = activeRedditSearchOperation;
     activeRedditSearchOperation = null;
     if (!operation) return;
@@ -3323,6 +3409,7 @@
     ui.topPeriod.disabled = false;
     ui.list.inert = false;
     ui.list.removeAttribute('aria-busy');
+    updateListingPagination();
     updateFetchAllMediaControl();
     if (clearFeedback && ownedCurrentStatus) {
       setFeedback('');

@@ -17,7 +17,7 @@
   const prefs = { tab: 'browse', theme: 'classified', lastSubreddit: 'popular', listings: { popular: threads.map(t => t.id) } };
   if (!localStorage.getItem('offline-reader.preferences.v1')) localStorage.setItem('offline-reader.preferences.v1', JSON.stringify(prefs));
   const hints = { t3_video: { kind: 'video', count: 1 } };
-  const snap = (rows = threads) => ({ threads: structuredClone(rows), diagnostics: {}, position: null, media_hints: hints, link_previews: {} });
+  const snap = (rows = threads) => ({ threads: structuredClone(rows), diagnostics: {}, position: null, media_hints: hints, link_previews: {}, focused_comment_ids: [...search.focusedCommentIds] });
   const wait = (map, id) => new Promise(resolve => map.set(id, resolve));
   const listeners = new Map();
   const updates = { available: null, failCheck: false, failInstall: false };
@@ -27,6 +27,7 @@
     cacheError: false, holdCache: false, completedCacheQueries: [],
       enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, pageCalls: [], repeatCursor: false, pageThreads: [],
       refreshError: false, refreshNotLoaded: false, refreshHold: false, refreshedComments: null, refreshedMediaUrls: null, provideMedia: false,
+      focusedCommentIds: [], commentPage: null, holdCommentPage: false, releaseCommentPage: null, completedCommentPages: 0,
       streamCandidateCalls: [], streamPlayCalls: [], streamPlayRejectOnce: false,
   };
   const pagedThreads = threads.map(thread => ({ ...thread, subreddit: 'space' }));
@@ -138,6 +139,11 @@
           listing_page: { cursor: null, exhausted: true },
         };
         throw new Error('Unknown fixture cursor');
+      }
+      if (command === 'fetch_comment_page') {
+        if (search.holdCommentPage) await new Promise(resolve => { search.releaseCommentPage = resolve; });
+        search.completedCommentPages++;
+        return structuredClone(search.commentPage);
       }
       if (command === 'fetch_thread') {
         if (args.include_media !== false) {

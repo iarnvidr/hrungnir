@@ -6,8 +6,12 @@ async (page) => {
   await page.evaluate(() => {
     const search = window.__ux.search;
     search.rows = window.__ux.threads.slice(0, 2);
-    search.searchPage = {cursor: 'opaque-fixture', exhausted: false};
-    search.pageRows = [window.__ux.threads[1], {...window.__ux.threads[2], id:'t3_search_new'}];
+    search.searchPage = {cursor: '0123456789abcdef0123456789abcdef', exhausted: false};
+    const row = (id, subreddit, title) => {
+      const permalink = `https://www.reddit.com/r/${subreddit}/comments/${id}/title/`;
+      return {id:`t3_${id}`, subreddit, title, body:'', captured_at:0, comments:[], missing:[], media_urls:[], source:'proxy', comments_status:'not_loaded', permalink, link_url:permalink};
+    };
+    search.pageRows = [row('video', 'soccer', 'Match highlights with audio'), row('searchnew', 'space', 'New search result')];
   });
   await page.locator('#cache-search-input').fill('title: space OR body: fixture');
   await page.locator('#search-scope').selectOption('all');
@@ -19,11 +23,11 @@ async (page) => {
   await page.locator('#listing-load-more').click();
   await page.waitForFunction(() => window.__ux.search.searchPageCalls.length === 1 && document.querySelectorAll('.thread-item').length === 3);
   const call = await page.evaluate(() => window.__ux.search.searchPageCalls[0]);
-  assert(call.query === initial.args.query && call.subreddit === null && call.sort === initial.args.sort && call.period === initial.args.period && call.cursor === 'opaque-fixture', 'native page request did not retain the original search spec and cursor');
+  assert(call.query === initial.args.query && call.subreddit === null && call.sort === initial.args.sort && call.period === initial.args.period && call.cursor === '0123456789abcdef0123456789abcdef', 'native page request did not retain the original search spec and cursor');
   assert(await page.locator('.thread-item').count() === 3 && await page.locator('[data-thread-id="t3_video"]').count() === 1, 'fresh page did not append uniquely identified results');
 
   const nativePageCount = await page.evaluate(() => window.__ux.search.searchPageCalls.length);
-  await page.evaluate(() => { window.__ux.search.searchPage = {cursor:'held-cursor', exhausted:false}; window.__ux.search.holdSearchPage = true; });
+  await page.evaluate(() => { window.__ux.search.searchPage = {cursor:'fedcba9876543210fedcba9876543210', exhausted:false}; window.__ux.search.holdSearchPage = true; });
   await page.locator('#cache-search-input').fill('held native search');
   await page.locator('#header-search-submit').click();
   await page.waitForFunction(() => !document.querySelector('#header-search-submit').disabled);
@@ -42,11 +46,26 @@ async (page) => {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert(await page.locator('.thread-item').count() === count, 'held search page appended after leaving and returning to Browse');
   assert(JSON.stringify(await page.evaluate(() => ({id:document.activeElement.id, text:document.activeElement.textContent}))) === JSON.stringify(focusBefore), 'held search completion changed focus');
+  assert((await page.locator('#listing-load-more').innerText()) === 'Restart search', 'discarded native success did not require a restart');
+  await page.evaluate(() => { window.__ux.search.hold = true; });
+  await page.locator('#listing-load-more').click();
+  await page.waitForFunction(() => typeof window.__ux.search.release === 'function' && document.querySelector('#header-search-submit').disabled);
+  assert(await page.evaluate(() => document.querySelector('#listing-load-more').getAttribute('aria-disabled') === 'true'), 'replacement search did not disable old paging');
+  await page.evaluate(() => document.querySelector('#listing-load-more').click());
+  assert(await page.evaluate(countBefore => window.__ux.search.searchPageCalls.length === countBefore, nativePageCount + 1), 'paging started while replacement search owned the list');
+  const restart = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').slice(-2).map(call => call.args));
+  assert(JSON.stringify(restart[0]) === JSON.stringify(restart[1]), 'restart changed the native search specification');
+  await page.evaluate(() => { window.__ux.search.hold = false; window.__ux.search.release(); });
+  await page.waitForFunction(() => !document.querySelector('#header-search-submit').disabled && !document.querySelector('#thread-list')?.inert);
+  await page.evaluate(() => { window.__ux.search.pageRows.push({id:'invalid'}); });
+  await page.locator('#listing-load-more').click();
+  await page.waitForFunction(() => document.querySelector('#listing-load-more').textContent === 'Restart search');
+  assert(await page.locator('.thread-item').count() === count, 'malformed native page committed a valid prefix');
   await page.evaluate(() => { window.__ux.search.hits = [{id:'t3_local',title:'Downloaded result',subreddit:'space',snippet:'offline'}]; });
-  await page.locator('#search-scope').selectOption('cache');
   await page.locator('#cache-search-input').fill('offline-only');
-  await page.waitForFunction(() => document.querySelectorAll('#cache-search-list .cache-search-title').length === 1);
+  await page.locator('#search-scope').selectOption('cache');
+  await page.waitForFunction(() => document.querySelector('#current-subreddit')?.textContent.includes('Downloaded results for “offline-only”'));
   assert(!(await page.locator('#listing-load-more').isVisible()), 'downloaded search exposed native paging');
-  assert(await page.evaluate(countBefore => window.__ux.search.searchPageCalls.length === countBefore, nativePageCount + 1), 'downloaded search requested a native page');
-  return {passed:['native search paging preserves query/spec and opaque cursor','unseen results append and overlapping IDs deduplicate','late page completion after Library preserves Browse results and focus']};
+  assert(await page.evaluate(countBefore => window.__ux.search.searchPageCalls.length === countBefore, nativePageCount + 2), 'downloaded search requested a native page');
+  return {passed:['native search paging preserves query/spec and cursor','unseen results append and overlapping IDs deduplicate','late page completion after Library preserves Browse results and focus','replacement search excludes old paging and restarts the original spec','malformed continuations leave results unchanged','offline results do not request native paging']};
 }
