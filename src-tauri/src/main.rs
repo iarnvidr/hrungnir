@@ -173,7 +173,9 @@ async fn open_link_post(
             browser.acquire(target.url, true).await?;
         }
     }
-    fetch_thread(browser, media, id, Some(false), None).await
+    fetch_thread(browser, media, id, Some(false), None)
+        .await
+        .map(ThreadDownload::without_focused_comments)
 }
 
 async fn on_main<T: Send + 'static>(
@@ -752,10 +754,53 @@ struct CacheReuse {
 }
 
 #[derive(serde::Serialize)]
-struct ThreadDownload {
-    snapshot: Snapshot,
+struct ThreadDownload<S = Snapshot> {
+    snapshot: S,
     media: Vec<reddit_offline::media::MediaAsset>,
     cache: CacheReuse,
+}
+
+#[derive(serde::Serialize)]
+struct SelectedThreadSnapshot {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    focused_comment_ids: Vec<String>,
+}
+
+impl ThreadDownload<SelectedThreadSnapshot> {
+    fn without_focused_comments(self) -> ThreadDownload {
+        ThreadDownload {
+            snapshot: self.snapshot.snapshot,
+            media: self.media,
+            cache: self.cache,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_download_only_adds_focused_ids_to_the_snapshot() {
+    let download = ThreadDownload {
+        snapshot: SelectedThreadSnapshot {
+            snapshot: Snapshot {
+                threads: Vec::new(),
+                media_hints: Default::default(),
+                link_previews: Default::default(),
+                position: None,
+                diagnostics: serde_json::json!({}),
+                listing_page: None,
+            },
+            focused_comment_ids: vec!["t1_owner".into()],
+        },
+        media: Vec::new(),
+        cache: CacheReuse { comments_hit: true, media_hit: false },
+    };
+    let mut selected = serde_json::to_value(&download).unwrap();
+    assert_eq!(
+        selected["snapshot"].as_object_mut().unwrap().remove("focused_comment_ids"),
+        Some(serde_json::json!(["t1_owner"])),
+    );
+    assert_eq!(selected, serde_json::to_value(download.without_focused_comments()).unwrap());
 }
 
 #[tauri::command]
@@ -834,14 +879,14 @@ async fn open_cached_thread(
     store: State<'_, DesktopStore>,
     media: State<'_, MediaStore>,
     id: String,
-) -> Result<ThreadDownload, String> {
+) -> Result<ThreadDownload<SelectedThreadSnapshot>, String> {
     let store = store.inner().clone();
     let root = media.root.clone();
     let read_root = root.clone();
     let read_id = id.clone();
-    let mut download: ThreadDownload = tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = store
-            .snapshot_for_ids(Some(std::slice::from_ref(&read_id)))
+    let mut download = tauri::async_runtime::spawn_blocking(move || {
+        let (snapshot, focused_comment_ids) = store
+            .selected_thread_snapshot(&read_id)
             .map_err(|e| e.to_string())?;
         let thread = snapshot
             .threads
@@ -853,7 +898,7 @@ async fn open_cached_thread(
             media_hit: assets.is_some(),
         };
         Ok::<_, String>(ThreadDownload {
-            snapshot,
+            snapshot: SelectedThreadSnapshot { snapshot, focused_comment_ids },
             media: assets.unwrap_or_default(),
             cache: reuse,
         })
@@ -901,7 +946,7 @@ async fn fetch_thread(
     id: String,
     include_media: Option<bool>,
     refresh: Option<bool>,
-) -> Result<ThreadDownload, String> {
+) -> Result<ThreadDownload<SelectedThreadSnapshot>, String> {
     let force_refresh = refresh.unwrap_or(false);
     let started = std::time::Instant::now();
     browser.record_detail(
@@ -951,9 +996,9 @@ async fn fetch_thread(
                 comments_reused = true;
             }
         }
-        let snapshot = browser
+        let (snapshot, focused_comment_ids) = browser
             .store
-            .snapshot_for_ids(Some(std::slice::from_ref(&id)))
+            .selected_thread_snapshot(&id)
             .map_err(|e| e.to_string())?;
         let thread = snapshot
             .threads
@@ -998,7 +1043,7 @@ async fn fetch_thread(
         let reuse = CacheReuse { comments_hit: comments_reused, media_hit: media_reused };
         event("post.cache_result", serde_json::json!({"thread_id":id,"comments_hit":reuse.comments_hit,"media_hit":reuse.media_hit,"elapsed_ms":started.elapsed().as_millis() as u64}));
         Ok(ThreadDownload {
-            snapshot,
+            snapshot: SelectedThreadSnapshot { snapshot, focused_comment_ids },
             media: assets,
             cache: reuse,
         })

@@ -1,6 +1,6 @@
 //! One focused branch, addressed by cached identities rather than a caller URL.
 use reddit_offline::{
-    browsing::strip_challenge_params, desktop::DesktopStore, reddit_html,
+    browsing::strip_challenge_params, desktop::{DesktopStore, FocusedCommentTarget}, reddit_html,
     response_capture::CapturedResponse, Comment, Thread,
 };
 use std::time::{Duration, Instant};
@@ -8,10 +8,7 @@ use tauri::Url;
 
 #[derive(Clone)]
 pub(crate) struct FocusedCommentRequest {
-    post_id: String,
-    comment_id: String,
-    permalink: String,
-    pub(crate) url: String,
+    target: FocusedCommentTarget,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -20,44 +17,26 @@ pub(crate) struct CommentPageResponse {
     pub(crate) added: usize,
 }
 
-fn short_id<'a>(fullname: &'a str, prefix: &str) -> Option<&'a str> {
-    let id = fullname.strip_prefix(prefix)?;
-    (!id.is_empty() && fullname.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .then_some(id)
-}
-
 impl FocusedCommentRequest {
     pub(crate) fn from_cache(
         store: &DesktopStore,
         post_id: String,
         comment_id: String,
     ) -> Result<Self, String> {
-        let post = short_id(&post_id, "t3_").ok_or("Invalid Reddit post ID")?;
-        let focus = short_id(&comment_id, "t1_").ok_or("Invalid Reddit comment ID")?;
-        let thread = store
-            .read_comment_page_thread(&post_id, Instant::now() + Duration::from_secs(3))
+        let target = store
+            .focused_comment_target(&post_id, &comment_id, Instant::now() + Duration::from_secs(3))
             .map_err(|error| error.to_string())?
-            .ok_or("Post is not an eligible cached Reddit discussion")?;
-        if !thread.comments.iter().any(|comment| comment.id == comment_id) {
-            return Err("Comment is not in the cached discussion".into());
-        }
-        // Preflight validated the cached permalink's post and community. Use
-        // only its community spelling, not its host, slug, query or fragment.
-        let permalink = thread.permalink.ok_or("Missing cached post permalink")?;
-        let base = Url::parse(&permalink).map_err(|_| "Invalid cached post permalink")?;
-        let subreddit = base.path().split('/').nth(2).ok_or("Missing post community")?;
-        let url = format!("https://www.reddit.com/r/{subreddit}/comments/{post}/comment/{focus}");
-        Ok(Self {
-            post_id,
-            comment_id,
-            permalink,
-            url,
-        })
+            .ok_or("Comment has no eligible native focused branch observation")?;
+        Ok(Self { target })
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        self.target.url()
     }
 
     pub(crate) fn matches_url(&self, input: &str) -> bool {
         let base = input.split(['?', '#']).next().unwrap_or_default();
-        if base.strip_suffix('/').unwrap_or(base) != self.url.as_str() {
+        if base.strip_suffix('/').unwrap_or(base) != self.url() {
             return false;
         }
         let Ok(mut url) = Url::parse(input) else {
@@ -77,8 +56,10 @@ impl FocusedCommentRequest {
         }
         // The exact branch was checked above. Normalize the optional slash,
         // fragment and Reddit's verification fields before the parser's URL check.
-        response.url.clone_from(&self.url);
-        reddit_html::parse_focused_comment_page(response, &self.post_id, &self.comment_id, &self.url)
+        response.url = self.url().to_owned();
+        reddit_html::parse_focused_comment_page(
+            response, self.target.post_id(), self.target.comment_id(), self.url(),
+        )
             .map(Some)
             .map_err(|error| error.to_string())
     }
@@ -89,7 +70,7 @@ impl FocusedCommentRequest {
         comments: Vec<Comment>,
     ) -> Result<CommentPageResponse, String> {
         let (thread, added) = store
-            .merge_comment_page(&self.post_id, &self.permalink, &self.comment_id, comments)
+            .merge_native_comment_page(self.target, comments)
             .map_err(|error| error.to_string())?;
         Ok(CommentPageResponse { thread, added })
     }

@@ -1,7 +1,8 @@
 //! Invisible acquisition worker. Remote website content never becomes the UI.
 use crate::focused_comments::{CommentPageResponse, FocusedCommentRequest};
 use reddit_offline::{
-    browsing::{classic_url, listing_url, reddit_url, PageCapture},
+    browsing::{classic_url, listing_url, reddit_url},
+    reddit_html::NativePage,
     desktop::DesktopStore,
     proxy::BrowserProxy,
     response_capture::CapturedResponse,
@@ -19,6 +20,7 @@ use search_pages::{SearchCapture, SearchPages, SearchRequest};
 pub(crate) use search_pages::{SearchPageResponse, SearchPageState};
 
 const WORKER: &str = "reddit-live";
+const ACQUISITION_TIMEOUT: &str = "Reddit acquisition timed out; cached content is preserved";
 
 fn normalize_listing_scope(input: &str) -> Result<String, String> {
     let url = tauri::Url::parse(input).map_err(|_| "Invalid listing scope")?;
@@ -52,6 +54,16 @@ fn normalize_listing_scope(input: &str) -> Result<String, String> {
         "day".to_owned()
     };
     listing_url(parts[1], sort, &period).map_err(|error| error.to_string())
+}
+
+fn has_listing_page_path(url: &str) -> bool {
+    tauri::Url::parse(url).is_ok_and(|url| {
+        let parts: Vec<_> = url.path().trim_matches('/').splitn(4, '/').collect();
+        matches!(
+            parts.as_slice(),
+            ["r", _] | ["r", _, "hot" | "new" | "top" | "rising"]
+        )
+    })
 }
 
 fn cursor_matches_scope(scope: &str, cursor: &str) -> bool {
@@ -146,6 +158,7 @@ struct Progress {
     error: Option<String>,
     rejected_path: Option<String>,
     captured: bool,
+    native_capture_closed: bool,
     ids: Vec<String>,
     layout: Option<String>,
     preference_present: bool,
@@ -190,6 +203,56 @@ fn receive_focused_capture(
 impl Progress {
     fn accepts_capture(&self, generation: u64) -> bool {
         self.generation == generation && !self.url.is_empty()
+    }
+
+    fn accepts_native_page(&self, capture: &NativePage, partial: bool) -> bool {
+        self.accepts_capture(capture.generation())
+            && !self.native_capture_closed
+            && self.error.is_none()
+            && self.focused.is_none()
+            && self.search_fragment.is_none()
+            && self.url == capture.page().url
+            // The parser attributes a listing fragment to the active URL.
+            // Require both the requested and current pages to be listings.
+            && (!partial
+                || (has_listing_page_path(&self.page_scope) && has_listing_page_path(&self.url)))
+    }
+
+    // Called with the progress lock held through the cache write.
+    fn commit_native_page(
+        &mut self,
+        store: &DesktopStore,
+        capture: NativePage,
+        partial: bool,
+    ) -> Result<usize, String> {
+        if !self.accepts_native_page(&capture, partial) {
+            return Err("Expired acquisition request".into());
+        }
+        let actual = capture.page().url.parse::<tauri::Url>().map_err(|e| e.to_string())?;
+        let route = capture.page().more_url.clone();
+        self.commit_page_in_scope(&actual, route.as_deref(), || {
+            store.capture_native_page(capture).map_err(|e| e.to_string())
+        })
+    }
+
+    fn complete_acquisition_if_ready(&mut self, now: Instant) -> bool {
+        if !self.captured
+            || self.error.is_some()
+            || self.more_until.is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        if self.focused.is_none() && self.search_fragment.is_none() {
+            // Close native cache writes under the commit lock, before teardown.
+            self.native_capture_closed = true;
+        }
+        true
+    }
+
+    fn mark_acquisition_timeout(&mut self) -> String {
+        self.error
+            .get_or_insert_with(|| ACQUISITION_TIMEOUT.into())
+            .clone()
     }
 
     fn focused_navigation(&mut self, url: &tauri::Url) -> Option<bool> {
@@ -436,27 +499,21 @@ impl Browser {
                             // Parse one whole source fragment. Up to 25 posts are
                             // returned; a 26th sentinel detects an oversized
                             // fragment instead of advancing past discarded posts.
-                            reddit_offline::reddit_html::parse_listing_partial(response, &listing, 26usize.saturating_sub(taken))
+                            reddit_offline::reddit_html::parse_native_listing_partial(response, &listing, 26usize.saturating_sub(taken))
                         } else {
-                            reddit_offline::reddit_html::parse(response)
+                            reddit_offline::reddit_html::parse_native(response)
                         };
                         let result = parsed
                             .map_err(|error| error.to_string())
-                            .and_then(|page| {
-                                let actual = page
-                                    .url
-                                    .parse::<tauri::Url>()
-                                    .map_err(|error| error.to_string())?;
-                                let json = serde_json::to_string(&page)
-                                    .map_err(|error| error.to_string())?;
-                                let page_more = page.more_url.clone();
+                            .and_then(|capture| {
+                                let page_more = capture.page().more_url.clone();
                                 let more = if partial {
                                     page_more.clone()
                                 } else {
                                     let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
                                     progress.requested_cursor.clone().or_else(|| page_more.clone())
                                 };
-                                let count = browser.capture_page(&json, actual, generation, partial, more.is_some(), page_more)?;
+                                let count = browser.capture_page(capture, partial, more.is_some())?;
                                 let can_continue = {
                                     let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
                                     progress.generation == generation
@@ -500,55 +557,59 @@ impl Browser {
 
     fn capture_page(
         &self,
-        json: &str,
-        mut actual: tauri::Url,
-        generation: u64,
+        capture: NativePage,
         partial: bool,
         more_expected: bool,
-        more_url: Option<String>,
     ) -> Result<usize, String> {
-        if json.len() > 512 * 1024 {
-            return Err("Capture exceeds 512 KiB".into());
-        }
-        if !reddit_offline::browsing::search_path(actual.path()) { actual.set_query(None); }
-        actual.set_fragment(None);
-        let page: PageCapture = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        if !reddit_url(actual.as_str()) || page.url != actual.as_str() {
+        let page = capture.page();
+        let generation = capture.generation();
+        let actual = page.url.parse::<tauri::Url>().map_err(|e| e.to_string())?;
+        if !reddit_url(actual.as_str()) || page.url != actual.as_str()
+            || actual.fragment().is_some()
+            || (!reddit_offline::browsing::search_path(actual.path()) && actual.query().is_some())
+        {
             return Err("Capture URL mismatch".into());
         }
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if progress.focused.is_some()
-            || progress.search_fragment.is_some()
-            || progress.url != page.url
-            || progress.generation != generation
-        {
-            return Err("Expired acquisition request".into());
-        }
         let started = Instant::now();
-        let count = progress.commit_page_in_scope(&actual, more_url.as_deref(), || {
-            self.store.capture_page(json).map_err(|e| e.to_string())
-        })?;
-        self.record_detail("cache_commit", "complete", started.elapsed().as_millis() as u64,None,serde_json::json!({"generation":generation,"posts":page.threads.len(),"comments":page.threads.iter().map(|t|t.comments.len()).sum::<usize>()}));
+        let current = actual
+            .path()
+            .split('/')
+            .nth(4)
+            .filter(|_| actual.path().contains("/comments/"))
+            .map(|id| format!("t3_{id}"));
+        let searching = reddit_offline::browsing::search_path(actual.path());
+        let ready = searching || page.threads.iter().any(|thread| {
+            current.as_ref().is_none_or(|id| {
+                thread.id == *id && reddit_offline::browsing::comments_ready(thread)
+            })
+        });
+        let ids: Vec<_> = page.threads.iter().map(|thread| thread.id.clone()).collect();
+        let comments = page.threads.iter().map(|thread| thread.comments.len()).sum::<usize>();
+        let layout = page.layout.clone();
+        let layout_preference = page.layout_preference;
+        let more_url = page.more_url.clone();
+        let count = progress.commit_native_page(&self.store, capture, partial)?;
+        self.record_detail("cache_commit", "complete", started.elapsed().as_millis() as u64,None,serde_json::json!({"generation":generation,"posts":ids.len(),"comments":comments}));
         eprintln!(
             "source observation: layout={}, posts={}, classic_preference_present={}",
-            page.layout.as_deref().unwrap_or("unspecified"),
-            page.threads.len(),
+            layout.as_deref().unwrap_or("unspecified"),
+            ids.len(),
             progress.preference_present
         );
         if partial {
-            for thread in &page.threads {
-                if !progress.ids.contains(&thread.id) {
-                    progress.ids.push(thread.id.clone());
+            for id in ids {
+                if !progress.ids.contains(&id) {
+                    progress.ids.push(id);
                 }
             }
-            progress.more_url = more_url.clone();
+            progress.more_url = more_url;
             // One continuation request is one UI page. The next cursor is
             // returned immediately; chaining here could skip overflow posts.
             progress.more_until = None;
             self.ready.notify_one();
             return Ok(count);
         }
-        let searching = reddit_offline::browsing::search_path(actual.path());
         if !searching {
             progress.more_url = more_url;
         }
@@ -561,23 +622,13 @@ impl Browser {
         progress.ids = if progress.requested_cursor.is_some() {
             Vec::new()
         } else {
-            page.threads.iter().map(|thread| thread.id.clone()).collect()
+            ids
         };
-        progress.layout = page.layout.clone();
-        if let Some(present) = page.layout_preference {
+        progress.layout = layout;
+        if let Some(present) = layout_preference {
             progress.preference_present = present;
         }
-        let current = actual
-            .path()
-            .split('/')
-            .nth(4)
-            .filter(|_| actual.path().contains("/comments/"))
-            .map(|id| format!("t3_{id}"));
-        progress.captured = searching || page.threads.iter().any(|thread| {
-            current.as_ref().is_none_or(|id| {
-                thread.id == *id && reddit_offline::browsing::comments_ready(thread)
-            })
-        });
+        progress.captured = ready;
         progress.revision += 1;
         self.ready.notify_one();
         Ok(count)
@@ -949,7 +1000,7 @@ impl Browser {
         .await
         .map_err(|error| error.to_string())??;
         let comments = self
-            .acquire_page(request.url.clone(), None, Some(request.clone()))
+            .acquire_page(request.url().to_owned(), None, Some(request.clone()))
             .await?
             .ok_or("No focused comment response was captured")?;
         // Unlike a regular page capture, this path has no cache side effects
@@ -1007,21 +1058,21 @@ impl Browser {
         let result = loop {
             let mut deadline = started + Duration::from_secs(25);
             {
-                let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(error) = &progress.error {
                     break Err(error.clone());
                 }
                 if is_focused && Instant::now() >= deadline {
-                    break Err("Reddit acquisition timed out; cached content is preserved".into());
+                    break Err(progress.mark_acquisition_timeout());
                 }
                 // A response is published only after the complete body has
                 // been parsed. There is no DOM settling interval to wait for.
-                if progress.captured {
-                    // Only a pending listing continuation needs an extra wait.
-                    match progress.more_until {
-                        Some(until) if Instant::now() < until => deadline = deadline.min(until),
-                        _ => break Ok(()),
-                    }
+                if progress.complete_acquisition_if_ready(Instant::now()) {
+                    break Ok(());
+                }
+                // Only a pending listing continuation needs an extra wait.
+                if let Some(until) = progress.more_until.filter(|_| progress.captured) {
+                    deadline = deadline.min(until);
                 }
             }
             if tokio::time::timeout_at(
@@ -1031,12 +1082,13 @@ impl Browser {
             .await
             .is_err()
             {
-                if !is_focused && self.progress.lock().unwrap_or_else(|e| e.into_inner()).captured {
+                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_focused && progress.captured && progress.error.is_none() {
                     continue;
                 }
-                break Err(
-                    "Reddit acquisition timed out; cached content is preserved".into(),
-                );
+                // Close the capture gate before teardown, while holding the
+                // same lock a parsed response needs in order to commit.
+                break Err(progress.mark_acquisition_timeout());
             }
         };
         let cleanup = self.stop().await;

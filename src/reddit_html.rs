@@ -405,8 +405,40 @@ pub fn popular_listing_response_structure(
     }))
 }
 
+/// The intact native parser result, paired with the transport generation.
+/// No JSON/IPC type can construct or attach an observation to a page.
+pub struct NativePage {
+    pub(crate) page: PageCapture,
+    pub(crate) observation: Option<crate::focused_branches::Observation>,
+    generation: u64,
+}
+
+impl NativePage {
+    pub fn page(&self) -> &PageCapture { &self.page }
+    pub fn generation(&self) -> u64 { self.generation }
+}
+
 pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<PageCapture> {
+    Ok(parse_page(response, false)?.page)
+}
+
+pub fn parse_native(response: crate::response_capture::CapturedResponse) -> Result<NativePage> {
+    parse_page(response, true)
+}
+
+pub fn parse_native_listing_partial(
+    response: crate::response_capture::CapturedResponse,
+    listing_url: &str,
+    limit: usize,
+) -> Result<NativePage> {
+    let generation = response.generation;
+    let page = parse_listing_partial(response, listing_url, limit)?;
+    Ok(NativePage { page, observation: None, generation })
+}
+
+fn parse_page(response: crate::response_capture::CapturedResponse, native: bool) -> Result<NativePage> {
     let mut base = Url::parse(&classic_url(&response.url)?)?;
+    let generation = response.generation;
     if !crate::browsing::public_content_path(base.path()) {
         return Err("Only public listing and post response paths are captured".into());
     }
@@ -446,7 +478,14 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
                 );
             }
         }
-        return Ok(page);
+        let observation = if native && !searching && post_id.is_some() {
+            page.threads.first().and_then(|thread| {
+                crate::focused_branches::Observation::from_detail(&document, &response.url, thread)
+            })
+        } else {
+            None
+        };
+        return Ok(NativePage { page, observation, generation });
     }
     let mut page = PageCapture {
         url: base.to_string(),
@@ -733,10 +772,11 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
                 .next()
                 .is_some()
         {
-            return crate::reddit_modern::parse_search(&document, &base, None);
+            let page = crate::reddit_modern::parse_search(&document, &base, None)?;
+            return Ok(NativePage { page, observation: None, generation });
         }
         return Err("Response did not contain classic public posts".into());
     }
     page.validate()?;
-    Ok(page)
+    Ok(NativePage { page, observation: None, generation })
 }

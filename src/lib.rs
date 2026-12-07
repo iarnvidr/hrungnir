@@ -15,6 +15,7 @@ pub mod comment_pages;
 pub mod cli;
 pub mod desktop;
 pub mod diagnostics;
+mod focused_branches;
 pub mod library;
 pub mod library_bundle;
 pub mod linked_content;
@@ -115,6 +116,11 @@ impl Thread {
 
 pub struct Cache(Connection);
 
+enum CommentPageMerge {
+    Core { now: i64 },
+    Native { revision: i64 },
+}
+
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub id: String,
@@ -189,6 +195,7 @@ impl Cache {
               slot TEXT PRIMARY KEY, url TEXT NOT NULL, scroll_y REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS app_settings (
               key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+        db.execute_batch(focused_branches::SCHEMA)?;
         organization::initialize(&mut db)?;
         let indexed: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cached_search')",
@@ -266,7 +273,31 @@ impl Cache {
         now: i64,
         budget: u64,
     ) -> Result<(Thread, usize)> {
-        let tx = self.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.merge_comment_page_checked(
+            id,
+            permalink,
+            requested_parent,
+            page,
+            budget,
+            CommentPageMerge::Core { now },
+        )
+    }
+
+    fn merge_comment_page_checked(
+        &mut self,
+        id: &str,
+        permalink: &str,
+        requested_parent: &str,
+        page: Vec<Comment>,
+        budget: u64,
+        merge: CommentPageMerge,
+    ) -> Result<(Thread, usize)> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Native eligibility must not use a time from before a lock wait.
+        let now = match merge {
+            CommentPageMerge::Core { now } => now,
+            CommentPageMerge::Native { .. } => (crate::diagnostics::now_ms() / 1000) as i64,
+        };
         let payload: Option<String> = tx.query_row(
             "SELECT payload FROM threads WHERE id=?1", [id],
             |r| r.get(0),
@@ -284,10 +315,17 @@ impl Cache {
             params![now, read_post_cache_hours(&tx)?, id], |r| r.get(0),
         )?;
         if expired { return Err("thread cache entry has expired".into()); }
-        let frozen: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM saved_items WHERE id=?1 AND keep_forever=1)", [id], |r| r.get(0),
-        )?;
-        if frozen { return Err("cannot merge comments into keep-forever thread".into()); }
+        if focused_branches::frozen(&tx, id)? {
+            return Err("cannot merge comments into keep-forever thread".into());
+        }
+        if let CommentPageMerge::Native { revision } = merge {
+            if focused_branches::target(&thread, requested_parent).is_none()
+                || !focused_branches::matches_revision(&tx, id, requested_parent, revision)?
+            {
+                return Err("Native focused branch observation changed or is no longer available".into());
+            }
+        }
+        // A focused delta changes neither observations nor their revisions.
         thread.captured_at = now;
         let added = crate::comment_pages::merge_page(&mut thread, requested_parent, page)?;
         let payload = serde_json::to_string(&thread)?;
@@ -402,21 +440,21 @@ impl Cache {
             return Ok(());
         }
         let tx = self.0.transaction()?;
-        Self::write_batch(&tx, threads, budget, false)?;
+        Self::write_batch(&tx, threads, budget, false, focused_branches::Write::Clear)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Prepare a capture batch under the same write lock that will apply it.
-    fn import_batch_immediate(
+    fn import_batch_immediate<'a>(
         &mut self,
         budget: u64,
         retain_page_and_position: bool,
-        prepare: impl FnOnce(&Transaction<'_>) -> Result<Vec<Thread>>,
+        prepare: impl FnOnce(&Transaction<'_>) -> Result<(Vec<Thread>, focused_branches::Write<'a>)>,
     ) -> Result<()> {
         let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let threads = prepare(&tx)?;
-        Self::write_batch(&tx, &threads, budget, retain_page_and_position)?;
+        let (threads, observations) = prepare(&tx)?;
+        Self::write_batch(&tx, &threads, budget, retain_page_and_position, observations)?;
         tx.commit()?;
         Ok(())
     }
@@ -426,6 +464,7 @@ impl Cache {
         threads: &[Thread],
         budget: u64,
         retain_page_and_position: bool,
+        observations: focused_branches::Write<'_>,
     ) -> Result<()> {
         let page_ids = if retain_page_and_position {
             Some(serde_json::to_string(
@@ -456,9 +495,11 @@ impl Cache {
                 }
             }
             let payload = serde_json::to_string(thread)?;
+            observations.before(tx, &thread.id)?;
             tx.execute("INSERT INTO threads VALUES (?1,?2,?3,?4)
                 ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at,bytes=excluded.bytes,payload=excluded.payload",
                 params![thread.id, thread.captured_at, payload.len() as i64, payload])?;
+            observations.after(tx, thread)?;
             let unprotected: bool = tx.query_row(
                 &format!(
                     "SELECT {} FROM threads WHERE id=?1",
@@ -564,13 +605,13 @@ impl Cache {
         Ok(())
     }
     pub fn position(&self) -> Result<Option<(String, String)>> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT thread_id,anchor FROM browsing WHERE slot='main'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        Self::position_from(&self.0)
+    }
+    fn position_from(db: &Connection) -> Result<Option<(String, String)>> {
+        Ok(db
+            .query_row("SELECT thread_id,anchor FROM browsing WHERE slot='main'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?)
     }
     pub fn prune(&self, before: i64) -> Result<usize> {
@@ -593,12 +634,15 @@ impl Cache {
 
     /// Cheap counters for reader refreshes; a full integrity scan is explicit only.
     pub fn summary(&self) -> Result<serde_json::Value> {
-        let (count, bytes): (i64, i64) = self.0.query_row(
+        Self::summary_from(&self.0)
+    }
+    fn summary_from(db: &Connection) -> Result<serde_json::Value> {
+        let (count, bytes): (i64, i64) = db.query_row(
             "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM threads",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let evictable: i64 = self.0.query_row(
+        let evictable: i64 = db.query_row(
             &format!(
                 "SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {}",
                 organization::UNPROTECTED
@@ -606,14 +650,10 @@ impl Cache {
             [],
             |row| row.get(0),
         )?;
-        let saved: i64 = self
-            .0
-            .query_row("SELECT COUNT(*) FROM saved_items", [], |row| row.get(0))?;
-        let groups: i64 = self
-            .0
-            .query_row("SELECT COUNT(*) FROM subreddit_groups", [], |row| {
-                row.get(0)
-            })?;
+        let saved: i64 = db.query_row("SELECT COUNT(*) FROM saved_items", [], |row| row.get(0))?;
+        let groups: i64 = db.query_row("SELECT COUNT(*) FROM subreddit_groups", [], |row| {
+            row.get(0)
+        })?;
         Ok(
             serde_json::json!({"mode":"local content cache","threads":count,"payload_bytes":bytes,"evictable_payload_bytes":evictable,"protected_payload_bytes":bytes-evictable,"saved_items":saved,"subreddit_groups":groups,"integrity":"not run; explicit CLI doctor available","schema":2}),
         )
