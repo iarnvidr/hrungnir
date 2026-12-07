@@ -181,7 +181,7 @@
         await wait(posts, args.id);
         completed.push(args.id);
         const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [{ id: 't1_parent', parent_id: args.id, body: 'A useful discussion, available before the video finishes.' }] };
-        return { snapshot: heldSnapshot || snap([thread]), media: [], cache: { comments_hit: false, media_hit: false } };
+        return { snapshot: heldSnapshot || snap([thread]), media: [], cache: { comments_hit: Boolean(heldSnapshot), media_hit: false } };
       }
       if (command === 'fetch_link_article') {
         await wait(articles, args.id);
@@ -189,7 +189,7 @@
       }
       if (command === 'save_library_post') {
         if (args.keep_forever) search.focusedCommentIds = [];
-        const thread = threads.find(t => t.id === args.id);
+        const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: [], missing: [] };
         library = { ...library, items: [{ id: args.id, kind: 'post', collection: args.collection, keep_forever: args.keep_forever, thread, media: [] }] };
         return library;
       }

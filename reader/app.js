@@ -986,8 +986,8 @@
       }
       librarySelectedId = id;
       unavailableThreadIds.delete(id);
-      threadCache.set(id, item.thread);
-      ensurePostTab(item.thread, id, { cachedOnly: true });
+      if (!threadCache.has(id)) threadCache.set(id, item.thread);
+      ensurePostTab(threadCache.get(id), id, { cachedOnly: true });
       pendingId = id;
       setFeedback('Opening saved post from the local cache…');
       setStatus('Opening saved post from the local cache…');
@@ -2492,6 +2492,10 @@
     if (Array.isArray(focusedIds) && ownerGeneration(id) === requestOwners &&
         (refreshing || !discussionRefreshInFlight.has(id))) {
       setFocusedOwners(id, focusedIds, preserveDiscussion, !preserveDiscussion);
+    } else if (refreshing) {
+      // Even if Keep forever fenced the owner list, the newly committed
+      // comments must fence reads that captured the previous discussion.
+      advanceOwnerGeneration(id);
     }
     const mergedThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((item) => [item.id, item]));
     for (const returned of result.snapshot.threads) mergedThreads.set(returned.id, returned.id === id ? thread : (threadCache.get(returned.id) || returned));

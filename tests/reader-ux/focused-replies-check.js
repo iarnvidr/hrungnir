@@ -198,19 +198,19 @@ async (page) => {
     await page.locator('#header-search-submit').click();
     await page.waitForFunction(() => document.querySelector('#thread-list .cache-search-hit'));
     await page.locator('#thread-list .cache-search-hit').click();
-    await page.waitForFunction(() => document.querySelector('[data-testid="focused-replies-t1_parent"]'));
+    await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened cached post') && document.querySelector('[data-testid="focused-replies-t1_parent"]'));
     await page.evaluate(() => {
       const search = window.__ux.search;
       search.focusedCommentIds = [];
       search.refreshHold = true;
     });
-    await page.locator('.discussion-refresh').click();
+    await page.locator('.discussion-refresh').press('Enter');
     await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
     await page.evaluate(refreshFirst => {
       window.__ux.search.focusedCommentIds = ['t1_parent'];
       window.__ux.search.holdCachedThread = refreshFirst;
     }, refreshFirst);
-    await page.locator('.post-tab-open').first().click();
+    await page.locator('.post-tab-open[aria-selected="true"]').press('Enter');
     const waitForRestore = () => page.waitForFunction(() => window.__ux.calls.filter(call => call.command === 'open_cached_thread').length === 2 && document.querySelector('#connection-status')?.textContent === 'Ready');
     if (refreshFirst) await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
     else await waitForRestore();
@@ -241,7 +241,7 @@ async (page) => {
     search.focusedCommentIds = [];
     search.refreshHold = true;
   });
-  await page.locator('.discussion-refresh').click();
+  await page.locator('.discussion-refresh').press('Enter');
   await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
   await page.evaluate(() => {
     const search = window.__ux.search;
@@ -249,7 +249,7 @@ async (page) => {
     search.focusedCommentIds = ['t1_parent'];
     window.__ux.posts.delete('t3_article');
   });
-  await page.locator('.post-tab-open').first().click();
+  await page.locator('.post-tab-open[aria-selected="true"]').press('Enter');
   await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
   await page.evaluate(() => window.__ux.search.releaseRefresh());
   await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
@@ -257,5 +257,42 @@ async (page) => {
   await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
   assert(await page.locator('[data-comment-id="t1_reply"]').count() === 1, 'ordinary restore reverted refreshed discussion');
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'ordinary restore restored a stale reply owner');
+  // Freeze then unfreeze during refresh. Both Library clicks must share the
+  // old cached read without letting the stripped summary replace new replies.
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    search.refreshedComments = [
+      { id:'t1_parent', parent_id:'t3_article', body:'Newest parent' },
+      { id:'t1_library_refresh', parent_id:'t1_parent', body:'Newest reply' },
+    ];
+    search.releaseRefresh = null;
+    document.querySelector('#save-post-forever').checked = true;
+  });
+  await page.locator('.discussion-refresh').press('Enter');
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
+  await page.locator('#save-post-button').press('Enter');
+  await page.waitForFunction(() => document.querySelector('#save-post-status')?.textContent === 'Saved for offline reading.');
+  await page.locator('#save-post-button').press('Enter');
+  await page.evaluate(() => { document.querySelector('#save-post-forever').checked = false; });
+  await page.locator('.reader-save-fields button.secondary').press('Enter');
+  await page.waitForFunction(() => window.__ux.calls.filter(call => call.command === 'save_library_post').length === 2 && document.querySelector('#save-post-status')?.textContent === 'Saved for offline reading.');
+  await page.locator('#tab-library').press('Enter');
+  await page.evaluate(() => { window.__ux.search.holdCachedThread = true; });
+  const libraryOpen = page.locator('[data-library-id="t3_article"] .library-item-actions button.secondary');
+  await libraryOpen.press('Enter');
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
+  await page.evaluate(() => {
+    window.__ux.tabBeforeLibraryRefresh = document.querySelector('.post-tab-open');
+    window.__ux.search.releaseRefresh();
+  });
+  // Even with Reader hidden, accepting the refresh rebuilds the post tabs.
+  await page.waitForFunction(() => window.__ux.tabBeforeLibraryRefresh && !window.__ux.tabBeforeLibraryRefresh.isConnected);
+  await libraryOpen.press('Enter');
+  assert(await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'open_cached_thread').length === 1), 'Library opens did not coalesce');
+  await page.evaluate(() => window.__ux.search.releaseCachedThread());
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened saved post'));
+  assert(await page.locator('[data-comment-id="t1_library_refresh"]').count() === 1, 'coalesced Library restore discarded the refreshed discussion');
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'refresh restored owners revoked by Keep forever');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero']};
 }
