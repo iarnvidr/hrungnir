@@ -1,6 +1,6 @@
 //! Local provenance for addressable branches, separate from exchanged threads.
 use crate::{browsing, Result, Thread};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use url::Url;
 
@@ -109,12 +109,19 @@ impl Write<'_> {
             if carried.contains(id) && !frozen(db, id)? {
                 // A stale row can still supply cached content to a listing as
                 // before, but a listing must not revive its expired witness.
-                let expired = db.query_row(
-                    &format!("SELECT ({}) IS TRUE FROM threads WHERE id=?3", crate::post_cache_expiry_predicate()),
-                    params![now, crate::read_post_cache_hours(db)?, id],
-                    |row| row.get::<_, bool>(0),
-                )?;
-                if !expired {
+                let expired = db
+                    .query_row(
+                        &format!(
+                            "SELECT ({}) IS TRUE FROM threads WHERE id=?3",
+                            crate::post_cache_expiry_predicate()
+                        ),
+                        params![now, crate::read_post_cache_hours(db)?, id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .optional()?;
+                // An earlier write in this batch may have evicted the prior
+                // row and its witness. Only a present, unexpired row can carry it.
+                if expired == Some(false) {
                     return Ok(());
                 }
             }

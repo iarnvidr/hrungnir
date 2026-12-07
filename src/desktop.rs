@@ -1004,6 +1004,100 @@ mod tests {
     }
 
     #[test]
+    fn listing_capture_commits_after_evicting_a_carried_witness() {
+        let dir = ReadOnlyTestDir::new();
+        let path = dir.0.join("cache.sqlite");
+        let mut cache = Cache::open(&path).unwrap();
+        let parse = |url: &str, html: &str| {
+            crate::reddit_html::parse_native(crate::response_capture::CapturedResponse {
+                generation: 1,
+                url: url.into(),
+                encoding: "identity".into(),
+                bytes: html.as_bytes().to_vec(),
+            })
+            .unwrap()
+        };
+        let post = |id: &str, title: &str| {
+            format!(
+                r#"<shreddit-post id="t3_{id}" post-title="{title}" permalink="/r/rust/comments/{id}/story/"></shreddit-post>"#
+            )
+        };
+        let owner = r#"<shreddit-comment thingid="t1_owner" postid="t3_a" permalink="/r/rust/comments/a/comment/owner/"><p slot="comment">Kept reply</p></shreddit-comment>"#;
+        let detail = parse(
+            "https://www.reddit.com/r/rust/comments/a/story/",
+            &format!("{}{owner}", post("a", "Original title")),
+        );
+        let observation = detail.observation.unwrap();
+        let mut original = detail.page.threads.into_iter().next().unwrap();
+        original.captured_at = 1;
+        let bytes = |thread: &Thread| serde_json::to_vec(thread).unwrap().len() as u64;
+        let old_bytes = bytes(&original);
+        cache
+            .import_batch_immediate(old_bytes, false, |_| {
+                Ok((vec![original], focused_branches::Write::Native(&observation)))
+            })
+            .unwrap();
+        let now = 2;
+        let prior = cache.read("t3_a").unwrap().unwrap();
+        let retained = focused_branches::retained_owners(
+            &cache.0,
+            &prior,
+            now,
+            cache.post_cache_hours().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].0, "t1_owner");
+        cache.save_position("t3_a", "t1_owner").unwrap();
+
+        let listing = parse(
+            "https://www.reddit.com/r/rust/hot/",
+            &format!("{}{}", post("b", "New post"), post("a", "Updated")),
+        );
+        // Use the ordinary capture transaction with a small, real payload budget:
+        // inserting b evicts old a, but b and the shorter prepared a both fit.
+        let budget = old_bytes + bytes(&listing.page.threads[0]) - 1;
+        cache
+            .import_batch_immediate(budget, false, |tx| {
+                let mut carried = std::collections::HashSet::new();
+                let threads = DesktopStore::prepare_capture_threads(
+                    listing.page.threads,
+                    now,
+                    true,
+                    &mut carried,
+                    |id| Cache::read_from(tx, id),
+                )?;
+                assert_eq!(threads[0].id, "t3_b");
+                assert_eq!(threads[1].id, "t3_a");
+                assert!(carried.contains("t3_a"));
+                assert!(old_bytes + bytes(&threads[0]) > budget);
+                assert!(bytes(&threads[0]) + bytes(&threads[1]) <= budget);
+                Ok((threads, focused_branches::Write::Listing { carried, now }))
+            })
+            .unwrap();
+
+        drop(cache);
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(cache.list().unwrap(), ["t3_a", "t3_b"]);
+        let refreshed = cache.read("t3_a").unwrap().unwrap();
+        assert_eq!(refreshed.title, "Updated");
+        assert_eq!(refreshed.comments, prior.comments);
+        // The carried comment remains, but eviction cascaded the saved position
+        // and must not restore either the witness revision or its owner.
+        assert_eq!(cache.position().unwrap(), None);
+        let counts: (i64, i64) = cache
+            .0
+            .query_row(
+                "SELECT (SELECT count(*) FROM native_focused_observations),
+                        (SELECT count(*) FROM native_focused_owners)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 0));
+    }
+
+    #[test]
     fn listing_refresh_blocks_comment_merge_between_read_and_write() {
         let dir = ReadOnlyTestDir::new();
         let store = DesktopStore::new(dir.0.join("cache.sqlite"));
