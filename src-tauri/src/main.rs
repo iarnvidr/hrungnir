@@ -292,6 +292,14 @@ async fn fetch_subreddit(
     .await
 }
 
+#[derive(serde::Serialize)]
+struct LiveSearchResponse {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_page: Option<browser::SearchPageState>,
+}
+
 async fn search_reddit_operation(
     browser: &Arc<browser::Browser>,
     links: Option<&web_links::LinkStore>,
@@ -301,6 +309,21 @@ async fn search_reddit_operation(
     period: &str,
     smart: bool,
 ) -> Result<Snapshot, String> {
+    search_reddit_with_page(browser, links, query, subreddit, sort, period, smart, false)
+        .await
+        .map(|result| result.snapshot)
+}
+
+async fn search_reddit_with_page(
+    browser: &Arc<browser::Browser>,
+    links: Option<&web_links::LinkStore>,
+    query: &str,
+    subreddit: Option<&str>,
+    sort: &str,
+    period: &str,
+    smart: bool,
+    pageable: bool,
+) -> Result<LiveSearchResponse, String> {
     let url = reddit_offline::browsing::search_url(query, subreddit, sort, period)
         .map_err(|e| e.to_string())?;
     let discovery = if smart && sort == "relevance" {
@@ -312,23 +335,34 @@ async fn search_reddit_operation(
     browser.record("search_queue", "complete", started.elapsed().as_millis() as u64, None);
     browser.record("search", "running", 0, None);
     let result = async {
-        let mut ids = browser.search(url).await?;
+        if pageable {
+            browser.invalidate_search_pages(&url)?;
+        }
+        let mut first = browser.search(url.clone()).await?;
         if let Some(discovery) = discovery.as_ref() {
             let url = reddit_offline::browsing::search_url(discovery, subreddit, "relevance", period).map_err(|e|e.to_string())?;
             match browser.search(url).await {
-                Ok(extra) => for id in extra { if !ids.contains(&id) { ids.push(id); } },
+                Ok(extra) => first.append_discovery(extra),
                 Err(error) => browser.record("search_discovery", "failed", 0, Some(error)),
             }
         }
-        let mut snapshot = browser.store.snapshot_for_ids(Some(&ids)).map_err(|e|e.to_string())?;
-        snapshot.threads.sort_by_key(|thread|ids.iter().position(|id|id==&thread.id));
+        let mut snapshot = browser.store.snapshot_for_ids(Some(&first.ids)).map_err(|e|e.to_string())?;
+        snapshot.threads.sort_by_key(|thread|first.ids.iter().position(|id|id==&thread.id));
         if discovery.is_some() {
             snapshot.threads.sort_by_key(|thread| std::cmp::Reverse(reddit_offline::search_query::discovery_score(query, &thread.title)));
         }
         if let Some(links) = links {
             links.enrich(&mut snapshot);
         }
-        Ok(snapshot)
+        let search_page = if pageable {
+            // Deduplicate against rows the caller actually received, not
+            // acquired IDs that disappeared during snapshot assembly.
+            first.ids.retain(|id| snapshot.threads.iter().any(|thread| &thread.id == id));
+            browser.first_search_page_state(&url, first)
+        } else {
+            None
+        };
+        Ok(LiveSearchResponse { snapshot, search_page })
     }.await;
     browser.record("search", if result.is_ok(){"complete"}else{"failed"}, started.elapsed().as_millis() as u64, result.as_ref().err().cloned());
     result
@@ -343,8 +377,8 @@ async fn search_reddit(
     sort: Option<String>,
     period: Option<String>,
     smart: Option<bool>,
-) -> Result<Snapshot, String> {
-    search_reddit_operation(
+) -> Result<LiveSearchResponse, String> {
+    search_reddit_with_page(
         browser.inner(),
         Some(links.inner()),
         &query,
@@ -352,8 +386,28 @@ async fn search_reddit(
         sort.as_deref().unwrap_or("relevance"),
         period.as_deref().unwrap_or("all"),
         smart.unwrap_or(true),
+        true,
     )
     .await
+}
+
+#[tauri::command]
+async fn fetch_search_page(
+    browser: State<'_, Arc<browser::Browser>>,
+    query: String,
+    subreddit: Option<String>,
+    sort: Option<String>,
+    period: Option<String>,
+    cursor: String,
+) -> Result<browser::SearchPageResponse, String> {
+    let url = reddit_offline::browsing::search_url(
+        &query,
+        subreddit.as_deref(),
+        sort.as_deref().unwrap_or("relevance"),
+        period.as_deref().unwrap_or("all"),
+    )
+    .map_err(|error| error.to_string())?;
+    browser.inner().fetch_search_page(url, cursor).await
 }
 
 struct MediaStore {
@@ -1503,6 +1557,7 @@ fn main() {
             fetch_subreddit,
             fetch_listing_page,
             search_reddit,
+            fetch_search_page,
             web_links::open_web_link,
             web_links::fetch_link_article,
             web_links::fetch_link_previews,

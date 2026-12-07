@@ -398,12 +398,32 @@ impl DesktopStore {
     }
 
     fn capture_page_inner(&self, json: &str, before_write: impl FnOnce()) -> Result<usize> {
+        Ok(self.commit_capture(json, false, before_write)?.list()?.len())
+    }
+
+    /// Cache a bounded search continuation without moving the saved browser position.
+    pub fn capture_search_fragment(&self, json: &str) -> Result<()> {
+        self.commit_capture(json, true, || {}).map(|_| ())
+    }
+
+    fn commit_capture(
+        &self,
+        json: &str,
+        search_fragment: bool,
+        before_write: impl FnOnce(),
+    ) -> Result<Cache> {
         if json.len() > 512 * 1024 {
             return Err("Page capture exceeds 512 KiB".into());
         }
         let page: crate::browsing::PageCapture = serde_json::from_str(json)?;
         page.validate()?;
-        let listing = !url::Url::parse(&page.url)?.path().contains("/comments/");
+        let url = url::Url::parse(&page.url)?;
+        if search_fragment && !crate::browsing::search_path(url.path()) {
+            return Err("Expected a public search capture".into());
+        }
+        // On a validated public path, only the segment after /r/<subreddit>
+        // identifies a post detail; the subreddit itself can be named comments.
+        let listing = url.path().trim_matches('/').split('/').nth(2) != Some("comments");
         let mut cache = Cache::open(&self.path)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -413,7 +433,7 @@ impl DesktopStore {
         {
             // A comment merge must either commit before these preservation
             // reads or wait until the refreshed batch has been written.
-            cache.import_batch_immediate(PAYLOAD_BUDGET, |tx| {
+            cache.import_batch_immediate(PAYLOAD_BUDGET, search_fragment, |tx| {
                 let threads = Self::prepare_capture_threads(page.threads, now, listing, |id| {
                     Cache::read_from(tx, id)
                 })?;
@@ -428,8 +448,10 @@ impl DesktopStore {
             }
             cache.import_batch(&threads, PAYLOAD_BUDGET)?;
         }
-        cache.save_browser(&page.url, page.scroll_y)?;
-        Ok(cache.list()?.len())
+        if !search_fragment {
+            cache.save_browser(&page.url, page.scroll_y)?;
+        }
+        Ok(cache)
     }
 
     fn has_partial_comments(thread: &Thread) -> bool {
@@ -748,6 +770,150 @@ mod tests {
         let sqlite = error.downcast_ref::<rusqlite::Error>().unwrap();
         assert_eq!(sqlite.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn search_fragment_refresh_keeps_the_cached_discussion_and_positions() {
+        check_search_fragment_refresh(
+            "rust",
+            "https://www.reddit.com/search/?q=rust",
+            "/svc/shreddit/search/",
+        );
+        check_search_fragment_refresh(
+            "comments",
+            "https://www.reddit.com/r/comments/search/?q=rust&restrict_sr=on",
+            "/svc/shreddit/r/comments/search/",
+        );
+    }
+
+    fn check_search_fragment_refresh(subreddit: &str, parent: &str, continuation_path: &str) {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let mut cache = Cache::open(store.path()).unwrap();
+        let permalink_path = format!("/r/{subreddit}/comments/first/story/");
+        let permalink = format!("https://www.reddit.com{permalink_path}");
+        let original: Thread = serde_json::from_value(serde_json::json!({
+            "id": "t3_first", "subreddit": subreddit, "title": "Cached title",
+            "body": "Original body", "captured_at": 0,
+            "comments": [{"id": "t1_reply", "parent_id": "t3_first", "body": "Keep this reply"}],
+            "missing": ["t1_gap"], "comment_count": 12, "source": "proxy",
+            "permalink": permalink, "link_url": "https://example.com/article",
+            "media_urls": ["https://v.redd.it/example/DASH_720.mp4"],
+        }))
+        .unwrap();
+        cache.import(&original, PAYLOAD_BUDGET).unwrap();
+        cache.save_position(&original.id, "t1_reply").unwrap();
+        cache.save_browser(&permalink, 370.0).unwrap();
+
+        let page = crate::reddit_html::parse_search_partial(
+            crate::response_capture::CapturedResponse {
+                generation: 1,
+                url: format!(
+                    "https://www.reddit.com{continuation_path}?q=rust&sort=relevance&t=all&cursor=next"
+                ),
+                encoding: "identity".into(),
+                bytes: format!(
+                    r#"<div data-testid="search-sdui-post"><a data-testid="post-title-text" href="{permalink_path}">Refreshed title</a></div>"#
+                )
+                .into_bytes(),
+            },
+            parent,
+        )
+        .unwrap();
+        assert_eq!(page.threads[0].comments_status.as_deref(), Some("not_loaded"));
+        store
+            .capture_search_fragment(&serde_json::to_string(&page).unwrap())
+            .unwrap();
+
+        let refreshed = cache.read(&original.id).unwrap().unwrap();
+        assert_eq!(refreshed.title, "Refreshed title");
+        assert_eq!(refreshed.body, original.body);
+        assert_eq!(refreshed.comments, original.comments);
+        assert_eq!(refreshed.missing, original.missing);
+        assert_eq!(refreshed.comments_status, original.comments_status);
+        assert_eq!(refreshed.comment_count, original.comment_count);
+        assert_eq!(refreshed.link_url, original.link_url);
+        assert_eq!(refreshed.media_urls, original.media_urls);
+        assert_eq!(
+            cache.position().unwrap(),
+            Some((original.id, "t1_reply".into()))
+        );
+        assert_eq!(
+            cache.browser_position().unwrap(),
+            Some((permalink, 370.0))
+        );
+    }
+
+    #[test]
+    fn continuation_budget_keeps_the_saved_anchor_and_rolls_back_if_it_cannot_fit() {
+        let dir = ReadOnlyTestDir::new();
+        let mut cache = Cache::open(dir.0.join("cache.sqlite")).unwrap();
+        let thread = |id, captured_at, body: &str| -> Thread {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "subreddit": "rust", "title": "Result", "body": body,
+                "captured_at": captured_at, "comments": [], "missing": [],
+            }))
+            .unwrap()
+        };
+        let positioned = thread("t3_anchor", 1, "Keep this post");
+        let older = thread("t3_older", 2, "Evict me");
+        let new = thread("t3_newer", 3, "New search row");
+        let bytes = |row: &Thread| serde_json::to_vec(row).unwrap().len() as u64;
+        let budget = bytes(&positioned) + bytes(&new);
+        cache.import_batch(&[positioned, older], budget).unwrap();
+        cache.save_position("t3_anchor", "t3_anchor").unwrap();
+
+        assert!(cache.read("t3_older").unwrap().is_some());
+        cache
+            .import_batch_immediate(budget, true, |_| Ok(vec![new]))
+            .unwrap();
+        assert!(cache.read("t3_older").unwrap().is_none());
+        let first = thread("t3_page1", 4, "First row");
+        let second = thread("t3_page2", 4, "Second row");
+        assert!(bytes(&first) + bytes(&second) <= budget);
+        let error = cache
+            .import_batch_immediate(budget, true, |_| Ok(vec![first, second]))
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Insufficient unprotected content cache space"));
+        assert_eq!(cache.list().unwrap(), ["t3_newer", "t3_anchor"]);
+        assert_eq!(
+            cache.position().unwrap(),
+            Some(("t3_anchor".into(), "t3_anchor".into()))
+        );
+    }
+
+    #[test]
+    fn continuation_can_fit_after_a_later_row_shrinks() {
+        let dir = ReadOnlyTestDir::new();
+        let mut cache = Cache::open(dir.0.join("cache.sqlite")).unwrap();
+        let thread = |id: &str, body: &str| -> Thread {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "subreddit": "rust", "title": "Result", "body": body,
+                "captured_at": 1, "comments": [], "missing": [],
+            }))
+            .unwrap()
+        };
+        let old = thread("t3_anchor", &"a".repeat(128));
+        let refreshed = thread("t3_anchor", "Shorter body");
+        let new = thread("t3_new", "New search row");
+        let bytes = |row: &Thread| serde_json::to_vec(row).unwrap().len() as u64;
+        let budget = bytes(&refreshed) + bytes(&new);
+        assert!(bytes(&old) <= budget && bytes(&old) + bytes(&new) > budget);
+        cache.import(&old, budget).unwrap();
+        cache.save_position("t3_anchor", "t3_anchor").unwrap();
+
+        // The intermediate batch does not fit, and neither row may be evicted.
+        cache
+            .import_batch_immediate(budget, true, |_| Ok(vec![new, refreshed]))
+            .unwrap();
+        assert_eq!(cache.list().unwrap(), ["t3_anchor", "t3_new"]);
+        assert_eq!(cache.read("t3_anchor").unwrap().unwrap().body, "Shorter body");
+        assert_eq!(
+            cache.position().unwrap(),
+            Some(("t3_anchor".into(), "t3_anchor".into()))
+        );
     }
 
     #[test]

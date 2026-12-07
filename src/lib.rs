@@ -402,7 +402,7 @@ impl Cache {
             return Ok(());
         }
         let tx = self.0.transaction()?;
-        Self::write_batch(&tx, threads, budget)?;
+        Self::write_batch(&tx, threads, budget, false)?;
         tx.commit()?;
         Ok(())
     }
@@ -411,16 +411,29 @@ impl Cache {
     fn import_batch_immediate(
         &mut self,
         budget: u64,
+        retain_page_and_position: bool,
         prepare: impl FnOnce(&Transaction<'_>) -> Result<Vec<Thread>>,
     ) -> Result<()> {
         let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let threads = prepare(&tx)?;
-        Self::write_batch(&tx, &threads, budget)?;
+        Self::write_batch(&tx, &threads, budget, retain_page_and_position)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn write_batch(tx: &Transaction<'_>, threads: &[Thread], budget: u64) -> Result<()> {
+    fn write_batch(
+        tx: &Transaction<'_>,
+        threads: &[Thread],
+        budget: u64,
+        retain_page_and_position: bool,
+    ) -> Result<()> {
+        let page_ids = if retain_page_and_position {
+            Some(serde_json::to_string(
+                &threads.iter().map(|thread| &thread.id).collect::<Vec<_>>(),
+            )?)
+        } else {
+            None
+        };
         for thread in threads {
             thread.validate()?;
             if matches!(thread.source.as_deref(), Some("browser" | "proxy")) {
@@ -473,27 +486,57 @@ impl Cache {
                     )?;
                 }
             }
-            loop {
-                let used: i64 = tx.query_row(
-                    &format!(
-                        "SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {}",
-                        organization::UNPROTECTED
-                    ),
-                    [],
-                    |r| r.get(0),
-                )?;
-                if used as u64 <= budget {
-                    break;
-                }
-                // Preserve the just-imported item even if its timestamp is old.
-                let removed=tx.execute(&format!("DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE id!=?1 AND {} ORDER BY captured_at,id LIMIT 1)",organization::UNPROTECTED), [&thread.id])?;
-                if removed == 0 {
-                    return Err("Insufficient unprotected content cache space".into());
-                }
+            if page_ids.is_none() {
+                // Existing imports keep each just-imported item at this step.
+                Self::fit_batch(tx, budget, Some(&thread.id), None)?;
             }
+        }
+        if let Some(page_ids) = page_ids.as_deref() {
+            // Enforce the budget after writing the entire continuation, so a
+            // later update in this batch can free space before eviction.
+            Self::fit_batch(tx, budget, None, Some(page_ids))?;
         }
         Ok(())
     }
+
+    fn fit_batch(
+        tx: &Transaction<'_>,
+        budget: u64,
+        just_imported: Option<&str>,
+        page_ids: Option<&str>,
+    ) -> Result<()> {
+        loop {
+            let used: i64 = tx.query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {}",
+                    organization::UNPROTECTED
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if used as u64 <= budget {
+                return Ok(());
+            }
+            // Search continuations retain the entire page and the reader's
+            // positioned thread. If they cannot fit, roll back the batch.
+            let removed = tx.execute(
+                &format!(
+                    "DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE {}
+                     AND (?1 IS NULL OR id!=?1)
+                     AND (?2 IS NULL OR (
+                         id NOT IN (SELECT value FROM json_each(?2))
+                         AND NOT EXISTS (SELECT 1 FROM browsing WHERE slot='main' AND thread_id=threads.id)
+                     )) ORDER BY captured_at,id LIMIT 1)",
+                    organization::UNPROTECTED,
+                ),
+                params![just_imported, page_ids],
+            )?;
+            if removed == 0 {
+                return Err("Insufficient unprotected content cache space".into());
+            }
+        }
+    }
+
     pub fn read(&self, id: &str) -> Result<Option<Thread>> {
         Self::read_from(&self.0, id)
     }
