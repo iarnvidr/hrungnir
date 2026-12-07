@@ -421,7 +421,9 @@ impl DesktopStore {
         if search_fragment && !crate::browsing::search_path(url.path()) {
             return Err("Expected a public search capture".into());
         }
-        let listing = !url.path().contains("/comments/");
+        // On a validated public path, only the segment after /r/<subreddit>
+        // identifies a post detail; the subreddit itself can be named comments.
+        let listing = url.path().trim_matches('/').split('/').nth(2) != Some("comments");
         let mut cache = Cache::open(&self.path)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -772,30 +774,48 @@ mod tests {
 
     #[test]
     fn search_fragment_refresh_keeps_the_cached_discussion_and_positions() {
+        check_search_fragment_refresh(
+            "rust",
+            "https://www.reddit.com/search/?q=rust",
+            "/svc/shreddit/search/",
+        );
+        check_search_fragment_refresh(
+            "comments",
+            "https://www.reddit.com/r/comments/search/?q=rust&restrict_sr=on",
+            "/svc/shreddit/r/comments/search/",
+        );
+    }
+
+    fn check_search_fragment_refresh(subreddit: &str, parent: &str, continuation_path: &str) {
         let dir = ReadOnlyTestDir::new();
         let store = DesktopStore::new(dir.0.join("cache.sqlite"));
         let mut cache = Cache::open(store.path()).unwrap();
-        let permalink = "https://www.reddit.com/r/rust/comments/first/story/";
+        let permalink_path = format!("/r/{subreddit}/comments/first/story/");
+        let permalink = format!("https://www.reddit.com{permalink_path}");
         let original: Thread = serde_json::from_value(serde_json::json!({
-            "id": "t3_first", "subreddit": "rust", "title": "Cached title",
+            "id": "t3_first", "subreddit": subreddit, "title": "Cached title",
             "body": "Original body", "captured_at": 0,
             "comments": [{"id": "t1_reply", "parent_id": "t3_first", "body": "Keep this reply"}],
-            "missing": [], "comment_count": 12, "source": "proxy",
+            "missing": ["t1_gap"], "comment_count": 12, "source": "proxy",
             "permalink": permalink, "link_url": "https://example.com/article",
             "media_urls": ["https://v.redd.it/example/DASH_720.mp4"],
         }))
         .unwrap();
         cache.import(&original, PAYLOAD_BUDGET).unwrap();
         cache.save_position(&original.id, "t1_reply").unwrap();
-        cache.save_browser(permalink, 370.0).unwrap();
+        cache.save_browser(&permalink, 370.0).unwrap();
 
-        let parent = "https://www.reddit.com/search/?q=rust";
         let page = crate::reddit_html::parse_search_partial(
             crate::response_capture::CapturedResponse {
                 generation: 1,
-                url: "https://www.reddit.com/svc/shreddit/search/?q=rust&sort=relevance&t=all&cursor=next".into(),
+                url: format!(
+                    "https://www.reddit.com{continuation_path}?q=rust&sort=relevance&t=all&cursor=next"
+                ),
                 encoding: "identity".into(),
-                bytes: br#"<div data-testid="search-sdui-post"><a data-testid="post-title-text" href="/r/rust/comments/first/story/">Refreshed title</a></div>"#.to_vec(),
+                bytes: format!(
+                    r#"<div data-testid="search-sdui-post"><a data-testid="post-title-text" href="{permalink_path}">Refreshed title</a></div>"#
+                )
+                .into_bytes(),
             },
             parent,
         )
@@ -809,6 +829,7 @@ mod tests {
         assert_eq!(refreshed.title, "Refreshed title");
         assert_eq!(refreshed.body, original.body);
         assert_eq!(refreshed.comments, original.comments);
+        assert_eq!(refreshed.missing, original.missing);
         assert_eq!(refreshed.comments_status, original.comments_status);
         assert_eq!(refreshed.comment_count, original.comment_count);
         assert_eq!(refreshed.link_url, original.link_url);
@@ -819,7 +840,7 @@ mod tests {
         );
         assert_eq!(
             cache.browser_position().unwrap(),
-            Some((permalink.into(), 370.0))
+            Some((permalink, 370.0))
         );
     }
 
