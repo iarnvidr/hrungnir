@@ -338,17 +338,30 @@ fn search_more_url(
         {
             continue;
         }
-        let Some(url) = marker
-            .attr("src")
-            .filter(|src| src.len() <= MAX_SEARCH_TARGET_BYTES && !src.trim().is_empty())
-            .and_then(|src| base.join(src).ok())
-            .filter(|url| search_continuation_matches(search, url))
-        else {
+        let Some(src) = marker.attr("src").filter(|src| !src.trim().is_empty()) else {
             continue;
         };
-        let Some(cursor) = search_cursor(&url) else {
+        if continuation.is_none() && src.len() > MAX_SEARCH_TARGET_BYTES {
+            continue;
+        }
+        let Ok(url) = base.join(src) else {
             continue;
         };
+        if src.len() > MAX_SEARCH_TARGET_BYTES
+            || src.bytes().any(|byte| byte.is_ascii_control())
+            || !search_continuation_matches(search, &url)
+        {
+            // A same-search loader with an unusable target is not evidence
+            // that a fragment was terminal. Keep the initial-page fallback.
+            if continuation.is_some()
+                && url.origin() == search.origin()
+                && crate::browsing::search_partial_scope_matches(search, &url)
+            {
+                return Err("Search response contained an invalid next continuation".into());
+            }
+            continue;
+        }
+        let cursor = search_cursor(&url).expect("validated search continuation has a cursor");
         let cursor_value: &str = &cursor;
         if current_cursor.as_deref() == Some(cursor_value) {
             saw_current = true;

@@ -355,10 +355,7 @@ async fn search_reddit_with_page(
             links.enrich(&mut snapshot);
         }
         let search_page = if pageable {
-            // Deduplicate against rows the caller actually received, not
-            // acquired IDs that disappeared during snapshot assembly.
-            first.ids.retain(|id| snapshot.threads.iter().any(|thread| &thread.id == id));
-            browser.first_search_page_state(&url, first)
+            browser.first_search_page_state(&url, first, &snapshot.threads)
         } else {
             None
         };

@@ -918,15 +918,47 @@ fn search_compares_strictly_decoded_queries_and_preserves_target_bytes() {
     for malformed in [
         target.replace("%EF%BF%BD", "%FF"),
         target.replace("%25%20", "%%20"),
-        target.replace("next%2b%25", "next%2b%"),
     ] {
         let html = format!("{card}{}", search_marker(&malformed, ""));
         let page = reddit_html::parse(response_at(parent, &html)).unwrap();
         assert_eq!(page.threads.len(), 1);
         assert!(page.more_url.is_none(), "advertised {malformed}");
+        // A lossy or malformed query cannot establish same-search identity.
         let fragment = reddit_html::parse_search_partial(response(target, &html), parent).unwrap();
         assert!(fragment.more_url.is_none(), "advertised {malformed}");
         assert!(reddit_html::parse_search_partial(response(&malformed, &card), parent).is_err());
+    }
+}
+
+#[test]
+fn invalid_same_scope_search_markers_leave_the_first_page_usable_but_reject_fragments() {
+    let card = search_preview_result("result", "rust");
+    let next = SCOPED_PARTIAL.replace("opaque1", "opaque2");
+    for cursor in [
+        "".to_owned(),
+        "cursor=&".to_owned(),
+        "cursor=bad%&".to_owned(),
+        "cursor=%FF&".to_owned(),
+        "cursor=%0A&".to_owned(),
+        "cursor=bad\tvalue&".to_owned(),
+        "cursor=one&cursor=two&".to_owned(),
+        format!("cursor={}&", "x".repeat(1025)),
+        format!("cursor={}&", "x".repeat(browsing::MAX_SEARCH_TARGET_BYTES)),
+    ] {
+        let invalid = SCOPED_PARTIAL.replace("cursor=opaque1&", &cursor);
+        let html = format!("{card}{}", search_marker(&invalid, ""));
+        let page = reddit_html::parse(response_at(SCOPED_SEARCH, &html)).unwrap();
+        assert_eq!(page.threads.len(), 1);
+        assert!(page.more_url.is_none(), "advertised an invalid cursor");
+        let mixed = format!("{}{html}", search_marker(&next, ""));
+        let page = reddit_html::parse(response_at(SCOPED_SEARCH, &mixed)).unwrap();
+        assert_eq!(page.more_url.as_deref(), Some(next.as_str()));
+        for html in [html, mixed] {
+            let error = err_of(reddit_html::parse_search_partial(
+                response(SCOPED_PARTIAL, &html), SCOPED_SEARCH,
+            ));
+            assert!(error.contains("invalid next continuation"), "{error}");
+        }
     }
 }
 
@@ -943,13 +975,15 @@ fn community_search_fragment_keeps_only_its_community_and_can_end_paging() {
     assert_eq!(page.more_url.as_deref(), Some(SCOPED_PARTIAL));
 
     let html = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}{}",
         search_preview_result("external", "rust")
             .replace("href=\"/r/", "href=\"https://example.com/r/"),
         search_preview_result("outside", "golang"),
         good,
         search_marker(GLOBAL_PARTIAL, ""),
         search_marker(&SCOPED_PARTIAL.replace("t=week", "t=month"), ""),
+        search_marker(&SCOPED_PARTIAL.replace("/r/rust/", "/r/go/").replace("opaque1", "bad%"), ""),
+        search_marker(&SCOPED_PARTIAL.replace("t=week", "t=month").replace("opaque1", ""), ""),
     );
     let page = reddit_html::parse_search_partial(response(SCOPED_PARTIAL, &html), SCOPED_SEARCH)
         .unwrap();

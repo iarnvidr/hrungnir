@@ -113,10 +113,19 @@ pub(crate) struct SearchPageResponse {
 
 pub(crate) struct FirstSearchPage {
     pub(crate) ids: Vec<String>,
+    primary_ids: Vec<String>,
     next: Option<SearchRequest>,
 }
 
 impl FirstSearchPage {
+    fn new(ids: Vec<String>, next: Option<SearchRequest>) -> Self {
+        Self {
+            primary_ids: ids.clone(),
+            ids,
+            next,
+        }
+    }
+
     pub(crate) fn append_discovery(&mut self, discovery: Self) {
         // Only the primary search owns pagination, even if it has no marker.
         for id in discovery.ids {
@@ -149,15 +158,26 @@ impl SearchPages {
         self.0.retain(|_, entry| entry.scope != scope);
     }
 
-    fn issue(
+    fn issue<'a>(
         &mut self,
         scope: &str,
         first: FirstSearchPage,
+        delivered: impl IntoIterator<Item = &'a str>,
         now: Instant,
     ) -> Result<Option<SearchPageState>, String> {
         let Some(request) = first.next else {
             return Ok(None);
         };
+        // Discovery imports, retention, or cache pressure can remove primary
+        // rows before snapshot assembly. The next fragment would skip them.
+        let delivered: BTreeSet<_> = delivered.into_iter().collect();
+        if !first
+            .primary_ids
+            .iter()
+            .all(|id| delivered.contains(id.as_str()))
+        {
+            return Ok(None);
+        }
         if canonical_scope(&request.parent)? != scope {
             return Err("First search page did not match the requested scope".into());
         }
@@ -179,7 +199,7 @@ impl SearchPages {
             SearchCursor {
                 scope: scope.to_owned(),
                 request,
-                seen: first.ids.iter().map(|id| seen_id(id)).collect(),
+                seen: delivered.into_iter().map(seen_id).collect(),
                 consumed: BTreeSet::new(),
                 expires: now + TOKEN_TTL,
             },
@@ -297,14 +317,26 @@ impl SearchCapture {
 }
 
 impl Progress {
-    pub(super) fn set_first_search_target(&mut self, actual: &Url, route: Option<&str>) {
-        self.search_first = route.and_then(|route| {
-            let requested = self.page_scope.parse().ok()?;
-            if canonical_scope(actual).ok()? != canonical_scope(&requested).ok()? {
-                return None;
-            }
-            SearchRequest::from_marker(actual, route)
-        });
+    pub(super) fn commit_page_in_scope(
+        &mut self,
+        actual: &Url,
+        route: Option<&str>,
+        commit: impl FnOnce() -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        // Navigation updates `url` for transport matching; it must not
+        // redefine the initial search. `actual` is the parsed capture URL,
+        // with Reddit's challenge fields already removed by the parser.
+        let requested: Url = self.page_scope.parse().map_err(|_| "Invalid acquisition scope")?;
+        if !reddit_offline::browsing::search_path(requested.path()) {
+            return commit();
+        }
+        let scope = canonical_scope(&requested)?;
+        if canonical_scope(actual).as_deref() != Ok(scope.as_str()) {
+            return Err("First search page did not match the requested scope".into());
+        }
+        let count = commit()?;
+        self.search_first = route.and_then(|route| SearchRequest::from_marker(actual, route));
+        Ok(count)
     }
 
     pub(super) fn search_fragment_navigation(&mut self, url: &Url) -> Option<bool> {
@@ -385,13 +417,24 @@ impl Browser {
     pub(crate) async fn search(self: &Arc<Self>, url: String) -> Result<FirstSearchPage, String> {
         self.acquire(url, false).await?;
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(FirstSearchPage { ids: progress.ids.clone(), next: progress.search_first.take() })
+        let ids = progress.ids.clone();
+        Ok(FirstSearchPage::new(ids, progress.search_first.take()))
     }
 
-    pub(crate) fn first_search_page_state(&self, url: &str, first: FirstSearchPage) -> Option<SearchPageState> {
+    pub(crate) fn first_search_page_state(
+        &self,
+        url: &str,
+        first: FirstSearchPage,
+        posts: &[Thread],
+    ) -> Option<SearchPageState> {
         let state = (|| {
             let scope = canonical_scope(&url.parse().map_err(|_| "Invalid search URL")?)?;
-            self.search_pages.lock().unwrap_or_else(|e| e.into_inner()).issue(&scope, first, Instant::now())
+            self.search_pages.lock().unwrap_or_else(|e| e.into_inner()).issue(
+                &scope,
+                first,
+                posts.iter().map(|post| post.id.as_str()),
+                Instant::now(),
+            )
         })();
         match state {
             Ok(page) => page,

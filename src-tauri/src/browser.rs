@@ -525,7 +525,9 @@ impl Browser {
             return Err("Expired acquisition request".into());
         }
         let started = Instant::now();
-        let count = self.store.capture_page(json).map_err(|e| e.to_string())?;
+        let count = progress.commit_page_in_scope(&actual, more_url.as_deref(), || {
+            self.store.capture_page(json).map_err(|e| e.to_string())
+        })?;
         self.record_detail("cache_commit", "complete", started.elapsed().as_millis() as u64,None,serde_json::json!({"generation":generation,"posts":page.threads.len(),"comments":page.threads.iter().map(|t|t.comments.len()).sum::<usize>()}));
         eprintln!(
             "source observation: layout={}, posts={}, classic_preference_present={}",
@@ -547,9 +549,7 @@ impl Browser {
             return Ok(count);
         }
         let searching = reddit_offline::browsing::search_path(actual.path());
-        if searching {
-            progress.set_first_search_target(&actual, more_url.as_deref());
-        } else {
+        if !searching {
             progress.more_url = more_url;
         }
         // Initial listings return their server-rendered first chunk and cursor.

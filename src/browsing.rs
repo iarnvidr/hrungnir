@@ -221,12 +221,10 @@ pub fn search_partial_path(path: &str, query: Option<&str>) -> bool {
         && fields.get("t").is_some_and(|value| matches!(value.as_str(), "hour" | "day" | "week" | "month" | "year" | "all"))
 }
 
-/// Check that a continuation is for the same search and community scope.
-pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
-    if !reddit_url(continuation.as_str())
-        || !search_partial_path(continuation.path(), continuation.query())
-        || validate_search_url(scope).is_err()
-    {
+/// Recognize a search loader by its scope fields, independently of whether
+/// its cursor or other fields make it a usable continuation.
+pub(crate) fn search_partial_scope_matches(scope: &Url, continuation: &Url) -> bool {
+    if !reddit_url(continuation.as_str()) || validate_search_url(scope).is_err() {
         return false;
     }
     let scope_parts: Vec<_> = scope.path().trim_matches('/').split('/').collect();
@@ -238,19 +236,37 @@ pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
     if continuation.path().trim_end_matches('/') != expected_path.trim_end_matches('/') {
         return false;
     }
-    let fields: std::collections::HashMap<_, _> = continuation.query_pairs().collect();
     let requested: std::collections::HashMap<_, _> = scope.query_pairs().collect();
-    ["q", "sort", "t"].into_iter().all(|key| {
-        let default = match key {
-            "sort" => "relevance",
-            "t" => "all",
-            _ => "",
+    let expected = [
+        requested.get("q").map_or("", |value| value.as_ref()),
+        requested.get("sort").map_or("relevance", |value| value.as_ref()),
+        requested.get("t").map_or("all", |value| value.as_ref()),
+    ];
+    let mut matched = [false; 3];
+    for field in continuation.query().unwrap_or_default().split('&') {
+        let Some((key, value)) = url::form_urlencoded::parse(field.as_bytes()).next() else {
+            continue;
         };
-        let expected: &str = requested.get(key).map(|value| value.as_ref()).unwrap_or(default);
-        fields
-            .get(key)
-            .is_some_and(|value| value.as_ref() == expected)
-    })
+        let index = match key.as_ref() {
+            "q" => 0,
+            "sort" => 1,
+            "t" => 2,
+            _ => continue,
+        };
+        // Validate identity fields individually: a bad cursor escape must not
+        // hide a matching scope, nor can a lossy decode prove scope equality.
+        if matched[index] || !strict_search_query(field) || value.as_ref() != expected[index] {
+            return false;
+        }
+        matched[index] = true;
+    }
+    matched.into_iter().all(|field| field)
+}
+
+/// Check that a valid continuation is for the same search and community scope.
+pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
+    search_partial_path(continuation.path(), continuation.query())
+        && search_partial_scope_matches(scope, continuation)
 }
 
 pub fn public_content_path(path: &str) -> bool {
