@@ -475,12 +475,63 @@ fn native_detail_rejects_matching_capture_after_success_before_teardown() {
         captured: true,
         ..Progress::default()
     };
-    assert!(progress.accepts_native_page(&capture));
+    assert!(progress.accepts_native_page(&capture, false));
     assert!(progress.complete_acquisition_if_ready(Instant::now()));
     assert_eq!(progress.generation, capture.generation());
     assert_eq!(progress.url, capture.page().url);
     assert!(progress.error.is_none());
-    assert!(!progress.accepts_native_page(&capture));
+    assert!(!progress.accepts_native_page(&capture, false));
+}
+
+#[test]
+fn native_listing_fragment_cannot_replace_detail_before_terminal_success() {
+    let fixture = Fixture::new();
+    let progress = Mutex::new(Progress {
+        generation: GENERATION,
+        url: DETAIL.into(),
+        page_scope: DETAIL.into(),
+        ..Progress::default()
+    });
+    let mut progress = progress.lock().unwrap();
+    let detail = reddit_offline::reddit_html::parse_native(captured(DETAIL, DETAIL_HTML)).unwrap();
+    assert!(reddit_offline::browsing::comments_ready(&detail.page().threads[0]));
+    progress.commit_native_page(&fixture.store, detail, false).unwrap();
+    progress.captured = true;
+    let before = fixture.cached();
+    let request = fixture.request(POST, FOCUS).unwrap();
+
+    let fragment = reddit_offline::reddit_html::parse_native_listing_partial(
+        captured(
+            "https://www.reddit.com/svc/shreddit/community-more-posts/hot?name=soccer&after=t3_a0",
+            r#"<shreddit-post id="t3_a1" post-title="Listing summary" permalink="/r/soccer/comments/a1/cached_slug/"></shreddit-post>"#,
+        ),
+        &progress.url,
+        26,
+    )
+    .unwrap();
+    assert_eq!(fragment.page().url, progress.url);
+    assert_eq!(fragment.page().threads[0].id, POST);
+    assert!(fragment.page().threads[0].comments.is_empty());
+    // The existing gate would allow this write while terminal success is pending.
+    assert!(progress.accepts_native_page(&fragment, false));
+    progress.page_scope = "https://www.reddit.com/r/soccer/hot/".into();
+    assert!(!progress.accepts_native_page(&fragment, true)); // Listing redirected to detail.
+    progress.page_scope = DETAIL.into();
+    assert_eq!(
+        progress.commit_native_page(&fixture.store, fragment, true).unwrap_err(),
+        "Expired acquisition request"
+    );
+    assert_eq!(fixture.cached(), before);
+    assert_eq!(fixture.request(POST, FOCUS).unwrap().url(), TARGET);
+    assert!(progress.complete_acquisition_if_ready(Instant::now()));
+    drop(progress);
+
+    // The pre-rejection ticket still names the very same observation revision.
+    let delta = request
+        .parse_capture(captured(TARGET, &format!("{MARKER}{CHILD}")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.commit(&fixture.store, delta).unwrap().added, 1);
 }
 
 #[test]
@@ -500,16 +551,20 @@ fn native_listing_continuation_is_accepted_until_terminal_success() {
         let mut progress = Progress {
             generation: GENERATION,
             url: listing.into(),
+            page_scope: listing.into(),
             captured: true,
             requested_cursor: Some(cursor.into()),
             more_until: Some(until),
             ..Progress::default()
         };
         assert!(!progress.complete_acquisition_if_ready(now));
-        assert!(progress.accepts_native_page(&capture));
+        assert!(progress.accepts_native_page(&capture, true));
+        progress.page_scope = DETAIL.into(); // A detail acquisition redirected to a listing.
+        assert!(!progress.accepts_native_page(&capture, true));
+        progress.page_scope = listing.into();
         progress.more_until = more_until;
         assert!(progress.complete_acquisition_if_ready(completed_at));
-        assert!(!progress.accepts_native_page(&capture));
+        assert!(!progress.accepts_native_page(&capture, true));
     }
 }
 
@@ -518,30 +573,30 @@ fn native_detail_must_pass_current_url_generation_mode_and_error_checks_before_c
     let fixture = Fixture::new();
     let capture = reddit_offline::reddit_html::parse_native(captured(DETAIL, DETAIL_HTML)).unwrap();
     let mut progress = Progress { generation: GENERATION, url: DETAIL.into(), ..Progress::default() };
-    assert!(progress.accepts_native_page(&capture));
+    assert!(progress.accepts_native_page(&capture, false));
     // Teardown has not retired the generation or cleared the matching URL yet.
     assert_eq!(progress.mark_acquisition_timeout(), ACQUISITION_TIMEOUT);
     assert_eq!(progress.error.as_deref(), Some(ACQUISITION_TIMEOUT));
     assert_eq!(progress.generation, capture.generation());
     assert_eq!(progress.url, capture.page().url);
-    assert!(!progress.accepts_native_page(&capture));
+    assert!(!progress.accepts_native_page(&capture, false));
     progress.error = None;
     progress.generation += 1;
-    assert!(!progress.accepts_native_page(&capture));
+    assert!(!progress.accepts_native_page(&capture, false));
     progress.generation = GENERATION;
     progress.url = DETAIL.replace("cached_slug", "redirected");
-    assert!(!progress.accepts_native_page(&capture));
+    assert!(!progress.accepts_native_page(&capture, false));
     progress.url.clear();
-    assert!(!progress.accepts_native_page(&capture));
+    assert!(!progress.accepts_native_page(&capture, false));
     progress = fixture.progress();
     progress.url = DETAIL.into();
-    assert!(!progress.accepts_native_page(&capture));
+    assert!(!progress.accepts_native_page(&capture, false));
     progress.focused = None;
     let parent = "https://www.reddit.com/search/?q=rust".parse().unwrap();
     let request = SearchRequest::from_marker(
         &parent, "/svc/shreddit/search/?q=rust&sort=relevance&t=all&cursor=next",
     ).unwrap();
     progress.search_fragment = Some(SearchCapture::new(request));
-    assert!(!progress.accepts_native_page(&capture));
+    assert!(!progress.accepts_native_page(&capture, false));
     assert_eq!(fixture.cached(), fixture.original);
 }

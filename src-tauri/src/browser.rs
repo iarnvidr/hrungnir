@@ -56,6 +56,16 @@ fn normalize_listing_scope(input: &str) -> Result<String, String> {
     listing_url(parts[1], sort, &period).map_err(|error| error.to_string())
 }
 
+fn has_listing_page_path(url: &str) -> bool {
+    tauri::Url::parse(url).is_ok_and(|url| {
+        let parts: Vec<_> = url.path().trim_matches('/').splitn(4, '/').collect();
+        matches!(
+            parts.as_slice(),
+            ["r", _] | ["r", _, "hot" | "new" | "top" | "rising"]
+        )
+    })
+}
+
 fn cursor_matches_scope(scope: &str, cursor: &str) -> bool {
     let (Ok(scope), Ok(cursor)) = (tauri::Url::parse(scope), tauri::Url::parse(cursor)) else {
         return false;
@@ -195,13 +205,30 @@ impl Progress {
         self.generation == generation && !self.url.is_empty()
     }
 
-    fn accepts_native_page(&self, capture: &NativePage) -> bool {
+    fn accepts_native_page(&self, capture: &NativePage, partial: bool) -> bool {
         self.accepts_capture(capture.generation())
             && !self.native_capture_closed
             && self.error.is_none()
             && self.focused.is_none()
             && self.search_fragment.is_none()
             && self.url == capture.page().url
+            // The parser attributes a listing fragment to the active URL.
+            // Require both the requested and current pages to be listings.
+            && (!partial
+                || (has_listing_page_path(&self.page_scope) && has_listing_page_path(&self.url)))
+    }
+
+    // Called with the progress lock held through the cache write.
+    fn commit_native_page(
+        &self,
+        store: &DesktopStore,
+        capture: NativePage,
+        partial: bool,
+    ) -> Result<usize, String> {
+        if !self.accepts_native_page(&capture, partial) {
+            return Err("Expired acquisition request".into());
+        }
+        store.capture_native_page(capture).map_err(|e| e.to_string())
     }
 
     fn complete_acquisition_if_ready(&mut self, now: Instant) -> bool {
@@ -540,9 +567,6 @@ impl Browser {
             return Err("Capture URL mismatch".into());
         }
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if !progress.accepts_native_page(&capture) {
-            return Err("Expired acquisition request".into());
-        }
         let started = Instant::now();
         let current = actual
             .path()
@@ -561,7 +585,7 @@ impl Browser {
         let layout = page.layout.clone();
         let layout_preference = page.layout_preference;
         let more_url = page.more_url.clone();
-        let count = self.store.capture_native_page(capture).map_err(|e| e.to_string())?;
+        let count = progress.commit_native_page(&self.store, capture, partial)?;
         self.record_detail("cache_commit", "complete", started.elapsed().as_millis() as u64,None,serde_json::json!({"generation":generation,"posts":ids.len(),"comments":comments}));
         eprintln!(
             "source observation: layout={}, posts={}, classic_preference_present={}",
