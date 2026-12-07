@@ -22,7 +22,7 @@
   const listeners = new Map();
   const updates = { available: null, failCheck: false, failInstall: false };
   const search = {
-    rows: threads, hits: [], error: false, comments: null,
+    rows: threads, hits: [], error: false, comments: null, searchPage: null, searchPageCalls: [], holdSearchPage: false, releaseSearchPage: null, completedSearchPages: 0,
     failCommunity: null, failAllRedirect: false, holdCommunityFor: null, completedCommunities: [],
     cacheError: false, holdCache: false, completedCacheQueries: [],
       enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, pageCalls: [], repeatCursor: false, pageThreads: [],
@@ -81,7 +81,14 @@
       if (command === 'search_reddit') {
         if (search.hold) await new Promise(resolve => { search.release = resolve; });
         if (search.error) throw new Error('Search source unavailable');
-        return snap(args.subreddit ? search.rows.filter(thread => thread.subreddit === args.subreddit) : search.rows);
+        const snapshot = snap(args.subreddit ? search.rows.filter(thread => thread.subreddit === args.subreddit) : search.rows);
+        return search.searchPage ? { ...snapshot, search_page: search.searchPage } : snapshot;
+      }
+      if (command === 'fetch_search_page') {
+        search.searchPageCalls.push({ ...args });
+        if (search.holdSearchPage) await new Promise(resolve => { search.releaseSearchPage = resolve; });
+        search.completedSearchPages++;
+        return { posts: structuredClone(search.pageRows || []), search_page: { cursor: null, exhausted: true } };
       }
       if (command === 'search_cache') {
         const rows = structuredClone(search.hits);
