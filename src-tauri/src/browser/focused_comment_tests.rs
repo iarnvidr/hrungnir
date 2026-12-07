@@ -467,6 +467,53 @@ fn merge_rechecks_eligibility_and_ancestry_after_acquisition() {
 }
 
 #[test]
+fn native_detail_rejects_matching_capture_after_success_before_teardown() {
+    let capture = reddit_offline::reddit_html::parse_native(captured(DETAIL, DETAIL_HTML)).unwrap();
+    let mut progress = Progress {
+        generation: GENERATION,
+        url: DETAIL.into(),
+        captured: true,
+        ..Progress::default()
+    };
+    assert!(progress.accepts_native_page(&capture));
+    assert!(progress.complete_acquisition_if_ready(Instant::now()));
+    assert_eq!(progress.generation, capture.generation());
+    assert_eq!(progress.url, capture.page().url);
+    assert!(progress.error.is_none());
+    assert!(!progress.accepts_native_page(&capture));
+}
+
+#[test]
+fn native_listing_continuation_is_accepted_until_terminal_success() {
+    let listing = "https://www.reddit.com/r/soccer/hot/";
+    let cursor = "/svc/shreddit/community-more-posts/hot?name=soccer&after=t3_a0";
+    let capture = reddit_offline::reddit_html::parse_native_listing_partial(
+        captured(&format!("https://www.reddit.com{cursor}"), DETAIL_HTML),
+        listing,
+        26,
+    )
+    .unwrap();
+    let now = Instant::now();
+    let until = now + Duration::from_secs(6);
+    // A continuation can finish by clearing the wait or letting it expire.
+    for (more_until, completed_at) in [(None, now), (Some(until), until)] {
+        let mut progress = Progress {
+            generation: GENERATION,
+            url: listing.into(),
+            captured: true,
+            requested_cursor: Some(cursor.into()),
+            more_until: Some(until),
+            ..Progress::default()
+        };
+        assert!(!progress.complete_acquisition_if_ready(now));
+        assert!(progress.accepts_native_page(&capture));
+        progress.more_until = more_until;
+        assert!(progress.complete_acquisition_if_ready(completed_at));
+        assert!(!progress.accepts_native_page(&capture));
+    }
+}
+
+#[test]
 fn native_detail_must_pass_current_url_generation_mode_and_error_checks_before_commit() {
     let fixture = Fixture::new();
     let capture = reddit_offline::reddit_html::parse_native(captured(DETAIL, DETAIL_HTML)).unwrap();

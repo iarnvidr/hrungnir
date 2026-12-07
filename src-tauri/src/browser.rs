@@ -148,6 +148,7 @@ struct Progress {
     error: Option<String>,
     rejected_path: Option<String>,
     captured: bool,
+    native_capture_closed: bool,
     ids: Vec<String>,
     layout: Option<String>,
     preference_present: bool,
@@ -196,10 +197,25 @@ impl Progress {
 
     fn accepts_native_page(&self, capture: &NativePage) -> bool {
         self.accepts_capture(capture.generation())
+            && !self.native_capture_closed
             && self.error.is_none()
             && self.focused.is_none()
             && self.search_fragment.is_none()
             && self.url == capture.page().url
+    }
+
+    fn complete_acquisition_if_ready(&mut self, now: Instant) -> bool {
+        if !self.captured
+            || self.error.is_some()
+            || self.more_until.is_some_and(|until| now < until)
+        {
+            return false;
+        }
+        if self.focused.is_none() && self.search_fragment.is_none() {
+            // Close native cache writes under the commit lock, before teardown.
+            self.native_capture_closed = true;
+        }
+        true
     }
 
     fn mark_acquisition_timeout(&mut self) -> String {
@@ -1025,12 +1041,12 @@ impl Browser {
                 }
                 // A response is published only after the complete body has
                 // been parsed. There is no DOM settling interval to wait for.
-                if progress.captured {
-                    // Only a pending listing continuation needs an extra wait.
-                    match progress.more_until {
-                        Some(until) if Instant::now() < until => deadline = deadline.min(until),
-                        _ => break Ok(()),
-                    }
+                if progress.complete_acquisition_if_ready(Instant::now()) {
+                    break Ok(());
+                }
+                // Only a pending listing continuation needs an extra wait.
+                if let Some(until) = progress.more_until.filter(|_| progress.captured) {
+                    deadline = deadline.min(until);
                 }
             }
             if tokio::time::timeout_at(
