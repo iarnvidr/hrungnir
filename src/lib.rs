@@ -394,7 +394,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Prepare a listing batch under the same write lock that will apply it.
+    /// Prepare a capture batch under the same write lock that will apply it.
     fn import_batch_immediate(
         &mut self,
         budget: u64,
