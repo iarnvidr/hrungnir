@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,7 +22,14 @@ def main() -> None:
             log = args.verify.with_name("runner.log")
             if log.is_file():
                 # Print a bounded tail in CI even when artifact storage is unreachable.
-                print(log.read_text(errors="replace")[-12000:], file=sys.stderr, flush=True)
+                tail = log.read_text(errors="replace")[-12000:]
+                # GitHub's check-run annotations API is accessible even when log
+                # archives are not. Escape workflow-command control characters.
+                if os.environ.get("GITHUB_ACTIONS") == "true":
+                    message = tail[-3500:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                    print(f"::error title=Reader interaction regression::{message}", flush=True)
+                else:
+                    print(tail, file=sys.stderr, flush=True)
             raise SystemExit(f"Reader interaction checks failed (exit {code}); inspect the reader UX artifact.")
         print("Reader interaction checks passed.")
         return

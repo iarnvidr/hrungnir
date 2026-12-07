@@ -35,6 +35,7 @@ async (page) => {
   });
   await page.evaluate(() => document.querySelector('[data-testid="focused-replies-t1_parent"]').click());
   await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_nested"]'));
+  assert(await page.locator('[data-comment-id="t1_nested"].depth-2').count() === 1, 'appended grandchild did not match its mounted depth');
   assert((await page.locator('.comments-header').innerText()).includes('3 downloaded'), 'downloaded reply count was not updated');
   assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Load replies', 'reply action label changed');
   assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
@@ -86,9 +87,11 @@ async (page) => {
     const search = window.__ux.search;
     search.holdCommentPage = false;
     search.commentPage.added = 0;
+    search.commentPage.thread.comments.push({id:'t1_sibling', parent_id:'t3_article', body:'Another previously persisted branch'});
   });
   await page.locator('[data-testid="focused-replies-t1_parent"]').click();
   await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_stale"]'));
   assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false', 'cached reply replay expanded the comment');
+  assert(await page.locator('.comment-list > [data-comment-id="t1_sibling"]').count() === 1, 'persisted sibling branch was not reconciled');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero']};
 }
