@@ -79,6 +79,35 @@ async (page) => {
   assert(await page.locator('#library-panel').isVisible(), 'held restart navigated away from Library');
   await page.locator('#tab-browse').click();
   assert((await page.locator('#listing-load-more').innerText()) === 'Restart search', 'held restart replaced the initiating Browse view');
+  // An existing post tab starts a newer Reader operation before leaving Browse.
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status').textContent === 'Ready');
+  await page.locator('#tab-browse').click();
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.release = null;
+    search.hold = true;
+    window.__ux.posts.delete('t3_article');
+  });
+  await page.locator('#listing-load-more').click();
+  await page.waitForFunction(() => typeof window.__ux.search.release === 'function');
+  await page.locator('.post-tab-open').first().click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.hold = false;
+    search.release();
+    window.__ux.releasePost('t3_article');
+  });
+  await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden && document.querySelector('#connection-status').textContent === 'Ready');
+  await page.locator('#tab-browse').click();
+  await page.evaluate(() => { window.__ux.search.searchPage = null; });
+  await page.locator('#listing-load-more').focus();
+  await page.locator('#listing-load-more').click();
+  await page.waitForFunction(() => document.querySelector('#listing-pagination').hidden);
+  assert(await page.evaluate(() => document.activeElement?.id === 'current-subreddit'), 'restart without pagination did not focus the results heading');
   await page.evaluate(() => { window.__ux.search.hits = [{id:'t3_local',title:'Downloaded result',subreddit:'space',snippet:'offline'}]; });
   await page.locator('#cache-search-input').fill('offline-only');
   await page.locator('#search-scope').selectOption('cache');

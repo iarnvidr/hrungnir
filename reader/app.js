@@ -1864,11 +1864,7 @@
     actions.append(collapse);
     const focusedIds = focusedCommentIdsByThread.get(thread.id);
     if (!flat && invoke && Array.isArray(focusedIds) && focusedIds.includes(comment.id)) {
-      const reply = element('button', '', 'Load replies');
-      reply.type = 'button';
-      reply.dataset.testid = `focused-replies-${comment.id}`;
-      reply.addEventListener('click', () => void fetchFocusedReplies(thread.id, comment.id));
-      actions.append(reply);
+      actions.append(focusedReplyButton(thread.id, comment.id));
     }
     if (!flat) {
       const parentButton = element('button', '', 'parent');
@@ -1906,6 +1902,32 @@
       if (event.target === section) focusAnchor(thread.id, comment.id, section);
     });
     return section;
+  }
+
+  function focusedReplyButton(postId, commentId) {
+    const reply = element('button', '', 'Load replies');
+    reply.type = 'button';
+    reply.dataset.testid = `focused-replies-${commentId}`;
+    reply.addEventListener('click', () => void fetchFocusedReplies(postId, commentId));
+    return reply;
+  }
+
+  function reconcileFocusedReplyButtons(id, eligible) {
+    if (activeId !== id) return;
+    const discussion = ui.view.querySelector('#discussion-comments');
+    for (const comment of discussion?.querySelectorAll('[data-comment-id]') || []) {
+      const commentId = comment.dataset.commentId;
+      const actions = comment.querySelector(':scope > .comment-card > .comment-content > .comment-actions');
+      if (!actions) continue;
+      const reply = actions.querySelector(`[data-testid="focused-replies-${CSS.escape(commentId)}"]`);
+      if (eligible.includes(commentId)) {
+        if (!reply) actions.insertBefore(focusedReplyButton(id, commentId), actions.querySelector(`[data-testid="parent-${CSS.escape(commentId)}"]`));
+      } else if (reply) {
+        if (document.activeElement === reply) comment.focus({ preventScroll: true });
+        if (reply.nextElementSibling?.dataset.testid === `focused-replies-status-${commentId}`) reply.nextElementSibling.remove();
+        reply.remove();
+      }
+    }
   }
 
   async function fetchFocusedReplies(postId, commentId) {
@@ -2440,6 +2462,11 @@
       // Keep the discussion object shared with the mounted reader while adopting
       // media metadata from a response whose source revision was checked.
       const current = threadCache.get(id);
+      if (mediaSourceKey(current) !== mediaSourceKey(thread)) {
+        const eligible = Array.isArray(focusedIds) ? focusedIds.filter((commentId) => typeof commentId === 'string') : [];
+        focusedCommentIdsByThread.set(id, eligible);
+        reconcileFocusedReplyButtons(id, eligible);
+      }
       for (const key of ['source', 'permalink', 'link_url', 'media_urls']) current[key] = thread[key];
       thread = current;
     }
@@ -3277,12 +3304,14 @@
         rememberSnapshotThreads(result);
         redditSearch = { query: normalizedQuery, subreddit, sort: validSort, period: validPeriod, smart, threads: result.threads.slice(), search_page: normalizeSearchPage(result.search_page), searchPageError: '' };
       }
+      const focusResults = restartVisit !== undefined && document.activeElement === ui.listingLoadMore && !redditSearch.search_page;
       pendingId = null;
       operation.restartVisit = undefined;
       setTab('browse');
       updateSortNotice();
       refreshDiagnostics(snapshot);
       renderList();
+      if (focusResults) $('#current-subreddit').focus({ preventScroll: true });
       renderPostTabs();
       if (!cached) requestLinkPreviews(result.threads);
       const elapsed = performance.now() - startedAt;
@@ -3426,7 +3455,7 @@
     activeRedditSearchOperation = null;
     if (!operation) return;
     const ownedCurrentStatus = operation.transition === operationSequence;
-    operationSequence++;
+    if (ownedCurrentStatus) operationSequence++;
     stopOperationProgress(operation.transition);
     ui.cacheSearchSubmit.disabled = false;
     ui.postSort.disabled = false;
