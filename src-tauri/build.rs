@@ -12,6 +12,7 @@ fn main() {
             "prune_cache",
             "fetch_subreddit",
             "search_reddit",
+            "fetch_search_page",
             "open_web_link",
             "fetch_link_article",
             "fetch_link_previews",

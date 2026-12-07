@@ -181,6 +181,9 @@ pub fn validate_search_url(url: &Url) -> Result<()> {
     Ok(())
 }
 
+/// Bound the raw and parsed absolute URL of a search continuation.
+pub const MAX_SEARCH_TARGET_BYTES: usize = 4096;
+
 /// Validate Reddit's bounded search continuation query grammar.
 pub fn search_partial_path(path: &str, query: Option<&str>) -> bool {
     let Some(path) = path.strip_prefix('/') else {
@@ -421,7 +424,7 @@ pub struct PageCapture {
     pub layout: Option<String>,
     #[serde(default)]
     pub layout_preference: Option<bool>,
-    /// Set by the parser for a listing that continues in a follow-up response:
+    /// Set by the parser for a listing or search with a follow-up response:
     /// the path and query of that read-only request. Never part of the stored
     /// or exchanged capture.
     #[serde(skip)]

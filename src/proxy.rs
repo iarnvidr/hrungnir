@@ -15,9 +15,7 @@ use tokio::{
 #[derive(Clone)]
 pub struct BrowserProxy {
     pub address: SocketAddr,
-    online: watch::Sender<bool>,
-    cancellation: watch::Sender<u64>,
-    generation: Arc<AtomicU64>,
+    acquisition: watch::Sender<Acquisition>,
     connects: Arc<AtomicU64>,
     tunnels: Arc<AtomicU64>,
     blocked: Arc<AtomicU64>,
@@ -27,6 +25,13 @@ pub struct BrowserProxy {
         Arc<Mutex<Option<tokio::sync::mpsc::Receiver<crate::response_capture::CapturedResponse>>>>,
     failures:
         Arc<Mutex<Option<tokio::sync::mpsc::Receiver<crate::response_capture::CaptureFailure>>>>,
+}
+
+#[derive(Clone)]
+struct Acquisition {
+    generation: u64,
+    online: bool,
+    search_target: Option<Arc<str>>,
 }
 
 #[derive(Serialize)]
@@ -68,8 +73,11 @@ impl BrowserProxy {
 
     async fn start_inner(ca: Option<Arc<crate::ca::Ca>>) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let (online, _) = watch::channel(true);
-        let (cancellation, _) = watch::channel(0);
+        let (acquisition, _) = watch::channel(Acquisition {
+            generation: 0,
+            online: true,
+            search_target: None,
+        });
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         let (failure_sender, failure_receiver) = tokio::sync::mpsc::channel(8);
         let forwarder = if ca.is_some() {
@@ -82,9 +90,7 @@ impl BrowserProxy {
         };
         let proxy = Self {
             address: listener.local_addr()?,
-            online,
-            cancellation,
-            generation: Arc::default(),
+            acquisition,
             connects: Arc::default(),
             tunnels: Arc::default(),
             blocked: Arc::default(),
@@ -97,12 +103,14 @@ impl BrowserProxy {
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let state = state.clone();
-                let mut cancellation = state.cancellation.subscribe();
-                let epoch = *cancellation.borrow();
+                let mut acquisition = state.acquisition.subscribe();
+                let accepted = (*acquisition.borrow()).clone();
+                let generation = accepted.generation;
                 tokio::spawn(async move {
                     tokio::select! {
-                        _ = state.handle(socket, epoch) => {},
-                        _ = cancellation.wait_for(|current| *current != epoch) => {},
+                        biased;
+                        _ = acquisition.wait_for(|current| current.generation != generation) => {},
+                        _ = state.handle(socket, accepted) => {},
                     }
                 });
             }
@@ -111,15 +119,33 @@ impl BrowserProxy {
     }
 
     pub fn set_online(&self, online: bool) {
-        self.online.send_replace(online);
-        if !online {
-            self.begin_acquisition();
-        }
+        self.acquisition.send_modify(|current| {
+            current.online = online;
+            if !online {
+                current.generation += 1;
+                current.search_target = None;
+            }
+        });
     }
 
     pub fn begin_acquisition(&self) -> u64 {
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.cancellation.send_replace(generation);
+        self.begin_epoch(None)
+    }
+
+    /// Open forwarding for exactly one parser-owned search fragment route.
+    pub fn begin_search_acquisition(&self, target: &str) -> u64 {
+        self.begin_epoch(Some(Arc::from(target)))
+    }
+
+    fn begin_epoch(&self, search_target: Option<Arc<str>>) -> u64 {
+        let mut generation = 0;
+        self.acquisition.send_modify(|current| {
+            // Publish the forwarding policy and generation as one transition.
+            current.generation += 1;
+            current.online = true;
+            current.search_target = search_target;
+            generation = current.generation;
+        });
         generation
     }
 
@@ -149,7 +175,7 @@ impl BrowserProxy {
         ProxyStatus {
             port: self.address.port(),
             url: format!("http://{}", self.address),
-            online: *self.online.borrow(),
+            online: self.acquisition.borrow().online,
             connects: self.connects.load(Ordering::Relaxed),
             tunnels: self.tunnels.load(Ordering::Relaxed),
             blocked: self.blocked.load(Ordering::Relaxed),
@@ -162,7 +188,12 @@ impl BrowserProxy {
         }
     }
 
-    async fn handle(&self, mut client: TcpStream, generation: u64) -> std::io::Result<()> {
+    async fn handle(
+        &self,
+        mut client: TcpStream,
+        accepted: Acquisition,
+    ) -> std::io::Result<()> {
+        let Acquisition { generation, online, search_target } = accepted;
         self.connects.fetch_add(1, Ordering::Relaxed);
         let mut head = Vec::new();
         // Read exactly to the end of CONNECT headers, preserving tunneled bytes.
@@ -175,11 +206,15 @@ impl BrowserProxy {
         let mut parts = text.lines().next().unwrap_or_default().split_whitespace();
         let method = parts.next();
         let target = parts.next().unwrap_or_default();
-        let valid = target.strip_suffix(":443").filter(|h| allowed_host(h));
-        if method != Some("CONNECT") || valid.is_none() || !*self.online.borrow() {
+        let valid = target.strip_suffix(":443").filter(|h| {
+            allowed_host(h)
+                && (search_target.is_none()
+                    || (*h == "www.reddit.com" && self.ca.is_some() && self.forwarder.is_some()))
+        });
+        if method != Some("CONNECT") || valid.is_none() || !online {
             crate::diagnostics::event(
                 "proxy.connect_blocked",
-                serde_json::json!({"generation":generation,"reason":if !*self.online.borrow(){"offline"}else{"method_or_host"}}),
+                serde_json::json!({"generation":generation,"reason":if !online{"offline"}else{"method_or_host"}}),
             );
             self.blocked.fetch_add(1, Ordering::Relaxed);
             client
@@ -201,7 +236,7 @@ impl BrowserProxy {
                     .await?;
                 return forwarder
                     .clone()
-                    .serve(client, ca.clone(), generation)
+                    .serve(client, ca.clone(), generation, search_target)
                     .await;
             }
         }

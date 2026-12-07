@@ -7,7 +7,7 @@ use hyper::{
     body::{Body, Frame, Incoming, SizeHint},
     header::HeaderMap,
     service::service_fn,
-    Method, Request, Response, StatusCode,
+    Method, Request, Response, StatusCode, Uri,
 };
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
@@ -120,6 +120,7 @@ impl CaptureForwarder {
         socket: TcpStream,
         ca: Arc<crate::ca::Ca>,
         generation: u64,
+        search_target: Option<Arc<str>>,
     ) -> std::io::Result<()> {
         let acceptor = tokio_rustls::TlsAcceptor::from(ca.server_config("www.reddit.com")?);
         let started = std::time::Instant::now();
@@ -169,7 +170,9 @@ impl CaptureForwarder {
             "proxy.tls_ok",
             serde_json::json!({"generation":generation,"elapsed_ms":started.elapsed().as_millis() as u64}),
         );
-        let service = service_fn(move |request| self.clone().forward(request, generation));
+        let service = service_fn(move |request| {
+            self.clone().forward(request, generation, search_target.clone())
+        });
         hyper::server::conn::http1::Builder::new()
             .serve_connection(TokioIo::new(tls), service)
             .await
@@ -180,38 +183,25 @@ impl CaptureForwarder {
         self: Arc<Self>,
         request: Request<Incoming>,
         generation: u64,
+        search_target: Option<Arc<str>>,
     ) -> Result<Response<ResponseBody>, Infallible> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
         let (mut parts, body) = request.into_parts();
         let path = parts.uri.path();
-        // An acquisition worker has no reason to sign in, post, or fetch private
-        // endpoints. A request's inner authority cannot change its CONNECT host.
-        if !matches!(parts.method, Method::GET | Method::HEAD)
-            || !(crate::browsing::public_content_path(path)
-                || crate::browsing::listing_partial_path(path, parts.uri.query()))
-            || parts
-                .uri
-                .authority()
-                .is_some_and(|a| a.as_str() != "www.reddit.com")
-        {
+        let source_route = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        if !request_allowed(&parts.method, &parts.uri, search_target.as_deref()) {
             return Ok(error_response(
                 StatusCode::FORBIDDEN,
                 "Only public community reads are enabled",
             ));
         }
+        let search_partial = search_target.is_some();
         let started = std::time::Instant::now();
         crate::diagnostics::event(
             "proxy.request",
-            serde_json::json!({"generation":generation,"route":if path.contains("/comments/"){"post"}else{"listing"}}),
+            serde_json::json!({"generation":generation,"route":if search_partial {"search_fragment"} else if path.contains("/comments/"){"post"}else{"listing"}}),
         );
-        let target = format!(
-            "https://www.reddit.com{}",
-            parts
-                .uri
-                .path_and_query()
-                .map(|p| p.as_str())
-                .unwrap_or("/")
-        );
+        let target = format!("https://www.reddit.com{source_route}");
         let capture = parts.method == Method::GET;
         strip_hop_headers(&mut parts.headers);
         parts.headers.insert(
@@ -222,6 +212,12 @@ impl CaptureForwarder {
             hyper::header::ACCEPT_ENCODING,
             hyper::header::HeaderValue::from_static("gzip"),
         );
+        if search_partial {
+            parts.headers.insert(
+                hyper::header::ACCEPT,
+                hyper::header::HeaderValue::from_static("text/vnd.reddit.partial+html, text/html"),
+            );
+        }
         // Force a full response so a browser's 304 cannot leave the structured
         // content store empty after eviction. No credential/header copy is kept.
         parts.headers.remove(hyper::header::IF_NONE_MATCH);
@@ -239,6 +235,12 @@ impl CaptureForwarder {
         {
             Ok(Ok(response)) => response,
             _ => {
+                if search_partial {
+                    self.fail_search_fragment(
+                        generation,
+                        "Reddit search continuation request failed",
+                    );
+                }
                 crate::diagnostics::event(
                     "proxy.upstream_failed",
                     serde_json::json!({"generation":generation,"elapsed_ms":started.elapsed().as_millis() as u64}),
@@ -261,15 +263,30 @@ impl CaptureForwarder {
             "proxy source response: status={}, generation={generation}",
             parts.status.as_u16()
         );
-        let html = parts
+        let content_type = parts
             .headers
             .get(hyper::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
+            .and_then(|v| v.to_str().ok());
+        let html = if search_partial {
+            accepts_search_fragment(parts.status, content_type)
+        } else {
+            content_type.is_some_and(|v| {
                 let v = v.to_ascii_lowercase();
-                // The listing continuation is served as an HTML fragment.
                 v.contains("text/html") || v.contains("text/vnd.reddit.partial+html")
-            });
+            })
+        };
+        if search_partial && !html {
+            // Do not hand WebKit redirects or non-HTML responses for this
+            // exact-target load. Let the caller retry its original cursor.
+            self.fail_search_fragment(
+                generation,
+                "Reddit did not return an HTML search continuation",
+            );
+            return Ok(error_response(
+                StatusCode::BAD_GATEWAY,
+                "Expected an HTML search continuation",
+            ));
+        }
         let encoding = parts
             .headers
             .get(hyper::header::CONTENT_ENCODING)
@@ -278,6 +295,12 @@ impl CaptureForwarder {
             .to_owned();
         strip_hop_headers(&mut parts.headers);
         parts.headers.remove("alt-svc");
+        if search_partial {
+            // Top-level WebKit loads must consume the body (including Reddit's
+            // custom partial MIME), not download it or execute fragment markup.
+            // Classify above using the upstream MIME; tee the original bytes.
+            make_search_fragment_inert(&mut parts.headers);
+        }
         // SQLite is the content cache. A future acquisition must traverse the
         // proxy instead of being satisfied by the worker's HTTP disk cache.
         parts.headers.insert(
@@ -316,6 +339,53 @@ impl CaptureForwarder {
         };
         Ok(Response::from_parts(parts, body))
     }
+
+    fn fail_search_fragment(&self, generation: u64, message: &str) {
+        let _ = self.failures.try_send(CaptureFailure {
+            generation,
+            error: message.into(),
+            retryable: false,
+        });
+    }
+}
+
+fn accepts_search_fragment(status: StatusCode, content_type: Option<&str>) -> bool {
+    status == StatusCode::OK
+        && content_type.is_some_and(|value| {
+            let mime = value.split(';').next().unwrap_or_default().trim();
+            mime.eq_ignore_ascii_case("text/html")
+                || mime.eq_ignore_ascii_case("text/vnd.reddit.partial+html")
+        })
+}
+
+fn make_search_fragment_inert(headers: &mut HeaderMap) {
+    use hyper::header::{HeaderValue, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+
+    headers.remove(CONTENT_DISPOSITION);
+    headers.remove("refresh");
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+}
+
+fn request_allowed(method: &Method, uri: &Uri, search_target: Option<&str>) -> bool {
+    // The request's inner authority cannot change its CONNECT host.
+    if uri.authority().is_some_and(|a| a.as_str() != "www.reddit.com") {
+        return false;
+    }
+    if let Some(target) = search_target {
+        return *method == Method::GET
+            && matches!((uri.scheme_str(), uri.authority()), (None, None) | (Some("https"), Some(_)))
+            && target.len()
+                <= crate::browsing::MAX_SEARCH_TARGET_BYTES - "https://www.reddit.com".len()
+            && uri.path_and_query().is_some_and(|route| route.as_str() == target)
+            && crate::browsing::search_partial_path(uri.path(), uri.query());
+    }
+    matches!(*method, Method::GET | Method::HEAD)
+        && (crate::browsing::public_content_path(uri.path())
+            || crate::browsing::listing_partial_path(uri.path(), uri.query()))
 }
 
 fn error_response(status: StatusCode, message: &'static str) -> Response<ResponseBody> {
@@ -419,6 +489,65 @@ impl Body for TeeBody {
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
+
+    #[test]
+    fn search_epoch_only_allows_the_exact_validated_fragment_get() {
+        let target = "/svc/shreddit/r/rust/search/?q=rust+async&sort=new&t=week&cursor=next";
+        let public = "/r/rust/search/?q=rust+async&restrict_sr=on&sort=new&t=week";
+        let listing = "/svc/shreddit/community-more-posts/new/?name=rust&after=abc";
+        let allowed = |method: &Method, route: &str, awaited: Option<&str>| {
+            request_allowed(method, &route.parse().unwrap(), awaited)
+        };
+        assert!(allowed(&Method::GET, target, Some(target)));
+        assert!(allowed(&Method::GET, &format!("https://www.reddit.com{target}"), Some(target)));
+        assert!(!allowed(&Method::HEAD, target, Some(target)));
+        assert!(!allowed(&Method::POST, target, Some(target)));
+        assert!(!allowed(&Method::GET, target, None));
+        for route in [public, listing] {
+            assert!(allowed(&Method::GET, route, None));
+            assert!(allowed(&Method::HEAD, route, None));
+            assert!(!allowed(&Method::GET, route, Some(target)));
+            assert!(!allowed(&Method::GET, route, Some(route)));
+        }
+        for other in [
+            target.replace("cursor=next", "cursor=other"),
+            target.replace("rust+async", "rust%20async"),
+            format!("https://old.reddit.com{target}"),
+            format!("http://www.reddit.com{target}"),
+        ] {
+            assert!(!allowed(&Method::GET, &other, Some(target)));
+        }
+        let malformed = format!("{target}&q=again");
+        assert!(!allowed(&Method::GET, &malformed, Some(&malformed)));
+    }
+
+    #[test]
+    fn search_fragment_accepts_only_ok_html_and_delivers_it_as_plain_text() {
+        use hyper::header::{
+            HeaderValue, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+        };
+
+        let mime = "Text/Vnd.Reddit.Partial+HTML; charset=utf-8";
+        assert!(accepts_search_fragment(StatusCode::OK, Some(mime)));
+        assert!(accepts_search_fragment(StatusCode::OK, Some("text/html")));
+        assert!(!accepts_search_fragment(StatusCode::FOUND, Some(mime)));
+        assert!(!accepts_search_fragment(StatusCode::PARTIAL_CONTENT, Some(mime)));
+        assert!(!accepts_search_fragment(StatusCode::OK, Some("text/html-extra")));
+        assert!(!accepts_search_fragment(StatusCode::OK, None));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+        headers.insert("refresh", HeaderValue::from_static("0; url=/search/"));
+        make_search_fragment_inert(&mut headers);
+        assert_eq!(headers[CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[CONTENT_ENCODING], "gzip");
+        assert!(!headers.contains_key(CONTENT_DISPOSITION));
+        assert!(!headers.contains_key("refresh"));
+    }
+
     struct Frames(VecDeque<Result<Frame<Bytes>, BoxError>>);
     impl Body for Frames {
         type Data = Bytes;

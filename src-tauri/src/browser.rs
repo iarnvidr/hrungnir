@@ -14,6 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod search_pages;
+use search_pages::{SearchCapture, SearchPages, SearchRequest};
+pub(crate) use search_pages::{SearchPageResponse, SearchPageState};
+
 const WORKER: &str = "reddit-live";
 
 fn normalize_listing_scope(input: &str) -> Result<String, String> {
@@ -152,6 +156,8 @@ struct Progress {
     requested_cursor: Option<String>,
     more_url: Option<String>,
     focused: Option<FocusedCapture>,
+    search_fragment: Option<SearchCapture>,
+    search_first: Option<SearchRequest>,
 }
 
 struct FocusedCapture {
@@ -282,6 +288,7 @@ pub struct Browser {
     active: Mutex<BTreeMap<String, (u64, u64)>>,
     ready: tokio::sync::Notify,
     listing_cursors: Mutex<BTreeMap<String, ListingCursor>>,
+    search_pages: Mutex<SearchPages>,
 }
 
 impl Browser {
@@ -309,6 +316,7 @@ impl Browser {
             active: Mutex::new(BTreeMap::new()),
             ready: tokio::sync::Notify::new(),
             listing_cursors: Mutex::new(BTreeMap::new()),
+            search_pages: Mutex::default(),
         });
         if let Some(mut failures) = failures {
             let weak = Arc::downgrade(&browser);
@@ -341,20 +349,23 @@ impl Browser {
                     tauri::async_runtime::spawn_blocking(move || {
                         let generation = response.generation;
                         let started = Instant::now();
-                        let focused = {
+                        let (focused, search_fragment) = {
                             let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
                             if !progress.accepts_capture(generation) {
                                 return;
                             }
-                            if let Some(capture) = &progress.focused {
-                                if progress.captured || progress.error.is_some() {
-                                    return;
-                                }
-                                Some(capture.request.clone())
-                            } else {
-                                None
+                            if progress.focused.is_some() && (progress.captured || progress.error.is_some()) {
+                                return;
                             }
+                            (
+                                progress.focused.as_ref().map(|capture| capture.request.clone()),
+                                progress.search_fragment.is_some(),
+                            )
                         };
+                        if search_fragment {
+                            browser.receive_search_fragment(response);
+                            return;
+                        }
                         browser.record_detail("parse", "running", 0, None, serde_json::json!({"generation":generation,"compressed_bytes":response.bytes.len()}));
                         if let Some(request) = focused {
                             let outcome = receive_focused_capture(&browser.progress, &request, response);
@@ -506,7 +517,10 @@ impl Browser {
             return Err("Capture URL mismatch".into());
         }
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if progress.focused.is_some() || progress.url != page.url || progress.generation != generation
+        if progress.focused.is_some()
+            || progress.search_fragment.is_some()
+            || progress.url != page.url
+            || progress.generation != generation
         {
             return Err("Expired acquisition request".into());
         }
@@ -532,7 +546,12 @@ impl Browser {
             self.ready.notify_one();
             return Ok(count);
         }
-        progress.more_url = more_url;
+        let searching = reddit_offline::browsing::search_path(actual.path());
+        if searching {
+            progress.set_first_search_target(&actual, more_url.as_deref());
+        } else {
+            progress.more_url = more_url;
+        }
         // Initial listings return their server-rendered first chunk and cursor.
         // The UI requests the bounded continuation only when its scroll sentinel
         // needs another page. A continuation acquisition can follow its own
@@ -554,7 +573,7 @@ impl Browser {
             .nth(4)
             .filter(|_| actual.path().contains("/comments/"))
             .map(|id| format!("t3_{id}"));
-        progress.captured = reddit_offline::browsing::search_path(actual.path()) || page.threads.iter().any(|thread| {
+        progress.captured = searching || page.threads.iter().any(|thread| {
             current.as_ref().is_none_or(|id| {
                 thread.id == *id && reddit_offline::browsing::comments_ready(thread)
             })
@@ -593,9 +612,16 @@ impl Browser {
         url: String,
         requested_cursor: Option<String>,
         focused: Option<FocusedCommentRequest>,
-    ) -> Result<(), String> {
-        let generation = self.proxy.begin_acquisition();
-        self.proxy.set_online(true);
+        search_fragment: Option<SearchRequest>,
+    ) -> Result<u64, String> {
+        // If teardown failed, the old window must never share the new epoch.
+        if self.app.get_webview_window(WORKER).is_some() {
+            return Err("Previous background source is still open".into());
+        }
+        let generation = match &search_fragment {
+            Some(request) => self.proxy.begin_search_acquisition(request.route()),
+            None => self.proxy.begin_acquisition(),
+        };
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = Progress {
             generation,
             url: url.clone(),
@@ -605,6 +631,7 @@ impl Browser {
                 request,
                 comments: None,
             }),
+            search_fragment: search_fragment.map(SearchCapture::new),
             ..Progress::default()
         };
         let navigation = self.clone();
@@ -645,6 +672,12 @@ impl Browser {
                 .unwrap_or_else(|error| error.into_inner());
             if !progress.accepts_capture(generation) {
                 return false;
+            }
+            if let Some(allowed) = progress.search_fragment_navigation(url) {
+                if !allowed {
+                    navigation.ready.notify_one();
+                }
+                return allowed;
             }
             if let Some(allowed) = progress.focused_navigation(url) {
                 if !allowed {
@@ -716,7 +749,7 @@ impl Browser {
             }
         }
         self.navigate_with_preference(view, url, generation)?;
-        Ok(())
+        Ok(generation)
     }
 
     fn navigate_with_preference(
@@ -948,7 +981,7 @@ impl Browser {
         self.record("source_startup", "running", 0, None);
         let is_focused = focused.is_some();
         if let Err(error) = super::on_main(self.app.clone(), move || {
-            browser.start(classic, requested_cursor, focused)
+            browser.start(classic, requested_cursor, focused, None)
         })
         .await
         {
@@ -1183,11 +1216,6 @@ impl Browser {
         self.listing_cursors.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
         posts.truncate(25);
         Ok(reddit_offline::desktop::ListingPageResponse { posts, listing_page: state, media_hints })
-    }
-
-    pub async fn search(self: &Arc<Self>, url: String) -> Result<Vec<String>, String> {
-        self.acquire(url, false).await?;
-        Ok(self.progress.lock().unwrap_or_else(|e|e.into_inner()).ids.clone())
     }
 
     pub fn record(&self, stage: &str, status: &str, elapsed_ms: u64, error: Option<String>) {

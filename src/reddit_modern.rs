@@ -3,7 +3,7 @@
 //! and search are read from the server-rendered `shreddit-*` markup. Like the
 //! classic parser it only reads inert markup; no script is executed.
 use crate::{
-    browsing::PageCapture,
+    browsing::{PageCapture, MAX_SEARCH_TARGET_BYTES},
     reddit_html::{body_text, decode, resolve, selector, text},
     Comment, Result, Thread,
 };
@@ -15,7 +15,6 @@ pub const MAX_THREADS: usize = 25;
 const MAX_COMMENTS: usize = 300;
 const MAX_COMMENT_BODY_BYTES: usize = 350_000;
 const MAX_FOCUSED_PERMALINK_BYTES: usize = 2048;
-const MAX_SEARCH_TARGET_BYTES: usize = 4096;
 const MAX_SEARCH_CAPTURE_BYTES: usize = 500_000;
 const MAX_SEARCH_TITLE_NODE_VISITS: usize = 16_384;
 // Shared by all titles in one modern search response (not a per-row limit).

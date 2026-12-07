@@ -179,9 +179,15 @@ pub fn parse_search_partial(
     response: crate::response_capture::CapturedResponse,
     search_url: &str,
 ) -> Result<PageCapture> {
+    if response.url.len() > crate::browsing::MAX_SEARCH_TARGET_BYTES {
+        return Err("Search continuation response URL exceeds its byte limit".into());
+    }
     let search = Url::parse(&classic_url(search_url)?)?;
     let continuation =
         Url::parse(&response.url).map_err(|_| "Invalid search continuation response URL")?;
+    if continuation.as_str().len() > crate::browsing::MAX_SEARCH_TARGET_BYTES {
+        return Err("Search continuation response URL exceeds its byte limit".into());
+    }
     if !crate::reddit_modern::search_continuation_matches(&search, &continuation) {
         return Err("Response was not a continuation of the active public search".into());
     }
@@ -191,6 +197,59 @@ pub fn parse_search_partial(
         return Err(format!("{INTERIM}{waiting}").into());
     }
     crate::reddit_modern::parse_search(&document, &search, Some(&continuation))
+}
+
+#[cfg(test)]
+mod search_fragment_tests {
+    use super::*;
+
+    const PARENT: &str = "https://www.reddit.com/search/?q=rust";
+    const TARGET: &str = "https://www.reddit.com/svc/shreddit/search/?q=rust&sort=relevance&t=all&cursor=next";
+
+    fn response(url: String) -> crate::response_capture::CapturedResponse {
+        crate::response_capture::CapturedResponse {
+            generation: 1,
+            url,
+            encoding: "identity".into(),
+            bytes: br#"<div data-testid="search-sdui-post"><a data-testid="post-title-text" href="/r/rust/comments/a/story/">Result</a></div>"#.to_vec(),
+        }
+    }
+
+    #[test]
+    fn bounds_the_raw_response_url_before_normalizing_it() {
+        let limit = crate::browsing::MAX_SEARCH_TARGET_BYTES;
+        let at_limit = format!("{}{TARGET}", " ".repeat(limit - TARGET.len()));
+        // URL parsing discards leading spaces, so checking only the parsed
+        // length would make both responses equivalent to the valid target.
+        assert_eq!(Url::parse(&at_limit).unwrap().as_str(), TARGET);
+        assert!(parse_search_partial(response(at_limit.clone()), PARENT).is_ok());
+        let too_long = format!(" {at_limit}");
+        assert_eq!(Url::parse(&too_long).unwrap().as_str(), TARGET);
+        assert_eq!(
+            parse_search_partial(response(too_long), PARENT).err().unwrap().to_string(),
+            "Search continuation response URL exceeds its byte limit"
+        );
+    }
+
+    #[test]
+    fn bounds_the_parsed_response_url_after_percent_encoding() {
+        let (path, query) = TARGET.split_once('?').unwrap();
+        let limit = crate::browsing::MAX_SEARCH_TARGET_BYTES;
+        let padded = |suffix: &str| {
+            format!("{path}{}?{query}{suffix}", "/".repeat(limit - TARGET.len() - 6))
+        };
+        let at_limit = padded("é");
+        assert!(at_limit.len() < limit);
+        assert_eq!(Url::parse(&at_limit).unwrap().as_str().len(), limit);
+        assert!(parse_search_partial(response(at_limit), PARENT).is_ok());
+        let too_long = padded("éa");
+        assert!(too_long.len() < limit);
+        assert_eq!(Url::parse(&too_long).unwrap().as_str().len(), limit + 1);
+        assert_eq!(
+            parse_search_partial(response(too_long), PARENT).err().unwrap().to_string(),
+            "Search continuation response URL exceeds its byte limit"
+        );
+    }
 }
 
 #[cfg(test)]
