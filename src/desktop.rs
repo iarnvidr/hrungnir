@@ -369,7 +369,7 @@ impl DesktopStore {
         self.capture_page_inner(json, || {})
     }
 
-    fn capture_page_inner(&self, json: &str, before_listing_write: impl FnOnce()) -> Result<usize> {
+    fn capture_page_inner(&self, json: &str, before_write: impl FnOnce()) -> Result<usize> {
         if json.len() > 512 * 1024 {
             return Err("Page capture exceeds 512 KiB".into());
         }
@@ -380,23 +380,35 @@ impl DesktopStore {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        if listing && !page.threads.is_empty() {
-            // A comment merge must either commit before these reads or wait
-            // until the refreshed listing has been written.
+        if !page.threads.is_empty()
+            && (listing || page.threads.iter().any(Self::has_partial_comments))
+        {
+            // A comment merge must either commit before these preservation
+            // reads or wait until the refreshed batch has been written.
             cache.import_batch_immediate(PAYLOAD_BUDGET, |tx| {
-                let threads = Self::prepare_capture_threads(page.threads, now, true, |id| {
+                let threads = Self::prepare_capture_threads(page.threads, now, listing, |id| {
                     Cache::read_from(tx, id)
                 })?;
-                before_listing_write();
+                before_write();
                 Ok(threads)
             })?;
         } else {
             let threads =
                 Self::prepare_capture_threads(page.threads, now, listing, |id| cache.read(id))?;
+            if !threads.is_empty() {
+                before_write();
+            }
             cache.import_batch(&threads, PAYLOAD_BUDGET)?;
         }
         cache.save_browser(&page.url, page.scroll_y)?;
         Ok(cache.list()?.len())
+    }
+
+    fn has_partial_comments(thread: &Thread) -> bool {
+        matches!(
+            thread.comments_status.as_deref(),
+            Some("partial_proxy" | "partial_browser")
+        )
     }
 
     fn prepare_capture_threads(
@@ -432,10 +444,7 @@ impl DesktopStore {
                         thread.comment_count = previous.comment_count;
                     }
                 } else {
-                    if matches!(
-                        thread.comments_status.as_deref(),
-                        Some("partial_proxy" | "partial_browser")
-                    ) {
+                    if Self::has_partial_comments(&thread) {
                         // Detail captures are bounded partial views. Keep known
                         // comments that this response did not include, while fresh
                         // representations win for IDs that appear in both.
@@ -786,6 +795,85 @@ mod tests {
         store.capture_page(&page).unwrap();
         let cached = merger.read(&original.id).unwrap().unwrap();
         assert_eq!(cached.comments, merged.comments);
+        let hits = merger.search("concurrentreplyneedle", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, original.id);
+        assert_eq!(hits[0].comment_id.as_deref(), Some("t1_reply"));
+    }
+
+    #[test]
+    fn partial_detail_refresh_blocks_comment_merge_between_read_and_write() {
+        let dir = ReadOnlyTestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let mut merger = Cache::open(store.path()).unwrap();
+        // In WAL mode a read-only transaction would not block the merge.
+        let journal_mode: String = merger
+            .0
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        merger.0.busy_timeout(Duration::ZERO).unwrap();
+
+        let now = (crate::diagnostics::now_ms() / 1000) as i64;
+        let permalink = "https://www.reddit.com/r/offline_lab/comments/fixture/title/";
+        let mut original: Thread =
+            serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+        original.captured_at = now;
+        original.permalink = Some(permalink.into());
+        original.source = Some("proxy".into());
+        original.comments_status = Some("partial_proxy".into());
+        original.comments.truncate(1);
+        merger.import(&original, PAYLOAD_BUDGET).unwrap();
+
+        let mut detail = serde_json::to_value(&original).unwrap();
+        detail["comments"][0]["body"] = serde_json::json!("Refreshed parent");
+        let mut page = serde_json::json!({
+            "url": permalink,
+            "scroll_y": 0.0,
+            "threads": [detail],
+        });
+        let mut merge = || {
+            merger.merge_comment_page(
+                &original.id,
+                permalink,
+                "t1_parent",
+                vec![crate::Comment {
+                    id: "t1_reply".into(),
+                    parent_id: "t1_parent".into(),
+                    body: "concurrentreplyneedle".into(),
+                    ..Default::default()
+                }],
+                now,
+                PAYLOAD_BUDGET,
+            )
+        };
+
+        let mut attempted = false;
+        store
+            .capture_page_inner(&page.to_string(), || {
+                attempted = true;
+                let error = merge().unwrap_err();
+                let sqlite = error.downcast_ref::<rusqlite::Error>().unwrap();
+                assert_eq!(
+                    sqlite.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+            })
+            .unwrap();
+        assert!(attempted);
+
+        let (merged, added) = merge().unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(merged.comments[0].body, "Refreshed parent");
+
+        // The next partial capture still omits the committed reply, but its
+        // newer representation of the parent should win.
+        page["threads"][0]["comments"][0]["body"] = serde_json::json!("Newest parent");
+        store.capture_page(&page.to_string()).unwrap();
+        let cached = merger.read(&original.id).unwrap().unwrap();
+        assert_eq!(cached.comments.len(), 2);
+        assert_eq!(cached.comments[0].body, "Newest parent");
+        assert_eq!(cached.comments[1], merged.comments[1]);
         let hits = merger.search("concurrentreplyneedle", None, 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, original.id);
