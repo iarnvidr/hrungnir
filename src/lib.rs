@@ -300,8 +300,21 @@ impl Cache {
         loop {
             let used: i64 = tx.query_row(&format!("SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {}", organization::UNPROTECTED), [], |r| r.get(0))?;
             if used as u64 <= budget { break; }
-            let removed = tx.execute(&format!("DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE id!=?1 AND {} ORDER BY captured_at,id LIMIT 1)", organization::UNPROTECTED), [id])?;
-            if removed == 0 { return Err("Insufficient unprotected content cache space".into()); }
+            // Keep the post at the saved reader position even if it is not
+            // the merge target. Its bytes still count toward this budget.
+            let removed = tx.execute(
+                &format!(
+                    "DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE id!=?1 AND {}
+                     AND NOT EXISTS (SELECT 1 FROM browsing WHERE slot='main' AND thread_id=threads.id)
+                     ORDER BY captured_at,id LIMIT 1)",
+                    organization::UNPROTECTED,
+                ),
+                [id],
+            )?;
+            if removed == 0 {
+                // The transaction rolls back the merge and any prior evictions.
+                return Err("Insufficient unprotected content cache space".into());
+            }
         }
         tx.commit()?;
         Ok((thread, added))

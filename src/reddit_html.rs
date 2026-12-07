@@ -120,7 +120,7 @@ pub(crate) fn decode(response: &crate::response_capture::CapturedResponse) -> Re
     Ok(String::from_utf8(decoded).map_err(|error| error.utf8_error())?)
 }
 
-fn interim_page(document: &Html, post: bool) -> Option<&'static str> {
+pub(crate) fn interim_page(document: &Html, post: bool) -> Option<&'static str> {
     if document
         .select(&selector("form input[name=\"js_challenge\"]"))
         .next()

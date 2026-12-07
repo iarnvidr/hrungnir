@@ -194,6 +194,12 @@ pub fn parse_focused_comment_page(
     }
     let html = decode(&response)?;
     let document = Html::parse_document(&html);
+    // A branch document can carry comments without a shreddit-post. Only
+    // consider the canonical updater a shell when there is no comment markup.
+    let allow_canonical_shell = document.select(&selector("shreddit-comment")).next().is_none();
+    if let Some(waiting) = crate::reddit_html::interim_page(&document, allow_canonical_shell) {
+        return Err(format!("{}{waiting}", crate::reddit_html::INTERIM).into());
+    }
     let comments: Vec<_> = document
         .select(&selector("shreddit-comment[thingid]"))
         .take(MAX_COMMENTS + 1)
