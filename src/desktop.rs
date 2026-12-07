@@ -477,13 +477,13 @@ impl DesktopStore {
         // identifies a post detail; the subreddit itself can be named comments.
         let listing = url.path().trim_matches('/').split('/').nth(2) != Some("comments");
         let mut cache = Cache::open(&self.path)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as i64;
         if !page.threads.is_empty() {
-            // Observe the old address/discussion and apply the write policy
-            // under the same lock as replacement and focused merges.
+            // Observe the clock and the old discussion only after taking
+            // the write lock; a witness can expire during the lock wait.
             cache.import_batch_immediate(PAYLOAD_BUDGET, search_fragment, |tx| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs() as i64;
                 let mut carried = std::collections::HashSet::new();
                 let threads = Self::prepare_capture_threads(
                     std::mem::take(&mut page.threads), now, listing, &mut carried,
@@ -645,8 +645,14 @@ impl DesktopStore {
     ) -> Result<(Thread, usize)> {
         let mut cache = Cache::open(&self.path)?;
         cache.merge_comment_page_checked(
-            &target.id, &target.permalink, &target.owner, page,
-            (crate::diagnostics::now_ms() / 1000) as i64, PAYLOAD_BUDGET, Some(target.revision),
+            &target.id,
+            &target.permalink,
+            &target.owner,
+            page,
+            PAYLOAD_BUDGET,
+            crate::CommentPageMerge::Native {
+                revision: target.revision,
+            },
         )
     }
 

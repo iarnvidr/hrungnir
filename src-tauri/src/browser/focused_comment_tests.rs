@@ -398,28 +398,6 @@ fn preflight_requires_valid_cached_ids() {
 }
 
 #[test]
-fn preflight_rejects_ineligible_rows_without_mutating_them() {
-    for condition in ["source", "permalink", "expired", "keep-forever"] {
-        let mut fixture = Fixture::new();
-        let mut cache = fixture.cache();
-        match condition {
-            "source" => fixture.original.source = None,
-            "permalink" => fixture.original.permalink = Some(TARGET.replace("/a1/", "/a2/")),
-            "expired" => fixture.original.captured_at = 0,
-            "keep-forever" => {
-                cache.save_item(POST, "post", "Saved", true).unwrap();
-            }
-            _ => unreachable!(),
-        }
-        if condition != "keep-forever" {
-            cache.import(&fixture.original, PAYLOAD_BUDGET).unwrap();
-        }
-        assert!(fixture.request(POST, FOCUS).is_err(), "{condition}");
-        assert_eq!(fixture.cached(), fixture.original);
-    }
-}
-
-#[test]
 fn merge_rechecks_eligibility_and_ancestry_after_acquisition() {
     for (change, expected_error) in [
         ("permalink", "does not match"),
@@ -489,11 +467,18 @@ fn merge_rechecks_eligibility_and_ancestry_after_acquisition() {
 }
 
 #[test]
-fn native_detail_must_pass_current_url_generation_and_mode_before_commit() {
+fn native_detail_must_pass_current_url_generation_mode_and_error_checks_before_commit() {
     let fixture = Fixture::new();
     let capture = reddit_offline::reddit_html::parse_native(captured(DETAIL, DETAIL_HTML)).unwrap();
     let mut progress = Progress { generation: GENERATION, url: DETAIL.into(), ..Progress::default() };
     assert!(progress.accepts_native_page(&capture));
+    // Teardown has not retired the generation or cleared the matching URL yet.
+    assert_eq!(progress.mark_acquisition_timeout(), ACQUISITION_TIMEOUT);
+    assert_eq!(progress.error.as_deref(), Some(ACQUISITION_TIMEOUT));
+    assert_eq!(progress.generation, capture.generation());
+    assert_eq!(progress.url, capture.page().url);
+    assert!(!progress.accepts_native_page(&capture));
+    progress.error = None;
     progress.generation += 1;
     assert!(!progress.accepts_native_page(&capture));
     progress.generation = GENERATION;

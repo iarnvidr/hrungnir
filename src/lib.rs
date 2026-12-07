@@ -116,6 +116,11 @@ impl Thread {
 
 pub struct Cache(Connection);
 
+enum CommentPageMerge {
+    Core { now: i64 },
+    Native { revision: i64 },
+}
+
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub id: String,
@@ -268,7 +273,14 @@ impl Cache {
         now: i64,
         budget: u64,
     ) -> Result<(Thread, usize)> {
-        self.merge_comment_page_checked(id, permalink, requested_parent, page, now, budget, None)
+        self.merge_comment_page_checked(
+            id,
+            permalink,
+            requested_parent,
+            page,
+            budget,
+            CommentPageMerge::Core { now },
+        )
     }
 
     fn merge_comment_page_checked(
@@ -277,11 +289,15 @@ impl Cache {
         permalink: &str,
         requested_parent: &str,
         page: Vec<Comment>,
-        now: i64,
         budget: u64,
-        observation_revision: Option<i64>,
+        merge: CommentPageMerge,
     ) -> Result<(Thread, usize)> {
         let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Native eligibility must not use a time from before a lock wait.
+        let now = match merge {
+            CommentPageMerge::Core { now } => now,
+            CommentPageMerge::Native { .. } => (crate::diagnostics::now_ms() / 1000) as i64,
+        };
         let payload: Option<String> = tx.query_row(
             "SELECT payload FROM threads WHERE id=?1", [id],
             |r| r.get(0),
@@ -302,7 +318,7 @@ impl Cache {
         if focused_branches::frozen(&tx, id)? {
             return Err("cannot merge comments into keep-forever thread".into());
         }
-        if let Some(revision) = observation_revision {
+        if let CommentPageMerge::Native { revision } = merge {
             if focused_branches::target(&thread, requested_parent).is_none()
                 || !focused_branches::matches_revision(&tx, id, requested_parent, revision)?
             {

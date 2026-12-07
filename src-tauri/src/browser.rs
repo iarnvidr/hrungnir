@@ -20,6 +20,7 @@ use search_pages::{SearchCapture, SearchPages, SearchRequest};
 pub(crate) use search_pages::{SearchPageResponse, SearchPageState};
 
 const WORKER: &str = "reddit-live";
+const ACQUISITION_TIMEOUT: &str = "Reddit acquisition timed out; cached content is preserved";
 
 fn normalize_listing_scope(input: &str) -> Result<String, String> {
     let url = tauri::Url::parse(input).map_err(|_| "Invalid listing scope")?;
@@ -195,9 +196,16 @@ impl Progress {
 
     fn accepts_native_page(&self, capture: &NativePage) -> bool {
         self.accepts_capture(capture.generation())
+            && self.error.is_none()
             && self.focused.is_none()
             && self.search_fragment.is_none()
             && self.url == capture.page().url
+    }
+
+    fn mark_acquisition_timeout(&mut self) -> String {
+        self.error
+            .get_or_insert_with(|| ACQUISITION_TIMEOUT.into())
+            .clone()
     }
 
     fn focused_navigation(&mut self, url: &tauri::Url) -> Option<bool> {
@@ -1008,12 +1016,12 @@ impl Browser {
         let result = loop {
             let mut deadline = started + Duration::from_secs(25);
             {
-                let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(error) = &progress.error {
                     break Err(error.clone());
                 }
                 if is_focused && Instant::now() >= deadline {
-                    break Err("Reddit acquisition timed out; cached content is preserved".into());
+                    break Err(progress.mark_acquisition_timeout());
                 }
                 // A response is published only after the complete body has
                 // been parsed. There is no DOM settling interval to wait for.
@@ -1032,12 +1040,13 @@ impl Browser {
             .await
             .is_err()
             {
-                if !is_focused && self.progress.lock().unwrap_or_else(|e| e.into_inner()).captured {
+                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                if !is_focused && progress.captured && progress.error.is_none() {
                     continue;
                 }
-                break Err(
-                    "Reddit acquisition timed out; cached content is preserved".into(),
-                );
+                // Close the capture gate before teardown, while holding the
+                // same lock a parsed response needs in order to commit.
+                break Err(progress.mark_acquisition_timeout());
             }
         };
         let cleanup = self.stop().await;

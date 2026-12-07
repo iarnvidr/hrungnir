@@ -188,7 +188,10 @@ pub(crate) fn matches_revision(db: &Connection, post: &str, owner: &str, revisio
 mod tests {
     use super::*;
     use crate::{desktop::DesktopStore, reddit_html, response_capture::CapturedResponse, Cache};
-    use std::time::{Duration, Instant};
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
     const DETAIL: &str = "https://www.reddit.com/r/rust/comments/a/story/";
     const POST: &str = r#"<shreddit-post id="t3_a" post-title="Post" permalink="/r/rust/comments/a/story/" comment-count="12"></shreddit-post>"#;
@@ -293,11 +296,75 @@ mod tests {
         assert!(page.page().threads[0].comments.is_empty());
     }
 
-    #[test]
-    fn storage_replaces_observations_and_only_identical_listings_preserve() {
+    fn witness_db_path() -> PathBuf {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
-        let db_path = std::env::temp_dir().join(format!("hrungnir-witness-{:x}.sqlite", u64::from_ne_bytes(random)));
+        std::env::temp_dir().join(format!(
+            "hrungnir-witness-{:x}.sqlite",
+            u64::from_ne_bytes(random)
+        ))
+    }
+
+    #[test]
+    fn preflight_checks_source_permalink_and_expiry_with_witness_intact() {
+        let db_path = witness_db_path();
+        let store = DesktopStore::new(db_path.clone());
+        let cache = Cache::open(&db_path).unwrap();
+        cache.set_post_cache_hours(1).unwrap();
+        store.capture_native_page(native(DETAIL, OWNER)).unwrap();
+        let original = cache.read("t3_a").unwrap().unwrap();
+        let preflight = || {
+            store
+                .focused_comment_target("t3_a", "t1_owner", Instant::now() + Duration::from_secs(3))
+                .unwrap()
+        };
+        let revision: i64 = cache
+            .0
+            .query_row(
+                "SELECT revision FROM native_focused_observations WHERE thread_id='t3_a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let witness_exists = || matches_revision(&cache.0, "t3_a", "t1_owner", revision).unwrap();
+        let replace_row = |thread: &Thread| {
+            // Exercise the eligibility checks independently of import, which
+            // deliberately clears observations even for an identical row.
+            let payload = serde_json::to_string(thread).unwrap();
+            let changed = cache
+                .0
+                .execute(
+                    "UPDATE threads SET captured_at=?1, bytes=?2, payload=?3 WHERE id=?4",
+                    params![thread.captured_at, payload.len() as i64, payload, thread.id],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        };
+
+        for condition in ["source", "permalink", "expired"] {
+            assert!(preflight().is_some(), "before {condition}");
+            let mut ineligible = cache.read("t3_a").unwrap().unwrap();
+            match condition {
+                "source" => ineligible.source = None,
+                "permalink" => ineligible.permalink = Some(DETAIL.replace("/a/", "/b/")),
+                "expired" => ineligible.captured_at = 0,
+                _ => unreachable!(),
+            }
+            replace_row(&ineligible);
+            assert!(witness_exists(), "before preflight: {condition}");
+            assert!(preflight().is_none(), "{condition}");
+            assert!(witness_exists(), "after preflight: {condition}");
+            assert_eq!(cache.read("t3_a").unwrap().unwrap(), ineligible);
+            replace_row(&original);
+        }
+        assert!(preflight().is_some());
+        drop(cache);
+        std::fs::remove_file(db_path).unwrap();
+    }
+
+    #[test]
+    fn storage_replaces_observations_and_only_identical_listings_preserve() {
+        let db_path = witness_db_path();
         let store = DesktopStore::new(db_path.clone());
         let save_detail = || store.capture_native_page(native(DETAIL, OWNER)).unwrap();
         let ids = || store.selected_thread_snapshot("t3_a").unwrap().1;
@@ -363,10 +430,15 @@ mod tests {
         assert_eq!(revision(), None);
 
         save_detail();
+        let thread = cache.read("t3_a").unwrap().unwrap();
         cache.save_item("t3_a", "post", "Saved", true).unwrap();
         assert!(ids().is_empty());
+        assert!(preflight().is_none());
+        assert_eq!(revision(), None);
+        assert_eq!(cache.read("t3_a").unwrap().unwrap(), thread);
         cache.remove_saved_item("t3_a").unwrap();
         assert!(ids().is_empty());
+        assert!(preflight().is_none());
         save_detail();
         cache.prune(i64::MAX).unwrap();
         assert_eq!(revision(), None);
