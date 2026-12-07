@@ -170,6 +170,29 @@ pub fn parse_listing_partial(
     crate::reddit_modern::parse_partial(&Html::parse_document(&html), &listing, limit)
 }
 
+/// Parse a captured modern search fragment under its parent search URL.
+/// The service URL must match the canonical search scope; it is not a page URL.
+/// A valid fragment with no advancing marker has no `more_url`. An echoed
+/// cursor alone is an error, not the end of paging. Callers must separately
+/// match the captured cursor to the particular request they are awaiting.
+pub fn parse_search_partial(
+    response: crate::response_capture::CapturedResponse,
+    search_url: &str,
+) -> Result<PageCapture> {
+    let search = Url::parse(&classic_url(search_url)?)?;
+    let continuation =
+        Url::parse(&response.url).map_err(|_| "Invalid search continuation response URL")?;
+    if !crate::reddit_modern::search_continuation_matches(&search, &continuation) {
+        return Err("Response was not a continuation of the active public search".into());
+    }
+    let html = decode(&response)?;
+    let document = Html::parse_document(&html);
+    if let Some(waiting) = interim_page(&document, false) {
+        return Err(format!("{INTERIM}{waiting}").into());
+    }
+    crate::reddit_modern::parse_search(&document, &search, Some(&continuation))
+}
+
 #[cfg(test)]
 mod classic_comment_count_tests {
     use super::*;
@@ -374,10 +397,9 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
         layout_preference: None,
         more_url: None,
     };
-    for node in document
-        .select(&selector(".thing.link[data-fullname], .search-result-link"))
-        .take(100)
-    {
+    let row_selector = selector(".thing.link[data-fullname], .search-result-link");
+    let mut rows = document.select(&row_selector);
+    for node in rows.by_ref().take(100) {
         if page.threads.len() >= 25 {
             break;
         }
@@ -624,8 +646,16 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
         page.threads.push(thread);
         if serde_json::to_vec(&page)?.len() > 500000 {
             page.threads.pop();
+            // No layout marker can turn a dropped first search row into an empty result.
+            if searching && page.threads.is_empty() {
+                return Err("Classic search response is too large".into());
+            }
             break;
         }
+    }
+    // Reaching the scan limit is only a cutoff if a candidate was left unread.
+    if searching && page.threads.is_empty() && rows.next().is_some() {
+        return Err("Classic search response exceeded its row scan limit".into());
     }
     if page.threads.is_empty()
         && !(searching
@@ -636,6 +666,16 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
                 .next()
                 .is_some())
     {
+        // A sort dropdown identifies a modern search shell only as a fallback
+        // when there are neither classic rows nor a recognized classic container.
+        if searching
+            && document
+                .select(&selector("search-sort-dropdown-menu"))
+                .next()
+                .is_some()
+        {
+            return crate::reddit_modern::parse_search(&document, &base, None);
+        }
         return Err("Response did not contain classic public posts".into());
     }
     page.validate()?;
