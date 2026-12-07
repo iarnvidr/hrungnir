@@ -2473,7 +2473,7 @@
     }
   }
 
-  function acceptThreadDownload(result, id, requestOwners, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false } = {}) {
+  function acceptThreadDownload(result, id, requestOwners, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false, refreshing = false } = {}) {
     let thread = validateThreadDownload(result, id, { allowNotLoaded });
     const focusedIds = result.snapshot.focused_comment_ids;
     if (preserveDiscussion && threadCache.has(id)) {
@@ -2483,7 +2483,12 @@
       for (const key of ['source', 'permalink', 'link_url', 'media_urls']) current[key] = thread[key];
       thread = current;
     }
-    if (ownerGeneration(id) === requestOwners) setFocusedOwners(id, focusedIds, preserveDiscussion, !preserveDiscussion);
+    // Only explicit owner lists count. A read during a discussion refresh is
+    // not authoritative; once that refresh commits, its generation fences late reads.
+    if (Array.isArray(focusedIds) && ownerGeneration(id) === requestOwners &&
+        (refreshing || !discussionRefreshInFlight.has(id))) {
+      setFocusedOwners(id, focusedIds, preserveDiscussion, !preserveDiscussion);
+    }
     const mergedThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((item) => [item.id, item]));
     for (const returned of result.snapshot.threads) mergedThreads.set(returned.id, returned.id === id ? thread : (threadCache.get(returned.id) || returned));
     snapshot = mergeSnapshot(result.snapshot, { threads: [...mergedThreads.values()] });
@@ -2625,7 +2630,7 @@
       const requestOwners = ownerGeneration(id);
       const result = await invoke('fetch_thread', { id, include_media: false, refresh: true });
       const previousCandidateSource = videoCandidateSourceKey(id);
-      const thread = acceptThreadDownload(result, id, requestOwners);
+      const thread = acceptThreadDownload(result, id, requestOwners, { refreshing: true });
       if (mediaHintsByThread.get(id)?.kind === 'video' || previousCandidateSource !== videoCandidateSourceKey(id)) {
         videoStreamCandidates.delete(id);
         void prepareVideoStreamCandidate(id, true);

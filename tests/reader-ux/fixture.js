@@ -104,7 +104,13 @@
       }
       if (command === 'library_state') return library;
       if (command === 'get_cache_settings') return { post_cache_hours: 48 };
-      if (command === 'take_app_links') return [];
+      if (command === 'take_app_links') return search.appLinks?.splice(0) || [];
+      if (command === 'open_link_post') {
+        const thread = { ...threads.find(thread => thread.permalink === args.url), comments_status: 'partial_proxy', comments: search.comments || [] };
+        const snapshot = snap([thread]);
+        delete snapshot.focused_comment_ids;
+        return { snapshot, media: [] };
+      }
       if (command === 'app_diagnostics') return { report: {} };
       if (command === 'fetch_link_previews') return Object.fromEntries(args.ids.map(id => [id, { kind: id === 't3_video' ? 'video' : 'article', domain: 'example.org', thumbnail: `${location.origin}/${'a'.repeat(64)}/${id}/thumb.png` }]));
       if (command === 'fetch_subreddit') {
