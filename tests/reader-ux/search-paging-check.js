@@ -11,7 +11,7 @@ async (page) => {
       const permalink = `https://www.reddit.com/r/${subreddit}/comments/${id}/title/`;
       return {id:`t3_${id}`, subreddit, title, body:'', captured_at:0, comments:[], missing:[], media_urls:[], source:'proxy', comments_status:'not_loaded', permalink, link_url:permalink};
     };
-    search.pageRows = [row('video', 'soccer', 'Match highlights with audio'), row('searchnew', 'space', 'New search result')];
+    search.pageRows = [row('video', 'soccer', 'Match highlights with audio'), row('discussion', 'space', 'New search result')];
   });
   await page.locator('#cache-search-input').fill('title: space OR body: fixture');
   await page.locator('#search-scope').selectOption('all');
@@ -26,6 +26,7 @@ async (page) => {
   assert(call.query === initial.args.query && call.subreddit === null && call.sort === initial.args.sort && call.period === initial.args.period && call.cursor === '0123456789abcdef0123456789abcdef', 'native page request did not retain the original search spec and cursor');
   assert(await page.locator('.thread-item').count() === 3 && await page.locator('[data-thread-id="t3_video"]').count() === 1, 'fresh page did not append uniquely identified results');
 
+  assert((await page.locator('[data-thread-id="t3_discussion"] .thread-comment-count').innerText()).includes('5 comments'), 'new card discarded cached listing metadata');
   const nativePageCount = await page.evaluate(() => window.__ux.search.searchPageCalls.length);
   await page.evaluate(() => { window.__ux.search.searchPage = {cursor:'fedcba9876543210fedcba9876543210', exhausted:false}; window.__ux.search.holdSearchPage = true; });
   await page.locator('#cache-search-input').fill('held native search');
@@ -61,6 +62,21 @@ async (page) => {
   await page.locator('#listing-load-more').click();
   await page.waitForFunction(() => document.querySelector('#listing-load-more').textContent === 'Restart search');
   assert(await page.locator('.thread-item').count() === count, 'malformed native page committed a valid prefix');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.release = null;
+    search.hold = true;
+  });
+  await page.locator('#listing-load-more').click();
+  await page.waitForFunction(() => typeof window.__ux.search.release === 'function');
+  await page.locator('#tab-library').click();
+  await page.waitForFunction(() => !document.querySelector('#library-panel').hidden);
+  await page.evaluate(() => { window.__ux.search.hold = false; window.__ux.search.release(); });
+  await page.waitForFunction(() => !document.querySelector('#header-search-submit').disabled);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert(await page.locator('#library-panel').isVisible(), 'held restart navigated away from Library');
+  await page.locator('#tab-browse').click();
+  assert((await page.locator('#listing-load-more').innerText()) === 'Restart search', 'held restart replaced the initiating Browse view');
   await page.evaluate(() => { window.__ux.search.hits = [{id:'t3_local',title:'Downloaded result',subreddit:'space',snippet:'offline'}]; });
   await page.locator('#cache-search-input').fill('offline-only');
   await page.locator('#search-scope').selectOption('cache');

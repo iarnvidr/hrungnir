@@ -81,5 +81,14 @@ async (page) => {
     return parent === window.__focusedBefore && nested?.parentElement?.parentElement?.dataset.commentId === 't1_child' && parent.querySelector('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false';
   }), 'reader DOM parentage, node identity, or collapsed state changed');
   assert(await page.locator('#thread-view [data-comment-id="t1_stale"]').count() === 0, 'stale completion appended an unseen reply');
-  return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion']};
+  // Native persisted the reply, but the reopened reader snapshot predates that commit.
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdCommentPage = false;
+    search.commentPage.added = 0;
+  });
+  await page.locator('[data-testid="focused-replies-t1_parent"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_stale"]'));
+  assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false', 'cached reply replay expanded the comment');
+  return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero']};
 }

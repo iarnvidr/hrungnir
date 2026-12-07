@@ -18,6 +18,10 @@ def main() -> None:
         result = json.loads(args.verify.read_text())
         code = result.get("exit_code")
         if type(code) is not int or code != 0:
+            log = args.verify.with_name("runner.log")
+            if log.is_file():
+                # Print a bounded tail in CI even when artifact storage is unreachable.
+                print(log.read_text(errors="replace")[-12000:], file=sys.stderr, flush=True)
             raise SystemExit(f"Reader interaction checks failed (exit {code}); inspect the reader UX artifact.")
         print("Reader interaction checks passed.")
         return
