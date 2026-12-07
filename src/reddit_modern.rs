@@ -74,10 +74,29 @@ pub fn focused_comment_targets(document: &Html, post_id: &str) -> HashMap<String
     targets
 }
 
-fn has_cyclic_ancestry(comments: &[ElementRef<'_>], focus_id: &str) -> bool {
-    fn visit<'a>(
+type RawCommentParents<'a> = HashMap<&'a str, Vec<Option<&'a str>>>;
+
+fn raw_comment_parents<'a>(markers: &'a [ElementRef<'_>]) -> RawCommentParents<'a> {
+    // Raw markers carry ancestry even without a body. Keep every parent link
+    // so duplicate markers cannot hide a cycle or a conflicting parent.
+    let mut parents: RawCommentParents<'a> = HashMap::new();
+    for marker in markers {
+        let marker = marker.value();
+        if let Some(id) = marker.attr("thingid") {
+            parents.entry(id).or_default().push(marker.attr("parentid"));
+        }
+    }
+    parents
+}
+
+fn focused_ancestor_ids<'a>(
+    parents: &RawCommentParents<'a>,
+    post_id: &str,
+    focus_id: &str,
+) -> Result<HashSet<&'a str>> {
+    fn has_cycle<'a>(
         id: &'a str,
-        parents: &HashMap<&'a str, Vec<&'a str>>,
+        parents: &RawCommentParents<'a>,
         active: &mut HashSet<&'a str>,
         seen: &mut HashSet<&'a str>,
     ) -> bool {
@@ -89,8 +108,8 @@ fn has_cyclic_ancestry(comments: &[ElementRef<'_>], focus_id: &str) -> bool {
         }
         active.insert(id);
         if let Some(links) = parents.get(id) {
-            for &parent in links {
-                if visit(parent, parents, active, seen) {
+            for &parent in links.iter().flatten() {
+                if has_cycle(parent, parents, active, seen) {
                     return true;
                 }
             }
@@ -99,16 +118,59 @@ fn has_cyclic_ancestry(comments: &[ElementRef<'_>], focus_id: &str) -> bool {
         false
     }
 
-    // Raw markers carry ancestry even without a body. Keep every parent link
-    // so duplicate markers cannot hide a cycle. The marker limit bounds recursion.
-    let mut parents: HashMap<_, Vec<_>> = HashMap::new();
-    for comment in comments {
-        let marker = comment.value();
-        if let (Some(id), Some(parent)) = (marker.attr("thingid"), marker.attr("parentid")) {
-            parents.entry(id).or_default().push(parent);
+    // The marker limit bounds recursion.
+    if has_cycle(focus_id, parents, &mut HashSet::new(), &mut HashSet::new()) {
+        return Err("Focused comment response had cyclic ancestry".into());
+    }
+
+    // Only the focus's unambiguous parent chain can count as context. Do not
+    // let conflicting duplicate links turn unrelated comments into ancestors.
+    let mut ancestors = HashSet::new();
+    let mut current = focus_id;
+    while let Some((&parent, duplicates)) =
+        parents.get(current).and_then(|links| links.split_first())
+    {
+        if duplicates.iter().any(|&link| link != parent) {
+            return Err("Focused comment response had conflicting parent links".into());
+        }
+        if parent.is_some_and(|id| id.starts_with("t3_") && id != post_id) {
+            return Err("Focused comment response had unusable ancestry".into());
+        }
+        let Some(parent) = parent.filter(|id| id.starts_with("t1_")) else {
+            break;
+        };
+        ancestors.insert(parent);
+        current = parent;
+    }
+    Ok(ancestors)
+}
+
+fn validate_focused_descendant_links(parents: &RawCommentParents<'_>, focus_id: &str) -> Result<()> {
+    // Walk outward by every raw link, not by the first body-bearing marker.
+    // An ID is in scope if any of its links connects it to the focus branch.
+    let mut children: HashMap<_, Vec<_>> = HashMap::new();
+    for (&id, links) in parents {
+        if id == focus_id || !id.starts_with("t1_") {
+            continue;
+        }
+        for &parent in links.iter().flatten().filter(|id| id.starts_with("t1_")) {
+            children.entry(parent).or_default().push(id);
         }
     }
-    visit(focus_id, &parents, &mut HashSet::new(), &mut HashSet::new())
+
+    let mut seen = HashSet::new();
+    let mut pending = vec![focus_id];
+    while let Some(parent) = pending.pop() {
+        for &child in children.get(parent).into_iter().flatten() {
+            if seen.insert(child) {
+                if parents[child].iter().any(|&link| link != Some(parent)) {
+                    return Err("Focused comment response had conflicting parent links".into());
+                }
+                pending.push(child);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn branch_descendant_ids(comments: &[Comment], focus_id: &str) -> HashSet<String> {
@@ -158,9 +220,9 @@ pub fn parse_focused_comment_page(
     {
         return Err("Focused comment response had unusable ancestry".into());
     }
-    if has_cyclic_ancestry(&comments, focus_id) {
-        return Err("Focused comment response had cyclic ancestry".into());
-    }
+    let parents = raw_comment_parents(&comments);
+    let ancestors = focused_ancestor_ids(&parents, post_id, focus_id)?;
+    validate_focused_descendant_links(&parents, focus_id)?;
     let mut thread = Thread {
         id: post_id.to_owned(),
         subreddit: String::new(),
@@ -180,27 +242,11 @@ pub fn parse_focused_comment_page(
     };
     collect_comments_inner(&document, &mut thread, false);
     let included = branch_descendant_ids(&thread.comments, focus_id);
-    let mut ancestors = HashSet::new();
-    let mut parent_id = thread
-        .comments
-        .iter()
-        .find(|comment| comment.id == focus_id)
-        .map(|comment| comment.parent_id.as_str());
-    while let Some(parent) = parent_id {
-        if parent == post_id || !ancestors.insert(parent.to_owned()) {
-            break;
-        }
-        parent_id = thread
-            .comments
-            .iter()
-            .find(|comment| comment.id == parent)
-            .map(|comment| comment.parent_id.as_str());
-    }
     if included.is_empty()
         && thread
             .comments
             .iter()
-            .any(|comment| comment.id != focus_id && !ancestors.contains(&comment.id))
+            .any(|comment| comment.id != focus_id && !ancestors.contains(comment.id.as_str()))
     {
         return Err("Focused response had no usable descendants".into());
     }

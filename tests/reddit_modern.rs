@@ -57,6 +57,8 @@ fn focused_comment_page_preserves_child_and_grandchild_ancestry() {
 const FOCUSED_TARGET: &str = "https://www.reddit.com/r/soccer/comments/a1/comment/focus";
 const FOCUS_MARKER: &str = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t3_a1"><div slot="comment">focus</div></shreddit-comment>"#;
 const FOCUSED_CHILD: &str = r#"<shreddit-comment thingid="t1_child" postid="t3_a1" parentid="t1_focus"><div slot="comment">child</div></shreddit-comment>"#;
+const CONTEXT_PARENT: &str = r#"<shreddit-comment thingid="t1_parent" postid="t3_a1" parentid="t3_a1"><div slot="comment">parent</div></shreddit-comment>"#;
+const BODYLESS_FOCUS_WITH_CONTEXT: &str = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t1_parent"></shreddit-comment>"#;
 
 fn focused_page(capture: CapturedResponse, target: &str) -> reddit_offline::Result<Vec<Comment>> {
     reddit_html::parse_focused_comment_page(capture, "t3_a1", "t1_focus", target)
@@ -176,11 +178,115 @@ fn focused_comment_page_preserves_parent_when_focus_has_no_body() {
 
 #[test]
 fn focused_comment_page_with_context_parent_and_no_replies_returns_empty_delta() {
-    let parent = r#"<shreddit-comment thingid="t1_parent" postid="t3_a1" parentid="t3_a1"><div slot="comment">parent</div></shreddit-comment>"#;
     let focus = FOCUS_MARKER.replace(r#"parentid="t3_a1""#, r#"parentid="t1_parent""#);
-    let html = format!("{parent}{focus}");
+    let html = format!("{CONTEXT_PARENT}{focus}");
     let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
     assert!(delta.is_empty());
+}
+
+#[test]
+fn focused_comment_page_with_bodyless_focus_and_context_parent_returns_empty_delta() {
+    let html = format!("{CONTEXT_PARENT}{BODYLESS_FOCUS_WITH_CONTEXT}");
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert!(delta.is_empty());
+}
+
+#[test]
+fn focused_comment_page_follows_bodyless_context_ancestors() {
+    let grandparent = comment("grandparent", None, "alice", 0, "context", "");
+    let parent = r#"<shreddit-comment thingid="t1_parent" postid="t3_a1" parentid="t1_grandparent"></shreddit-comment>"#;
+    let html = format!("{BODYLESS_FOCUS_WITH_CONTEXT}{parent}{grandparent}");
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert!(delta.is_empty());
+}
+
+#[test]
+fn focused_comment_page_rejects_an_unrelated_comment_on_an_empty_branch() {
+    let sibling = comment("sibling", Some("t1_parent"), "alice", 1, "unrelated", "");
+    let sibling_reply = r#"<shreddit-comment thingid="t1_other" postid="t3_a1" parentid="t1_sibling"></shreddit-comment>"#;
+    let html = format!("{CONTEXT_PARENT}{BODYLESS_FOCUS_WITH_CONTEXT}{sibling}{sibling_reply}");
+    let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
+    assert!(error.to_string().contains("no usable descendants"));
+}
+
+#[test]
+fn focused_comment_page_rejects_context_from_another_post() {
+    let wrong_post = CONTEXT_PARENT.replace(r#"postid="t3_a1""#, r#"postid="t3_other""#);
+    let html = format!("{wrong_post}{BODYLESS_FOCUS_WITH_CONTEXT}");
+    let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
+    assert!(error.to_string().contains("unusable ancestry"));
+}
+
+#[test]
+fn focused_comment_page_rejects_context_rooted_at_another_post_without_postid() {
+    let wrong_root = r#"<shreddit-comment thingid="t1_parent" parentid="t3_other"><div slot="comment">parent</div></shreddit-comment>"#;
+    let html = format!("{wrong_root}{BODYLESS_FOCUS_WITH_CONTEXT}");
+    let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
+    assert!(error.to_string().contains("unusable ancestry"));
+}
+
+#[test]
+fn focused_comment_page_rejects_conflicting_context_links() {
+    let duplicate = BODYLESS_FOCUS_WITH_CONTEXT.replace("t1_parent", "t1_missing");
+    for html in [
+        format!("{CONTEXT_PARENT}{BODYLESS_FOCUS_WITH_CONTEXT}{duplicate}"),
+        format!("{CONTEXT_PARENT}{duplicate}{BODYLESS_FOCUS_WITH_CONTEXT}"),
+    ] {
+        let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
+        assert!(error.to_string().contains("conflicting parent links"));
+    }
+}
+
+#[test]
+fn focused_comment_page_rejects_conflicting_descendant_links_in_either_order() {
+    let body = r#"<div slot="comment">child</div>"#;
+    let alternate = FOCUSED_CHILD.replace("t1_focus", "t1_missing");
+    let bodyless_child = FOCUSED_CHILD.replace(body, "");
+    let bodyless_alternate = alternate.replace(body, "");
+    let sibling = FOCUSED_CHILD.replace("t1_child", "t1_sibling");
+
+    // Keep an unambiguous reply so either order would otherwise yield a usable branch.
+    for (branch, alternate) in [
+        (FOCUSED_CHILD, alternate.as_str()),
+        (FOCUSED_CHILD, bodyless_alternate.as_str()),
+        (bodyless_child.as_str(), alternate.as_str()),
+    ] {
+        for (first, second) in [(branch, alternate), (alternate, branch)] {
+            let html = format!("{FOCUS_MARKER}{first}{second}{sibling}");
+            let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET)
+                .unwrap_err();
+            assert!(error.to_string().contains("conflicting parent links"));
+        }
+    }
+}
+
+#[test]
+fn focused_comment_page_rejects_conflicting_links_below_a_bodyless_descendant() {
+    let parent = r#"<shreddit-comment thingid="t1_hidden" postid="t3_a1" parentid="t1_focus"></shreddit-comment>"#;
+    let grandchild = comment("grandchild", Some("t1_hidden"), "alice", 2, "reply", "");
+    let alternate = grandchild.replace("t1_hidden", "t1_missing");
+    let html = format!("{FOCUS_MARKER}{grandchild}{alternate}{parent}{FOCUSED_CHILD}");
+    let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
+    assert!(error.to_string().contains("conflicting parent links"));
+}
+
+#[test]
+fn focused_comment_page_ignores_conflicting_links_outside_the_branch() {
+    let unrelated = comment("other", Some("t1_parent"), "alice", 1, "unrelated", "");
+    let alternate = unrelated.replace("t1_parent", "t1_elsewhere");
+    let html = format!(
+        "{CONTEXT_PARENT}{BODYLESS_FOCUS_WITH_CONTEXT}{unrelated}{alternate}{FOCUSED_CHILD}"
+    );
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_focused_child(&delta);
+}
+
+#[test]
+fn focused_comment_page_accepts_duplicate_descendant_markers_with_the_same_parent() {
+    let duplicate = FOCUSED_CHILD.replace(">child<", ">duplicate body<");
+    let html = format!("{FOCUS_MARKER}{FOCUSED_CHILD}{duplicate}");
+    let delta = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap();
+    assert_focused_child(&delta);
 }
 
 #[test]
@@ -221,6 +327,14 @@ fn focused_comment_page_rejects_a_cycle_through_a_bodyless_parent() {
     let cyclic_focus = FOCUS_MARKER.replace(r#"parentid="t3_a1""#, r#"parentid="t1_hidden""#);
     let bodyless_parent = r#"<shreddit-comment thingid="t1_hidden" postid="t3_a1" parentid="t1_child"></shreddit-comment>"#;
     let html = format!("{cyclic_focus}{bodyless_parent}{FOCUSED_CHILD}");
+    let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
+    assert!(error.to_string().contains("cyclic ancestry"));
+}
+
+#[test]
+fn focused_comment_page_rejects_a_cycle_in_a_duplicate_focus_link() {
+    let bodyless_cycle = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t1_child"></shreddit-comment>"#;
+    let html = format!("{FOCUS_MARKER}{bodyless_cycle}{FOCUSED_CHILD}");
     let error = focused_page(response_at(FOCUSED_TARGET, &html), FOCUSED_TARGET).unwrap_err();
     assert!(error.to_string().contains("cyclic ancestry"));
 }
