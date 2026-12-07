@@ -100,7 +100,9 @@
       }
       if (command === 'open_cached_thread') {
         const thread = { ...threads.find(thread => thread.id === args.id), comments_status: 'partial_proxy', comments: [{id: 't1_parent', parent_id: args.id, body: 'A cached comment match.'}] };
-        return {snapshot: snap([thread]), media: [], cache: {comments_hit: true, media_hit: true}};
+        const snapshot = snap([thread]);
+        if (search.holdCachedThread) await new Promise(resolve => { search.releaseCachedThread = resolve; });
+        return {snapshot, media: [], cache: {comments_hit: true, media_hit: true}};
       }
       if (command === 'library_state') return library;
       if (command === 'get_cache_settings') return { post_cache_hours: 48 };

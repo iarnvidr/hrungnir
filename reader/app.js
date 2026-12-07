@@ -1945,21 +1945,22 @@
   }
 
   async function fetchFocusedReplies(postId, commentId) {
-    const thread = threadCache.get(postId) || (snapshot && snapshot.threads?.find((item) => item.id === postId));
+    const initialThread = threadCache.get(postId) || (snapshot && snapshot.threads?.find((item) => item.id === postId));
     const visit = searchVisitGeneration;
     const operation = operationSequence;
     const mountedView = ui.view;
     const discussion = mountedView.querySelector('#discussion-comments');
-    if (!thread || activeId !== postId || !ui.readerPanel || ui.readerPanel.hidden) return;
+    if (!initialThread || activeId !== postId || !ui.readerPanel || ui.readerPanel.hidden) return;
     const button = mountedView.querySelector(`[data-testid="focused-replies-${CSS.escape(commentId)}"]`);
     if (!discussion?.contains(button) || !invoke || discussionRefreshInFlight.has(postId) || focusedRepliesInFlight.has(postId)) return;
+    let expectedRows = initialThread.comments;
     let expectedOwners = ownerGeneration(postId);
     const flight = {};
     focusedRepliesInFlight.set(postId, flight);
     const ownsDiscussion = () => searchVisitGeneration === visit && operationSequence === operation &&
       ownerGeneration(postId) === expectedOwners && activeId === postId &&
       !ui.readerPanel.hidden && !mountedView.hidden && discussion.isConnected && mountedView.contains(discussion) &&
-      discussion.contains(button);
+      discussion.contains(button) && (threadCache.get(postId) || initialThread).comments === expectedRows;
     const showReplyStatus = (message, error = false) => {
       let status = button.nextElementSibling;
       if (status?.dataset.testid !== `focused-replies-status-${commentId}`) {
@@ -1975,17 +1976,18 @@
     showReplyStatus('Loading replies…');
     try {
       const page = await invoke('fetch_comment_page', { post_id: postId, comment_id: commentId });
-      if (!ownsDiscussion() || (threadCache.get(postId) || thread) !== thread) return;
+      if (!ownsDiscussion()) return;
+      const thread = threadCache.get(postId) || initialThread;
       if (!page || !page.thread || page.thread.id !== postId || !Array.isArray(page.thread.comments) || !Number.isSafeInteger(page.added) || page.added < 0) throw new Error('The reply page was invalid.');
       const commentIdPattern = /^t1_[A-Za-z0-9]{1,29}$/;
       const validId = (id) => typeof id === 'string' && commentIdPattern.test(id);
       const { missing, comments_status: commentsStatus } = page.thread;
       if (!Array.isArray(missing) || (commentsStatus != null && typeof commentsStatus !== 'string') || (commentsStatus === 'not_loaded' && page.thread.comments.length)) throw new Error('The reply page contained invalid discussion details.');
-      const originalRows = thread.comments || [];
-      const old = new Set(originalRows.map((item) => item.id));
+      const oldRows = expectedRows || [];
+      const old = new Set(oldRows.map((item) => item.id));
       const incomingRows = page.thread.comments;
-      if (old.size !== originalRows.length || page.added > incomingRows.length - old.size) throw new Error('The reply page did not match the current discussion.');
-      const originals = new Map(originalRows.map((item) => [item.id, item]));
+      if (old.size !== oldRows.length || page.added > incomingRows.length - old.size) throw new Error('The reply page did not match the current discussion.');
+      const originals = new Map(oldRows.map((item) => [item.id, item]));
       const seen = new Set();
       for (const item of incomingRows) {
         if (!item || !validId(item.id) || (item.parent_id !== postId && !validId(item.parent_id)) || typeof item.body !== 'string' ||
@@ -2027,11 +2029,12 @@
         for (let parent = node.closest('.comment'); parent; parent = parent.parentElement.closest('.comment')) depth++;
         return { node, item, depth };
       });
-      const byParent = makeCommentTree({ ...thread, comments: [...originalRows, ...accepted] });
+      const byParent = makeCommentTree({ ...thread, comments: [...oldRows, ...accepted] });
       const staged = plans.map(({ node, item, depth }) => ({ node, rendered: renderComment(thread, item, byParent, depth) }));
       advanceOwnerGeneration(postId);
       expectedOwners = ownerGeneration(postId);
-      thread.comments = [...originalRows, ...accepted];
+      thread.comments = [...oldRows, ...accepted];
+      expectedRows = thread.comments;
       thread.missing = missing;
       thread.comments_status = commentsStatus;
       if (snapshot?.threads) snapshot = { ...snapshot, threads: snapshot.threads.map((item) => item.id === postId ? thread : item) };
@@ -3791,6 +3794,11 @@
     if (!pending) {
       const requestOwners = ownerGeneration(id);
       pending = invoke('open_cached_thread', { id }).then((result) => {
+        validateThreadDownload(result, id, { allowNotLoaded: true });
+        const current = threadCache.get(id);
+        if (ownerGeneration(id) !== requestOwners && current && loadedThreadIds.has(id) && current.comments_status !== 'not_loaded') {
+          return { cached: true, thread: current, media: mediaByThread.get(id) || [] };
+        }
         const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
         const media = result.media;
         mediaByThread.set(id, media);
