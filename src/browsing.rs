@@ -19,14 +19,16 @@ pub fn subreddit_url(input: &str) -> Result<String> {
     Ok(format!("https://www.reddit.com/r/{name}/"))
 }
 
+pub(crate) fn is_aggregate_subreddit(name: &str) -> bool {
+    name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case("popular")
+}
+
 /// Whether a captured thread belongs to the requested listing scope.
 /// Reddit's `all` and `popular` listings contain posts from many communities.
 pub fn listing_scope_matches(requested: &str, actual: &str) -> bool {
     let requested = requested.trim().trim_matches('/');
     let requested = requested.strip_prefix("r/").unwrap_or(requested);
-    requested.eq_ignore_ascii_case("all")
-        || requested.eq_ignore_ascii_case("popular")
-        || actual.eq_ignore_ascii_case(requested)
+    is_aggregate_subreddit(requested) || actual.eq_ignore_ascii_case(requested)
 }
 
 /// Select and order a listing response by the IDs returned for that request.
@@ -95,7 +97,10 @@ pub fn search_url(
 }
 
 pub fn search_path(path: &str) -> bool {
-    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<_> = path.trim_end_matches('/').split('/').take(4).collect();
     parts == ["search"]
         || (parts.len() == 3
             && parts[0] == "r"
@@ -103,10 +108,46 @@ pub fn search_path(path: &str) -> bool {
             && subreddit_url(parts[1]).is_ok())
 }
 
+/// Form decoding alone accepts malformed escapes and replaces invalid UTF-8.
+/// Validate the original bytes before using it for search identity comparisons.
+fn strict_search_query(query: &str) -> bool {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    if !query.as_bytes().contains(&b'%') {
+        return true;
+    }
+    let mut decoded = Vec::with_capacity(query.len());
+    let mut bytes = query.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let (Some(high), Some(low)) = (bytes.next().and_then(hex), bytes.next().and_then(hex))
+            else {
+                return false;
+            };
+            decoded.push(high << 4 | low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    // '+' and the raw field delimiters are ASCII; they cannot join UTF-8
+    // sequences across form components. Leave the actual form parsing alone.
+    std::str::from_utf8(&decoded).is_ok()
+}
+
 /// Search captures keep their query: it identifies the active acquisition.
 pub fn validate_search_url(url: &Url) -> Result<()> {
     if !search_path(url.path()) {
         return Err("Not a public Reddit search URL".into());
+    }
+    if !url.query().is_some_and(strict_search_query) {
+        return Err("Invalid Reddit search query encoding".into());
     }
     let mut fields = std::collections::HashMap::new();
     for (key, value) in url.query_pairs() {
@@ -142,7 +183,10 @@ pub fn validate_search_url(url: &Url) -> Result<()> {
 
 /// Validate Reddit's bounded search continuation query grammar.
 pub fn search_partial_path(path: &str, query: Option<&str>) -> bool {
-    let parts: Vec<_> = path.trim_matches('/').split('/').collect();
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<_> = path.trim_end_matches('/').split('/').take(6).collect();
     let route_ok = parts == ["svc", "shreddit", "search"]
         || (parts.len() == 5
             && parts[0] == "svc"
@@ -153,7 +197,7 @@ pub fn search_partial_path(path: &str, query: Option<&str>) -> bool {
     let Some(query) = query.filter(|query| !query.is_empty() && query.len() <= 2048) else {
         return false;
     };
-    if !route_ok {
+    if !route_ok || !strict_search_query(query) {
         return false;
     }
     let mut fields = std::collections::HashMap::new();
@@ -231,19 +275,29 @@ pub fn public_content_path(path: &str) -> bool {
 const CHALLENGE_PARAMS: [&str; 4] = ["solution", "js_challenge", "jsc_token", "jsc_orig_r"];
 
 pub fn strip_challenge_params(url: &mut Url) {
-    let total = url.query_pairs().count();
-    let kept: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(key, _)| !CHALLENGE_PARAMS.contains(&key.as_ref()))
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    if kept.len() == total {
+    let Some(query) = url.query() else {
         return;
-    }
-    if kept.is_empty() {
-        url.set_query(None);
-    } else {
-        url.query_pairs_mut().clear().extend_pairs(kept);
+    };
+    let mut removed = false;
+    let kept: Vec<_> = query
+        .split('&')
+        .filter(|field| {
+            let name = field.split_once('=').map_or(*field, |(name, _)| name);
+            let challenge = url::form_urlencoded::parse(name.as_bytes())
+                .next()
+                .is_some_and(|(key, _)| CHALLENGE_PARAMS.contains(&key.as_ref()));
+            removed |= challenge;
+            !challenge
+        })
+        .collect();
+    if removed {
+        // Do not decode/re-encode retained fields: they may still need strict
+        // validation, and valid search addresses keep their original spelling.
+        let query = kept
+            .iter()
+            .any(|field| !field.is_empty())
+            .then(|| kept.join("&"));
+        url.set_query(query.as_deref());
     }
 }
 
@@ -429,8 +483,9 @@ impl PageCapture {
                         && parts[2] == "comments"
                         && thread.id == format!("t3_{}", parts[3])
                 });
-            if subreddit.is_some_and(|name| !matches!(name, "popular" | "all") && !thread.subreddit.eq_ignore_ascii_case(name))
-                || !matches!(thread.source.as_deref(), Some("browser" | "proxy"))
+            if subreddit.is_some_and(|name| {
+                !is_aggregate_subreddit(name) && !thread.subreddit.eq_ignore_ascii_case(name)
+            }) || !matches!(thread.source.as_deref(), Some("browser" | "proxy"))
                 || !permalink_valid
             {
                 return Err("Capture does not match the public subreddit page".into());

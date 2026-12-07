@@ -15,6 +15,12 @@ pub const MAX_THREADS: usize = 25;
 const MAX_COMMENTS: usize = 300;
 const MAX_COMMENT_BODY_BYTES: usize = 350_000;
 const MAX_FOCUSED_PERMALINK_BYTES: usize = 2048;
+const MAX_SEARCH_TARGET_BYTES: usize = 4096;
+const MAX_SEARCH_CAPTURE_BYTES: usize = 500_000;
+const MAX_SEARCH_TITLE_NODE_VISITS: usize = 16_384;
+// Shared by all titles in one modern search response (not a per-row limit).
+const MAX_SEARCH_TITLE_INPUT_CHARS: usize = 65_536;
+const MAX_SEARCH_TITLE_CHARS: usize = 1000;
 
 fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url> {
     let url = Url::parse(input).ok()?;
@@ -300,6 +306,80 @@ pub fn more_posts_url(document: &Html, listing: &Url) -> Option<String> {
         .next()
 }
 
+pub(crate) fn search_continuation_matches(search: &Url, url: &Url) -> bool {
+    url.as_str().len() <= MAX_SEARCH_TARGET_BYTES
+        && url.origin() == search.origin()
+        && url.fragment().is_none()
+        && crate::browsing::search_partial_matches(search, url)
+}
+
+fn search_cursor(url: &Url) -> Option<std::borrow::Cow<'_, str>> {
+    // Only called after validation has established a unique, nonempty cursor.
+    url.query_pairs()
+        .find_map(|(key, value)| (key == "cursor").then_some(value))
+}
+
+fn search_more_url(
+    document: &Html,
+    search: &Url,
+    continuation: Option<&Url>,
+) -> Result<Option<String>> {
+    let current_cursor = continuation.and_then(search_cursor);
+    let base = continuation.unwrap_or(search);
+    let mut saw_current = false;
+    let mut next: Option<(String, String)> = None;
+    // The historical native search parser used faceplate-partial[src],
+    // including fragments that echo their own cursor around another partial.
+    // Do not infer a target from a button, link or last post ID.
+    for partial in document.select(&selector("faceplate-partial[src]")) {
+        let marker = partial.value();
+        if marker
+            .attr("method")
+            .is_some_and(|method| !method.eq_ignore_ascii_case("get"))
+        {
+            continue;
+        }
+        let Some(url) = marker
+            .attr("src")
+            .filter(|src| src.len() <= MAX_SEARCH_TARGET_BYTES && !src.trim().is_empty())
+            .and_then(|src| base.join(src).ok())
+            .filter(|url| search_continuation_matches(search, url))
+        else {
+            continue;
+        };
+        let Some(cursor) = search_cursor(&url) else {
+            continue;
+        };
+        let cursor_value: &str = &cursor;
+        if current_cursor.as_deref() == Some(cursor_value) {
+            saw_current = true;
+            continue;
+        }
+        if next
+            .as_ref()
+            .is_some_and(|(previous, _)| previous.as_str() != cursor_value)
+        {
+            // Conflicting markers make a fragment unusable for merging, but
+            // on the initial document only the continuation is unusable.
+            return if continuation.is_some() {
+                Err("Search response contained ambiguous next cursors".into())
+            } else {
+                Ok(None)
+            };
+        }
+        // Repeated markers with the same decoded cursor are one target. Keep
+        // the last marker as in the source parser, without rewriting its query.
+        next = Some((
+            cursor.into_owned(),
+            url[url::Position::BeforePath..].to_owned(),
+        ));
+    }
+    if saw_current && next.is_none() {
+        return Err("Search continuation did not advance".into());
+    }
+    Ok(next.map(|(_, target)| target))
+}
+
 fn permalink_parts(permalink: &Url) -> Option<(String, String)> {
     let parts: Vec<_> = permalink.path().trim_matches('/').split('/').collect();
     if !(4..=6).contains(&parts.len())
@@ -525,8 +605,89 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
     }
 }
 
-fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
-    let scope = listing_subreddit(base);
+struct SearchTitleBudget {
+    remaining_visits: usize,
+    remaining_input_chars: usize,
+}
+
+impl SearchTitleBudget {
+    fn new(node_visits: usize, input_chars: usize) -> Self {
+        Self {
+            remaining_visits: node_visits,
+            remaining_input_chars: input_chars,
+        }
+    }
+
+    fn visit_node(&mut self) -> Option<()> {
+        self.remaining_visits = self.remaining_visits.checked_sub(1)?;
+        Some(())
+    }
+
+    /// `Some(None)` is end of input; `None` is a cutoff before a character read.
+    fn read_char(&mut self, chars: &mut std::str::Chars<'_>) -> Option<Option<char>> {
+        if chars.as_str().is_empty() {
+            return Some(None);
+        }
+        self.remaining_input_chars = self.remaining_input_chars.checked_sub(1)?;
+        Some(chars.next())
+    }
+}
+
+/// None means the shared title budget ran out before the title was known.
+fn search_title(link: ElementRef<'_>, budget: &mut SearchTitleBudget) -> Option<String> {
+    let mut title = String::new();
+    let mut remaining_output_chars = MAX_SEARCH_TITLE_CHARS;
+    for node in link.descendants() {
+        budget.visit_node()?;
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        // Match text(): join text nodes with spaces, collapse Unicode
+        // whitespace, and then take the first MAX_SEARCH_TITLE_CHARS chars.
+        let mut space_pending = !title.is_empty();
+        let mut chars = text.chars();
+        while let Some(ch) = budget.read_char(&mut chars)? {
+            if ch.is_whitespace() {
+                space_pending = !title.is_empty();
+                continue;
+            }
+            if space_pending {
+                title.push(' ');
+                remaining_output_chars -= 1;
+                if remaining_output_chars == 0 {
+                    return Some(title);
+                }
+                space_pending = false;
+            }
+            title.push(ch);
+            remaining_output_chars -= 1;
+            if remaining_output_chars == 0 {
+                return Some(title);
+            }
+        }
+    }
+    if title.is_empty() {
+        if let Some(label) = link.value().attr("aria-label") {
+            let mut chars = label.chars();
+            while let Some(ch) = budget.read_char(&mut chars)? {
+                title.push(ch);
+                remaining_output_chars -= 1;
+                if remaining_output_chars == 0 {
+                    return Some(title);
+                }
+            }
+        }
+    }
+    Some(title)
+}
+
+/// Returns the ordered rows and whether either shared title budget was exhausted.
+fn search_threads(
+    document: &Html,
+    base: &Url,
+    scope: &str,
+    mut title_budget: SearchTitleBudget,
+) -> (Vec<Thread>, bool) {
     let mut threads: Vec<Thread> = Vec::new();
     // Reddit currently renders one full SDUI result plus additional lightweight
     // preview cards on global search pages. Both carry the same post-title
@@ -534,21 +695,44 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
     for result in document.select(&selector(
         "[data-testid=\"search-sdui-post\"], [data-testid=\"search-post-with-content-preview\"]",
     )) {
-        if threads.len() >= MAX_THREADS {
+        // Keep a 26th unique row as an overflow sentinel, so the caller
+        // cannot advance past otherwise valid results that were dropped.
+        if threads.len() > MAX_THREADS {
             break;
         }
-        let Some(link) = result
-            .select(&selector(
-                "a[data-testid=\"post-title-text\"][href], a[data-testid=\"post-title\"][href]",
-            ))
-            .next()
-        else {
+        // Charge every node visited (including the card root), not just
+        // elements or matches. Share the budget across overlapping cards too.
+        let mut link = None;
+        for node in result.descendants() {
+            if title_budget.visit_node().is_none() {
+                return (threads, true);
+            }
+            // ElementRef::select only matched descendants, not the card itself.
+            if node.id() == result.id() {
+                continue;
+            }
+            if let Some(element) = ElementRef::wrap(node) {
+                let value = element.value();
+                if value.name() == "a"
+                    && matches!(
+                        value.attr("data-testid"),
+                        Some("post-title-text" | "post-title")
+                    )
+                    && value.attr("href").is_some()
+                {
+                    link = Some(element);
+                    break;
+                }
+            }
+        }
+        let Some(link) = link else {
             continue;
         };
         let Some(mut permalink) = link
             .value()
             .attr("href")
             .and_then(|href| resolve(base, href))
+            .filter(|url| crate::browsing::reddit_url(url))
             .and_then(|href| Url::parse(&href).ok())
         else {
             continue;
@@ -556,7 +740,7 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
         let Some((subreddit, id)) = permalink_parts(&permalink) else {
             continue;
         };
-        if !accepts(&scope, &subreddit) {
+        if !scope.is_empty() && !scope.eq_ignore_ascii_case(&subreddit) {
             continue;
         }
         if result
@@ -567,13 +751,8 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
         {
             continue;
         }
-        let title = {
-            let visible = text(link, 1000);
-            if visible.is_empty() {
-                link.value().attr("aria-label").map(|label| label.chars().take(1000).collect()).unwrap_or_default()
-            } else {
-                visible
-            }
+        let Some(title) = search_title(link, &mut title_budget) else {
+            return (threads, true);
         };
         if title.is_empty() {
             continue;
@@ -601,7 +780,83 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
             media_urls: Vec::new(),
         });
     }
-    threads
+    (threads, false)
+}
+
+/// Parse a search document or a fragment whose service URL was already
+/// validated by reddit_html. All rows are attributed to the parent search.
+pub(crate) fn parse_search(
+    document: &Html,
+    search: &Url,
+    continuation: Option<&Url>,
+) -> Result<PageCapture> {
+    crate::browsing::validate_search_url(search)?;
+    let scope = listing_subreddit(search);
+    // Initial aggregate searches historically accepted rows from any community.
+    // The fragment parser still requires a literal community match and cannot
+    // safely page through such results.
+    let aggregate_initial =
+        continuation.is_none() && crate::browsing::is_aggregate_subreddit(&scope);
+    let row_scope = if aggregate_initial { "" } else { scope.as_str() };
+    let (threads, title_budget_exhausted) = search_threads(
+        document,
+        search,
+        row_scope,
+        SearchTitleBudget::new(MAX_SEARCH_TITLE_NODE_VISITS, MAX_SEARCH_TITLE_INPUT_CHARS),
+    );
+    let row_overflow = threads.len() > MAX_THREADS;
+    // Only an initial page with a usable prefix may recover from a cutoff.
+    if title_budget_exhausted && (continuation.is_some() || threads.is_empty()) {
+        return Err("Search response exceeded its title scan limit".into());
+    }
+    if row_overflow && continuation.is_some() {
+        return Err("Search response exceeded the 25-post page limit".into());
+    }
+    // A recognized first page may have zero results. There is no evidence for
+    // an empty terminal fragment, so require a result before ending pagination.
+    if threads.is_empty()
+        && (continuation.is_some()
+            || document
+                .select(&selector("search-results-page-tabs, search-sort-dropdown-menu"))
+                .next()
+                .is_none())
+    {
+        return Err("Response did not contain public search results".into());
+    }
+    let mut page = PageCapture {
+        url: search.to_string(),
+        scroll_y: 0.0,
+        threads: Vec::new(),
+        layout: Some("modern".into()),
+        layout_preference: None,
+        more_url: None,
+    };
+    let mut truncated = row_overflow || title_budget_exhausted;
+    if continuation.is_some() {
+        page.threads = threads;
+    } else {
+        // An initial document can still supply an ordered prefix, but must
+        // not advance beyond rows we could not return.
+        for thread in threads.into_iter().take(MAX_THREADS) {
+            page.threads.push(thread);
+            if serde_json::to_vec(&page)?.len() > MAX_SEARCH_CAPTURE_BYTES {
+                page.threads.pop();
+                if page.threads.is_empty() {
+                    return Err("Search response is too large".into());
+                }
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if !truncated && !aggregate_initial {
+        page.more_url = search_more_url(document, search, continuation)?;
+    }
+    if serde_json::to_vec(&page)?.len() > MAX_SEARCH_CAPTURE_BYTES {
+        return Err("Search response is too large".into());
+    }
+    page.validate()?;
+    Ok(page)
 }
 
 pub fn parse(
@@ -610,6 +865,9 @@ pub fn parse(
     searching: bool,
     post_id: Option<&str>,
 ) -> Result<PageCapture> {
+    if searching {
+        return parse_search(document, base, None);
+    }
     let mut page = PageCapture {
         url: base.to_string(),
         scroll_y: 0.0,
@@ -618,49 +876,129 @@ pub fn parse(
         layout_preference: None,
         more_url: None,
     };
-    if searching {
-        page.threads = search_threads(document, base);
-        // A search that matches nothing is still a recognizable results page.
-        if page.threads.is_empty()
-            && document
-                .select(&selector("search-results-page-tabs, search-sort-dropdown-menu"))
-                .next()
-                .is_none()
-        {
-            return Err("Response did not contain public search results".into());
+    let subreddit = listing_subreddit(base);
+    for post in document.select(&selector("shreddit-post")) {
+        if page.threads.len() >= MAX_THREADS {
+            break;
         }
-    } else {
-        let subreddit = listing_subreddit(base);
-        for post in document.select(&selector("shreddit-post")) {
-            if page.threads.len() >= MAX_THREADS {
-                break;
-            }
-            // A post page also lists related posts; only the opened one counts.
-            if post_id.is_some_and(|wanted| post.value().attr("id") != Some(wanted)) {
-                continue;
-            }
-            let Some(mut thread) = thread_from_post(post, base, &subreddit, post_id.is_some())
-            else {
-                continue;
-            };
-            if page.threads.iter().any(|existing| existing.id == thread.id) {
-                continue;
-            }
-            if post_id == Some(thread.id.as_str()) {
-                collect_comments(document, &mut thread);
-            }
-            page.threads.push(thread);
-            if serde_json::to_vec(&page)?.len() > 500000 {
-                page.threads.pop();
-                break;
-            }
+        // A post page also lists related posts; only the opened one counts.
+        if post_id.is_some_and(|wanted| post.value().attr("id") != Some(wanted)) {
+            continue;
         }
-        if page.threads.is_empty() {
-            return Err("Response did not contain public posts".into());
+        let Some(mut thread) = thread_from_post(post, base, &subreddit, post_id.is_some()) else {
+            continue;
+        };
+        if page.threads.iter().any(|existing| existing.id == thread.id) {
+            continue;
         }
+        if post_id == Some(thread.id.as_str()) {
+            collect_comments(document, &mut thread);
+        }
+        page.threads.push(thread);
+        if serde_json::to_vec(&page)?.len() > 500000 {
+            page.threads.pop();
+            break;
+        }
+    }
+    if page.threads.is_empty() {
+        return Err("Response did not contain public posts".into());
     }
     page.validate()?;
     Ok(page)
+}
+
+#[cfg(test)]
+mod search_title_tests {
+    use super::*;
+
+    #[test]
+    fn title_discovery_and_text_share_one_node_budget() {
+        let document = Html::parse_document(concat!(
+            r#"<a data-testid="search-post-with-content-preview" href="/r/rust/comments/preview/story/">Preview</a>"#,
+            r#"<div data-testid="search-sdui-post"><a data-testid="post-title" href="/r/rust/comments/first/story/">First</a></div>"#,
+            r#"<div data-testid="search-sdui-post"><a data-testid="post-title" href="/r/rust/comments/second/story/">Second<span>story</span></a></div>"#,
+        ));
+        let search = Url::parse("https://www.reddit.com/search/?q=rust").unwrap();
+        // Discovery costs two visits per card, even when the only link is
+        // the card itself. Reading the two titles adds two and four visits.
+        // A partially read title must not be included in the prefix.
+        let (prefix, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(11, 20));
+        assert!(cutoff);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].title, "First");
+
+        let (complete, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(12, 20));
+        assert!(!cutoff);
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete[0], prefix[0]);
+        assert_eq!(complete[1].title, "Second story");
+    }
+
+    #[test]
+    fn title_text_preserves_unicode_whitespace_and_character_truncation() {
+        let prefix = format!("  Café\u{2003}{}", "é".repeat(MAX_SEARCH_TITLE_CHARS - 6));
+        let document = Html::parse_fragment(&format!(
+            r#"<a aria-label="Unused">{prefix}<span>story</span><!-- note --></a>"#,
+        ));
+        let link = document.select(&selector("a")).next().unwrap();
+        // The first char of the span is inspected to decide whether to emit
+        // the final separator, even though the char itself is not emitted.
+        let mut budget = SearchTitleBudget::new(4, prefix.chars().count() + 1);
+        let title = search_title(link, &mut budget).unwrap();
+        assert_eq!(
+            title,
+            format!("Café {} ", "é".repeat(MAX_SEARCH_TITLE_CHARS - 6)),
+        );
+        assert_eq!(title, text(link, MAX_SEARCH_TITLE_CHARS));
+        assert_eq!(budget.remaining_visits, 0);
+        assert_eq!(budget.remaining_input_chars, 0); // No suffix was needed.
+    }
+
+    #[test]
+    fn title_uses_the_aria_label_only_after_finishing_the_text_walk() {
+        let document = Html::parse_fragment(r#"<a aria-label="  A story  "><!-- note --></a>"#);
+        let link = document.select(&selector("a")).next().unwrap();
+        let mut budget = SearchTitleBudget::new(1, 11);
+        assert_eq!(search_title(link, &mut budget), None);
+        let mut budget = SearchTitleBudget::new(2, 11);
+        assert_eq!(search_title(link, &mut budget).as_deref(), Some("  A story  "));
+    }
+
+    #[test]
+    fn title_input_budget_counts_trailing_unicode_whitespace() {
+        let document = Html::parse_fragment("<a aria-label=\"Unused\">É \u{2003}</a>");
+        let link = document.select(&selector("a")).next().unwrap();
+        let mut budget = SearchTitleBudget::new(2, 2);
+        assert_eq!(search_title(link, &mut budget), None);
+        let mut budget = SearchTitleBudget::new(2, 3);
+        assert_eq!(search_title(link, &mut budget).as_deref(), Some("É"));
+        assert_eq!(budget.remaining_input_chars, 0);
+    }
+
+    #[test]
+    fn title_input_budget_is_shared_across_visible_and_fallback_titles() {
+        let document = Html::parse_document(concat!(
+            r#"<div data-testid="search-sdui-post"><a data-testid="post-title" href="/r/rust/comments/first/story/">One</a></div>"#,
+            "<div data-testid=\"search-sdui-post\"><a data-testid=\"post-title\" href=\"/r/rust/comments/second/story/\" aria-label=\" É \">\u{2003}</a></div>",
+        ));
+        let search = Url::parse("https://www.reddit.com/search/?q=rust").unwrap();
+        // Three visible chars, one whitespace-only text char, and three
+        // label chars. The unfinished label must not become a result.
+        let (prefix, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(12, 6));
+        assert!(cutoff);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].title, "One");
+
+        let (complete, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(12, 7));
+        assert!(!cutoff);
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete[0], prefix[0]);
+        assert_eq!(complete[1].title, " É ");
+    }
 }
 
 #[cfg(test)]
