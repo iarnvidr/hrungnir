@@ -176,10 +176,12 @@
           ] };
           return { snapshot: { ...snap([thread]), focused_comment_ids: focusedOwners }, media: [], cache: { comments_hit: false, media_hit: true } };
         }
+        // Opt in to capturing the ordinary restore before its IPC completion.
+        const heldSnapshot = search.capturePostBeforeRelease ? snap([{ ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [] }]) : null;
         await wait(posts, args.id);
         completed.push(args.id);
         const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [{ id: 't1_parent', parent_id: args.id, body: 'A useful discussion, available before the video finishes.' }] };
-        return { snapshot: snap([thread]), media: [], cache: { comments_hit: false, media_hit: false } };
+        return { snapshot: heldSnapshot || snap([thread]), media: [], cache: { comments_hit: false, media_hit: false } };
       }
       if (command === 'fetch_link_article') {
         await wait(articles, args.id);

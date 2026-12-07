@@ -1779,8 +1779,9 @@
     try {
       const requestOwners = ownerGeneration(id);
       const result = await invoke('open_link_post', { url: value });
-      const thread = acceptThreadDownload(result, id, requestOwners);
-      mediaByThread.set(id, result.media);
+      const current = currentDownloadIfSuperseded(result, id, requestOwners);
+      const thread = current ? current.thread : acceptThreadDownload(result, id, requestOwners);
+      if (!current) mediaByThread.set(id, result.media);
       ensurePostTab(thread, id, { activate: !background });
       if (!background && transition === operationSequence) {
         activeId = id;
@@ -3770,11 +3771,21 @@
     const thread = currentThread();
   }
 
+  function currentDownloadIfSuperseded(result, id, requestOwners) {
+    if (ownerGeneration(id) === requestOwners) return null;
+    const thread = threadCache.get(id);
+    if (!thread || !loadedThreadIds.has(id) || thread.comments_status === 'not_loaded') return null;
+    validateThreadDownload(result, id, { allowNotLoaded: true });
+    return { cached: true, thread, media: mediaByThread.get(id) || [] };
+  }
+
   function getPostDownload(id) {
     let pending = postLoadsInFlight.get(id);
     if (!pending) {
       const requestOwners = ownerGeneration(id);
       pending = invoke('fetch_thread', { id, include_media: false }).then((result) => {
+        const current = currentDownloadIfSuperseded(result, id, requestOwners);
+        if (current) return current;
         const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true });
         if (result.media.length || !mediaByThread.has(id)) mediaByThread.set(id, result.media);
         return { cached: result.cache?.comments_hit === true, thread, media: result.media };
@@ -3794,11 +3805,8 @@
     if (!pending) {
       const requestOwners = ownerGeneration(id);
       pending = invoke('open_cached_thread', { id }).then((result) => {
-        validateThreadDownload(result, id, { allowNotLoaded: true });
-        const current = threadCache.get(id);
-        if (ownerGeneration(id) !== requestOwners && current && loadedThreadIds.has(id) && current.comments_status !== 'not_loaded') {
-          return { cached: true, thread: current, media: mediaByThread.get(id) || [] };
-        }
+        const current = currentDownloadIfSuperseded(result, id, requestOwners);
+        if (current) return current;
         const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
         const media = result.media;
         mediaByThread.set(id, media);
@@ -4003,9 +4011,10 @@
       const requestOwners = ownerGeneration(link.id);
       const result = await invoke('open_link_post', { url: link.url });
       if (transition !== operationSequence) return;
-      const thread = acceptThreadDownload(result, link.id, requestOwners);
-      const media = result.media;
-      mediaByThread.set(link.id, media);
+      const current = currentDownloadIfSuperseded(result, link.id, requestOwners);
+      const thread = current ? current.thread : acceptThreadDownload(result, link.id, requestOwners);
+      const media = current ? current.media : result.media;
+      if (!current) mediaByThread.set(link.id, media);
       activeId = link.id;
       pendingId = null;
       pendingAnchor = link.anchor || link.id;

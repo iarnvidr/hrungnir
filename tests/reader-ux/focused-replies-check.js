@@ -223,5 +223,39 @@ async (page) => {
     assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'cached restore superseded the refresh owner list');
     assert(await page.locator('[data-comment-id="t1_reply"]').count() === 1, 'cached restore reverted refreshed discussion');
   }
+  // Ordinary restores go through fetch_thread, rather than open_cached_thread.
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    search.comments = [{ id:'t1_parent', parent_id:'t3_article', body:'Cached parent' }];
+  });
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = [];
+    search.refreshHold = true;
+  });
+  await page.locator('.discussion-refresh').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.capturePostBeforeRelease = true;
+    search.focusedCommentIds = ['t1_parent'];
+    window.__ux.posts.delete('t3_article');
+  });
+  await page.locator('.post-tab-open').first().click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.search.releaseRefresh());
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
+  assert(await page.locator('[data-comment-id="t1_reply"]').count() === 1, 'ordinary restore reverted refreshed discussion');
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'ordinary restore restored a stale reply owner');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero']};
 }
