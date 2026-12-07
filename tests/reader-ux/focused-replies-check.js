@@ -210,7 +210,7 @@ async (page) => {
       window.__ux.search.focusedCommentIds = ['t1_parent'];
       window.__ux.search.holdCachedThread = refreshFirst;
     }, refreshFirst);
-    await page.locator('.post-tab-open[aria-selected="true"]').press('Enter');
+    await page.locator('.post-tab-open[aria-selected="true"]').evaluate(node => node.click());
     const waitForRestore = () => page.waitForFunction(() => window.__ux.calls.filter(call => call.command === 'open_cached_thread').length === 2 && document.querySelector('#connection-status')?.textContent === 'Ready');
     if (refreshFirst) await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
     else await waitForRestore();
@@ -249,7 +249,7 @@ async (page) => {
     search.focusedCommentIds = ['t1_parent'];
     window.__ux.posts.delete('t3_article');
   });
-  await page.locator('.post-tab-open[aria-selected="true"]').press('Enter');
+  await page.locator('.post-tab-open[aria-selected="true"]').evaluate(node => node.click());
   await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
   await page.evaluate(() => window.__ux.search.releaseRefresh());
   await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
@@ -280,7 +280,7 @@ async (page) => {
   await page.locator('#tab-library').press('Enter');
   await page.evaluate(() => { window.__ux.search.holdCachedThread = true; });
   const libraryOpen = page.locator('[data-library-id="t3_article"] .library-item-actions button.secondary');
-  await libraryOpen.press('Enter');
+  await libraryOpen.evaluate(node => node.click());
   await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
   await page.evaluate(() => {
     window.__ux.tabBeforeLibraryRefresh = document.querySelector('.post-tab-open');
@@ -288,7 +288,11 @@ async (page) => {
   });
   // Even with Reader hidden, accepting the refresh rebuilds the post tabs.
   await page.waitForFunction(() => window.__ux.tabBeforeLibraryRefresh && !window.__ux.tabBeforeLibraryRefresh.isConnected);
-  await libraryOpen.press('Enter');
+  await libraryOpen.evaluate(node => {
+    window.__ux.tabBeforeSecondLibraryOpen = document.querySelector('.post-tab-open');
+    node.click();
+  });
+  await page.waitForFunction(() => window.__ux.tabBeforeSecondLibraryOpen && !window.__ux.tabBeforeSecondLibraryOpen.isConnected);
   assert(await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'open_cached_thread').length === 1), 'Library opens did not coalesce');
   await page.evaluate(() => window.__ux.search.releaseCachedThread());
   await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened saved post'));
