@@ -747,12 +747,372 @@ fn global_search_includes_preview_cards_and_keeps_scope_and_deduplication() {
     assert_eq!(scoped_ids, ["t3_sdui", "t3_p1", "t3_p3"]);
 }
 
+const SEARCH_TABS: &str = "<search-results-page-tabs></search-results-page-tabs>";
+const SEARCH_SORT_DROPDOWN: &str = "<search-sort-dropdown-menu></search-sort-dropdown-menu>";
+
 #[test]
 fn search_without_results_is_valid_only_on_a_results_page() {
-    let empty = "<html><body><search-results-page-tabs></search-results-page-tabs><search-sort-dropdown-menu></search-sort-dropdown-menu></body></html>";
-    let page = reddit_html::parse(response("/search/?q=nothing&sort=new&t=week", empty)).unwrap();
-    assert!(page.threads.is_empty());
-    assert!(reddit_html::parse(response("/search/?q=nothing&sort=new&t=week", "<html><body></body></html>")).is_err());
+    let path = "/search/?q=nothing&sort=new&t=week";
+    for shell in [SEARCH_TABS, SEARCH_SORT_DROPDOWN] {
+        let page = reddit_html::parse(response(path, shell)).unwrap();
+        assert_eq!(page.layout.as_deref(), Some("modern"));
+        assert!(page.threads.is_empty());
+        assert!(page.more_url.is_none());
+    }
+    assert!(reddit_html::parse(response(path, "<html><body></body></html>")).is_err());
+}
+
+#[test]
+fn search_sort_dropdown_does_not_make_a_classic_listing_modern() {
+    let html = format!(
+        r#"{SEARCH_SORT_DROPDOWN}<div class="thing link" data-fullname="t3_a1"><a class="title" href="/r/rust/comments/a1/story/">Story</a></div>"#,
+    );
+    let page = reddit_html::parse(response("/r/rust/", &html)).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("classic"));
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_a1");
+}
+
+// Repository history (99ef2d8, c4dcf3f) uses faceplate-partial[src] for
+// search paging, including nested markers. These fixtures use synthetic cursors.
+fn search_marker(target: &str, content: &str) -> String {
+    let src = target.replace('&', "&amp;");
+    format!(r#"<faceplate-partial src="{src}">{content}</faceplate-partial>"#)
+}
+
+const GLOBAL_SEARCH: &str = "https://www.reddit.com/search/?q=rust+async";
+const GLOBAL_PARTIAL: &str =
+    "/svc/shreddit/search/?cursor=opaque1&q=rust%20async&sort=relevance&t=all";
+const SCOPED_SEARCH: &str =
+    "https://www.reddit.com/r/rust/search/?q=borrow+checker&restrict_sr=on&sort=new&t=week";
+const SCOPED_PARTIAL: &str =
+    "/svc/shreddit/r/rust/search/?cursor=opaque1&q=borrow%20checker&sort=new&t=week";
+
+#[test]
+fn global_search_advertises_only_the_scoped_target_and_keeps_it_internal() {
+    let html = format!(
+        "{}{}{}",
+        search_result("first", "rust", 3),
+        search_marker(GLOBAL_PARTIAL, ""),
+        search_marker(
+            "/svc/shreddit/search/?cursor=unrelated&q=rust&sort=new&t=all",
+            "",
+        ),
+    );
+    let page = reddit_html::parse(response_at(
+        "https://old.reddit.com/search/?q=rust+async&solution=ignored#ignored",
+        &html,
+    ))
+    .unwrap();
+    assert_eq!(page.url, GLOBAL_SEARCH);
+    assert_eq!(page.more_url.as_deref(), Some(GLOBAL_PARTIAL));
+    assert_eq!(page.threads[0].id, "t3_first");
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(!json.contains("more_url"));
+    assert!(!json.contains("/svc/shreddit/search"));
+    assert!(!json.contains("opaque1"));
+    assert!(reddit_html::parse(response(GLOBAL_PARTIAL, &html)).is_err());
+}
+
+#[test]
+fn recognized_search_shell_can_advertise_its_first_fragment_before_cards() {
+    let loader = search_marker(GLOBAL_PARTIAL, "");
+    for shell in [SEARCH_TABS, SEARCH_SORT_DROPDOWN] {
+        let html = format!("{shell}{loader}");
+        let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+        assert_eq!(page.layout.as_deref(), Some("modern"));
+        assert!(page.threads.is_empty());
+        assert_eq!(page.more_url.as_deref(), Some(GLOBAL_PARTIAL));
+    }
+    assert!(reddit_html::parse(response_at(GLOBAL_SEARCH, &loader)).is_err());
+}
+
+#[test]
+fn global_search_fragment_skips_the_echo_and_deduplicates_rows_and_next_cursor() {
+    let next = "/svc/shreddit/search/?q=rust+async&t=all&sort=relevance&cursor=opaque%32";
+    let echo = "/svc/shreddit/search/?q=rust+async&t=all&sort=relevance&cursor=opaque%31";
+    let content = format!(
+        "{}{}{}{}{}",
+        search_result("second", "rust", 0),
+        search_preview_result("third", "golang"),
+        search_preview_result("second", "rust"),
+        search_marker(&GLOBAL_PARTIAL.replace("opaque1", "opaque2"), ""),
+        search_marker(next, ""),
+    );
+    let html = search_marker(echo, &content);
+    let page = reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        "https://old.reddit.com/search/?q=rust+async&solution=ignored#ignored",
+    )
+    .unwrap();
+    assert_eq!(page.url, GLOBAL_SEARCH);
+    assert_eq!(page.layout.as_deref(), Some("modern"));
+    assert_eq!(page.more_url.as_deref(), Some(next));
+    let ids: Vec<_> = page.threads.iter().map(|thread| thread.id.as_str()).collect();
+    assert_eq!(ids, ["t3_second", "t3_third"]);
+    assert_eq!(page.threads[1].subreddit, "golang");
+    assert_eq!(page.threads[0].comments_status.as_deref(), Some("not_loaded"));
+    page.validate().unwrap();
+}
+
+#[test]
+fn community_search_fragment_keeps_only_its_community_and_can_end_paging() {
+    let good = search_preview_result("last", "Rust");
+    let bootstrap = format!(
+        "{}{}",
+        search_result("first", "rust", 3),
+        search_marker(&format!("https://www.reddit.com{SCOPED_PARTIAL}"), "")
+            .replacen(" src=", " method=\"GET\" src=", 1),
+    );
+    let page = reddit_html::parse(response_at(SCOPED_SEARCH, &bootstrap)).unwrap();
+    assert_eq!(page.more_url.as_deref(), Some(SCOPED_PARTIAL));
+
+    let html = format!(
+        "{}{}{}{}{}",
+        search_preview_result("external", "rust")
+            .replace("href=\"/r/", "href=\"https://example.com/r/"),
+        search_preview_result("outside", "golang"),
+        good,
+        search_marker(GLOBAL_PARTIAL, ""),
+        search_marker(&SCOPED_PARTIAL.replace("t=week", "t=month"), ""),
+    );
+    let page = reddit_html::parse_search_partial(response(SCOPED_PARTIAL, &html), SCOPED_SEARCH)
+        .unwrap();
+    assert_eq!(page.url, SCOPED_SEARCH);
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_last");
+    assert!(page.more_url.is_none());
+    page.validate().unwrap();
+
+    // Unlike listing captures, searches with restrict_sr=on are never aggregate.
+    let aggregate_parent = SCOPED_SEARCH.replace("/r/rust/", "/r/popular/");
+    let aggregate_target = SCOPED_PARTIAL.replace("/r/rust/", "/r/popular/");
+    assert!(reddit_html::parse_search_partial(response(&aggregate_target, &html), &aggregate_parent)
+        .is_err());
+}
+
+#[test]
+fn search_continuation_scope_is_checked_for_both_marker_and_capture() {
+    let card = search_preview_result("last", "rust");
+    for (from, to) in [
+        ("borrow%20checker", "other"),
+        ("/r/rust", "/r/golang"),
+        ("/r/rust", ""),
+        ("/search/", "/other/"),
+        ("sort=new", "sort=top"),
+        ("t=week", "t=month"),
+        ("cursor=opaque1", "cursor=opaque1&cursor=other"),
+        ("cursor=opaque1&", ""),
+        ("t=week", "t=week&unsupported=1"),
+        ("t=week", "t=week#fragment"),
+    ] {
+        let invalid = SCOPED_PARTIAL.replace(from, to);
+        let html = format!("{card}{}", search_marker(&invalid, ""));
+        let page = reddit_html::parse(response_at(SCOPED_SEARCH, &html)).unwrap();
+        assert!(page.more_url.is_none(), "advertised {invalid}");
+        assert!(
+            reddit_html::parse_search_partial(response(&invalid, &card), SCOPED_SEARCH).is_err(),
+            "accepted {invalid}"
+        );
+    }
+    for origin in [
+        "https://example.com",
+        "https://old.reddit.com",
+        "https://www.reddit.com:444",
+        "https://user@www.reddit.com",
+        "http://www.reddit.com",
+    ] {
+        let invalid = format!("{origin}{SCOPED_PARTIAL}");
+        let html = format!("{card}{}", search_marker(&invalid, ""));
+        let page = reddit_html::parse(response_at(SCOPED_SEARCH, &html)).unwrap();
+        assert!(page.more_url.is_none(), "advertised {invalid}");
+        assert!(
+            reddit_html::parse_search_partial(response_at(&invalid, &card), SCOPED_SEARCH).is_err(),
+            "accepted {invalid}"
+        );
+    }
+    for parent in [
+        "https://example.com/r/rust/search/?q=borrow+checker&restrict_sr=on&sort=new&t=week",
+        "https://www.reddit.com/r/rust/search/?q=borrow+checker&sort=new&t=week",
+        "https://www.reddit.com//r/rust/search/?q=borrow+checker&sort=new&t=week",
+        "https://www.reddit.com/r/rust/",
+    ] {
+        assert!(reddit_html::parse_search_partial(response(SCOPED_PARTIAL, &card), parent).is_err());
+    }
+}
+
+#[test]
+fn search_leaves_unsupported_controls_and_classic_markup_unpaged() {
+    let target = GLOBAL_PARTIAL.replace('&', "&amp;");
+    let html = format!(
+        r#"{}<a rel="next" href="{target}">next</a><faceplate-partial method="POST" src="{target}"></faceplate-partial>"#,
+        search_preview_result("first", "rust"),
+    );
+    assert!(reddit_html::parse(response_at(GLOBAL_SEARCH, &html))
+        .unwrap()
+        .more_url
+        .is_none());
+    let classic = format!(
+        r#"<div class="search-result-listing">No results</div>{}"#,
+        search_marker(GLOBAL_PARTIAL, ""),
+    );
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &classic)).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("classic"));
+    assert!(page.more_url.is_none());
+}
+
+#[test]
+fn ambiguous_search_cursors_disable_initial_paging_but_reject_fragments() {
+    let next = search_marker(&GLOBAL_PARTIAL.replace("opaque1", "opaque2"), "");
+    let other = search_marker(&GLOBAL_PARTIAL.replace("opaque1", "opaque3"), "");
+    let html = format!(
+        "{}{next}{}{other}",
+        search_result("first", "rust", 0),
+        search_preview_result("second", "golang"),
+    );
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(page.url, GLOBAL_SEARCH);
+    assert_eq!(page.layout.as_deref(), Some("modern"));
+    let ids: Vec<_> = page.threads.iter().map(|thread| thread.id.as_str()).collect();
+    assert_eq!(ids, ["t3_first", "t3_second"]);
+    assert!(page.more_url.is_none());
+    assert!(err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        GLOBAL_SEARCH,
+    ))
+    .contains("ambiguous"));
+}
+
+#[test]
+fn search_continuation_rejects_a_nonadvancing_cursor() {
+    let card = search_preview_result("result", "rust");
+    let html = search_marker(
+        "/svc/shreddit/search/?t=all&sort=relevance&q=rust+async&cursor=opaque%31",
+        &card,
+    );
+    assert!(err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        GLOBAL_SEARCH,
+    ))
+    .contains("did not advance"));
+}
+
+#[test]
+fn search_continuation_rejects_empty_and_verification_fragments() {
+    let next = search_marker(&GLOBAL_PARTIAL.replace("opaque1", "opaque2"), "");
+    let dropdown_with_next = format!("{SEARCH_SORT_DROPDOWN}{next}");
+    for html in [
+        "",
+        "<p>Sign in to continue</p>",
+        SEARCH_TABS,
+        SEARCH_SORT_DROPDOWN,
+        dropdown_with_next.as_str(),
+    ] {
+        assert!(reddit_html::parse_search_partial(response(GLOBAL_PARTIAL, html), GLOBAL_SEARCH)
+            .is_err());
+    }
+    let verification = format!(
+        "<form><input name='js_challenge'></form>{}",
+        search_preview_result("result", "rust"),
+    );
+    let error = err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &verification),
+        GLOBAL_SEARCH,
+    ));
+    assert!(reddit_html::is_interim(&error));
+}
+
+#[test]
+fn unique_row_overflow_keeps_the_initial_prefix_but_rejects_fragments() {
+    let mut html: String = (0..25)
+        .map(|index| search_preview_result(&format!("row{index}"), "rust"))
+        .collect();
+    html.push_str(&search_result("row0", "rust", 0));
+    let next = GLOBAL_PARTIAL.replace("opaque1", "opaque2");
+    html.push_str(&search_marker(&next, ""));
+    let initial = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    let fragment =
+        reddit_html::parse_search_partial(response(GLOBAL_PARTIAL, &html), GLOBAL_SEARCH).unwrap();
+    for page in [&initial, &fragment] {
+        assert_eq!(page.threads.len(), 25);
+        for (index, thread) in page.threads.iter().enumerate() {
+            assert_eq!(thread.id, format!("t3_row{index}"));
+        }
+        assert_eq!(page.more_url.as_deref(), Some(next.as_str()));
+    }
+
+    html.push_str(&search_preview_result("overflow", "rust"));
+    let prefix = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(prefix.threads, initial.threads);
+    assert!(prefix.more_url.is_none());
+    assert!(err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        GLOBAL_SEARCH,
+    ))
+    .contains("25-post page limit"));
+}
+
+fn search_result_with_slug(id: &str, slug_bytes: usize) -> String {
+    // The permalink appears in two serialized fields.
+    let slug = "x".repeat(slug_bytes);
+    search_preview_result(id, "rust").replace("/story/", &format!("/{slug}/"))
+}
+
+#[test]
+fn search_rejects_an_oversized_first_row() {
+    let html = search_result_with_slug("oversized", 260_000);
+    assert!(err_of(reddit_html::parse(response_at(GLOBAL_SEARCH, &html))).contains("too large"));
+    assert!(err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        GLOBAL_SEARCH,
+    ))
+    .contains("too large"));
+}
+
+#[test]
+fn late_search_byte_overflow_keeps_the_initial_prefix_but_rejects_fragments() {
+    let next = GLOBAL_PARTIAL.replace("opaque1", "opaque2");
+    let html = format!(
+        "{}{}{}{}",
+        search_preview_result("first", "rust"),
+        search_result_with_slug("oversized", 260_000),
+        search_preview_result("last", "rust"),
+        search_marker(&next, ""),
+    );
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_first");
+    assert!(page.more_url.is_none());
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 500_000);
+    assert!(err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        GLOBAL_SEARCH,
+    ))
+    .contains("too large"));
+}
+
+#[test]
+fn search_byte_budget_applies_to_the_whole_capture() {
+    // Both rows fit in isolation but their combined serialized size exceeds the cap.
+    let first = search_result_with_slug("first", 130_000);
+    let second = search_result_with_slug("second", 130_000);
+    let next = GLOBAL_PARTIAL.replace("opaque1", "opaque2");
+    let marker = search_marker(&next, "");
+    let baseline = reddit_html::parse(response_at(GLOBAL_SEARCH, &format!("{first}{marker}")))
+        .unwrap();
+    assert_eq!(baseline.threads.len(), 1);
+    assert_eq!(baseline.more_url.as_deref(), Some(next.as_str()));
+
+    let html = format!("{first}{second}{marker}");
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(page.threads, baseline.threads);
+    assert!(page.more_url.is_none());
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 500_000);
+    assert!(err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        GLOBAL_SEARCH,
+    ))
+    .contains("too large"));
 }
 
 #[test]

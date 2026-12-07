@@ -15,6 +15,8 @@ pub const MAX_THREADS: usize = 25;
 const MAX_COMMENTS: usize = 300;
 const MAX_COMMENT_BODY_BYTES: usize = 350_000;
 const MAX_FOCUSED_PERMALINK_BYTES: usize = 2048;
+const MAX_SEARCH_TARGET_BYTES: usize = 4096;
+const MAX_SEARCH_CAPTURE_BYTES: usize = 500_000;
 
 fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url> {
     let url = Url::parse(input).ok()?;
@@ -261,7 +263,7 @@ pub fn parse_focused_comment_page(
     Ok(descendants)
 }
 
-pub fn is_modern(document: &Html) -> bool {
+pub fn is_modern(document: &Html, searching: bool) -> bool {
     document
         .select(&selector(
             "shreddit-post, shreddit-comment-tree, \
@@ -271,6 +273,11 @@ pub fn is_modern(document: &Html) -> bool {
         ))
         .next()
         .is_some()
+        || (searching
+            && document
+                .select(&selector("search-sort-dropdown-menu"))
+                .next()
+                .is_some())
 }
 
 /// A server-rendered listing holds only a few posts and names the read-only
@@ -292,6 +299,81 @@ pub fn more_posts_url(document: &Html, listing: &Url) -> Option<String> {
                 .then(|| format!("{}?{}", url.path(), url.query().unwrap_or_default()))
         })
         .next()
+}
+
+pub(crate) fn search_continuation_matches(search: &Url, url: &Url) -> bool {
+    !search.path().starts_with("//")
+        && url.as_str().len() <= MAX_SEARCH_TARGET_BYTES
+        && url.origin() == search.origin()
+        && url.fragment().is_none()
+        && crate::browsing::search_partial_matches(search, url)
+}
+
+fn search_cursor(url: &Url) -> Option<std::borrow::Cow<'_, str>> {
+    // Only called after validation has established a unique, nonempty cursor.
+    url.query_pairs()
+        .find_map(|(key, value)| (key == "cursor").then_some(value))
+}
+
+fn search_more_url(
+    document: &Html,
+    search: &Url,
+    continuation: Option<&Url>,
+) -> Result<Option<String>> {
+    let current_cursor = continuation.and_then(search_cursor);
+    let base = continuation.unwrap_or(search);
+    let mut saw_current = false;
+    let mut next: Option<(String, String)> = None;
+    // The historical native search parser used faceplate-partial[src],
+    // including fragments that echo their own cursor around another partial.
+    // Do not infer a target from a button, link or last post ID.
+    for partial in document.select(&selector("faceplate-partial[src]")) {
+        let marker = partial.value();
+        if marker
+            .attr("method")
+            .is_some_and(|method| !method.eq_ignore_ascii_case("get"))
+        {
+            continue;
+        }
+        let Some(url) = marker
+            .attr("src")
+            .filter(|src| src.len() <= MAX_SEARCH_TARGET_BYTES && !src.trim().is_empty())
+            .and_then(|src| base.join(src).ok())
+            .filter(|url| search_continuation_matches(search, url))
+        else {
+            continue;
+        };
+        let Some(cursor) = search_cursor(&url) else {
+            continue;
+        };
+        let cursor_value: &str = &cursor;
+        if current_cursor.as_deref() == Some(cursor_value) {
+            saw_current = true;
+            continue;
+        }
+        if next
+            .as_ref()
+            .is_some_and(|(previous, _)| previous.as_str() != cursor_value)
+        {
+            // Conflicting markers make a fragment unusable for merging, but
+            // on the initial document only the continuation is unusable.
+            return if continuation.is_some() {
+                Err("Search response contained ambiguous next cursors".into())
+            } else {
+                Ok(None)
+            };
+        }
+        // Repeated markers with the same decoded cursor are one target. Keep
+        // the last marker as in the source parser, without rewriting its query.
+        next = Some((
+            cursor.into_owned(),
+            url[url::Position::BeforePath..].to_owned(),
+        ));
+    }
+    if saw_current && next.is_none() {
+        return Err("Search continuation did not advance".into());
+    }
+    Ok(next.map(|(_, target)| target))
 }
 
 fn permalink_parts(permalink: &Url) -> Option<(String, String)> {
@@ -528,7 +610,9 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
     for result in document.select(&selector(
         "[data-testid=\"search-sdui-post\"], [data-testid=\"search-post-with-content-preview\"]",
     )) {
-        if threads.len() >= MAX_THREADS {
+        // Keep a 26th unique row as an overflow sentinel, so the caller
+        // cannot advance past otherwise valid results that were dropped.
+        if threads.len() > MAX_THREADS {
             break;
         }
         let Some(link) = result
@@ -543,6 +627,7 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
             .value()
             .attr("href")
             .and_then(|href| resolve(base, href))
+            .filter(|url| crate::browsing::reddit_url(url))
             .and_then(|href| Url::parse(&href).ok())
         else {
             continue;
@@ -550,7 +635,7 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
         let Some((subreddit, id)) = permalink_parts(&permalink) else {
             continue;
         };
-        if !accepts(&scope, &subreddit) {
+        if !scope.is_empty() && !scope.eq_ignore_ascii_case(&subreddit) {
             continue;
         }
         if result
@@ -598,12 +683,80 @@ fn search_threads(document: &Html, base: &Url) -> Vec<Thread> {
     threads
 }
 
+/// Parse a search document or a fragment whose service URL was already
+/// validated by reddit_html. All rows are attributed to the parent search.
+pub(crate) fn parse_search(
+    document: &Html,
+    search: &Url,
+    continuation: Option<&Url>,
+) -> Result<PageCapture> {
+    // A doubled leading slash can pass the existing path grammar while
+    // bypassing the literal /r/ prefix used to detect a community restriction.
+    if search.path().starts_with("//") {
+        return Err("Invalid public search path".into());
+    }
+    crate::browsing::validate_search_url(search)?;
+    let threads = search_threads(document, search);
+    let row_overflow = threads.len() > MAX_THREADS;
+    if row_overflow && continuation.is_some() {
+        return Err("Search response exceeded the 25-post page limit".into());
+    }
+    // A recognized first page may have zero results. There is no evidence for
+    // an empty terminal fragment, so require a result before ending pagination.
+    if threads.is_empty()
+        && (continuation.is_some()
+            || document
+                .select(&selector("search-results-page-tabs, search-sort-dropdown-menu"))
+                .next()
+                .is_none())
+    {
+        return Err("Response did not contain public search results".into());
+    }
+    let mut page = PageCapture {
+        url: search.to_string(),
+        scroll_y: 0.0,
+        threads: Vec::new(),
+        layout: Some("modern".into()),
+        layout_preference: None,
+        more_url: None,
+    };
+    let mut truncated = row_overflow;
+    if continuation.is_some() {
+        page.threads = threads;
+    } else {
+        // An initial document can still supply an ordered prefix, but must
+        // not advance beyond rows we could not return.
+        for thread in threads.into_iter().take(MAX_THREADS) {
+            page.threads.push(thread);
+            if serde_json::to_vec(&page)?.len() > MAX_SEARCH_CAPTURE_BYTES {
+                page.threads.pop();
+                if page.threads.is_empty() {
+                    return Err("Search response is too large".into());
+                }
+                truncated = true;
+                break;
+            }
+        }
+    }
+    if !truncated {
+        page.more_url = search_more_url(document, search, continuation)?;
+    }
+    if serde_json::to_vec(&page)?.len() > MAX_SEARCH_CAPTURE_BYTES {
+        return Err("Search response is too large".into());
+    }
+    page.validate()?;
+    Ok(page)
+}
+
 pub fn parse(
     document: &Html,
     base: &Url,
     searching: bool,
     post_id: Option<&str>,
 ) -> Result<PageCapture> {
+    if searching {
+        return parse_search(document, base, None);
+    }
     let mut page = PageCapture {
         url: base.to_string(),
         scroll_y: 0.0,
@@ -612,46 +765,32 @@ pub fn parse(
         layout_preference: None,
         more_url: None,
     };
-    if searching {
-        page.threads = search_threads(document, base);
-        // A search that matches nothing is still a recognizable results page.
-        if page.threads.is_empty()
-            && document
-                .select(&selector("search-results-page-tabs, search-sort-dropdown-menu"))
-                .next()
-                .is_none()
-        {
-            return Err("Response did not contain public search results".into());
+    let subreddit = listing_subreddit(base);
+    for post in document.select(&selector("shreddit-post")) {
+        if page.threads.len() >= MAX_THREADS {
+            break;
         }
-    } else {
-        let subreddit = listing_subreddit(base);
-        for post in document.select(&selector("shreddit-post")) {
-            if page.threads.len() >= MAX_THREADS {
-                break;
-            }
-            // A post page also lists related posts; only the opened one counts.
-            if post_id.is_some_and(|wanted| post.value().attr("id") != Some(wanted)) {
-                continue;
-            }
-            let Some(mut thread) = thread_from_post(post, base, &subreddit, post_id.is_some())
-            else {
-                continue;
-            };
-            if page.threads.iter().any(|existing| existing.id == thread.id) {
-                continue;
-            }
-            if post_id == Some(thread.id.as_str()) {
-                collect_comments(document, &mut thread);
-            }
-            page.threads.push(thread);
-            if serde_json::to_vec(&page)?.len() > 500000 {
-                page.threads.pop();
-                break;
-            }
+        // A post page also lists related posts; only the opened one counts.
+        if post_id.is_some_and(|wanted| post.value().attr("id") != Some(wanted)) {
+            continue;
         }
-        if page.threads.is_empty() {
-            return Err("Response did not contain public posts".into());
+        let Some(mut thread) = thread_from_post(post, base, &subreddit, post_id.is_some()) else {
+            continue;
+        };
+        if page.threads.iter().any(|existing| existing.id == thread.id) {
+            continue;
         }
+        if post_id == Some(thread.id.as_str()) {
+            collect_comments(document, &mut thread);
+        }
+        page.threads.push(thread);
+        if serde_json::to_vec(&page)?.len() > 500000 {
+            page.threads.pop();
+            break;
+        }
+    }
+    if page.threads.is_empty() {
+        return Err("Response did not contain public posts".into());
     }
     page.validate()?;
     Ok(page)

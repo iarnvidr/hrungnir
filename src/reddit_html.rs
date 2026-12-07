@@ -170,6 +170,29 @@ pub fn parse_listing_partial(
     crate::reddit_modern::parse_partial(&Html::parse_document(&html), &listing, limit)
 }
 
+/// Parse a captured modern search fragment under its parent search URL.
+/// The service URL must match the canonical search scope; it is not a page URL.
+/// A valid fragment with no advancing marker has no `more_url`. An echoed
+/// cursor alone is an error, not the end of paging. Callers must separately
+/// match the captured cursor to the particular request they are awaiting.
+pub fn parse_search_partial(
+    response: crate::response_capture::CapturedResponse,
+    search_url: &str,
+) -> Result<PageCapture> {
+    let search = Url::parse(&classic_url(search_url)?)?;
+    let continuation =
+        Url::parse(&response.url).map_err(|_| "Invalid search continuation response URL")?;
+    if !crate::reddit_modern::search_continuation_matches(&search, &continuation) {
+        return Err("Response was not a continuation of the active public search".into());
+    }
+    let html = decode(&response)?;
+    let document = Html::parse_document(&html);
+    if let Some(waiting) = interim_page(&document, false) {
+        return Err(format!("{INTERIM}{waiting}").into());
+    }
+    crate::reddit_modern::parse_search(&document, &search, Some(&continuation))
+}
+
 #[cfg(test)]
 mod classic_comment_count_tests {
     use super::*;
@@ -347,7 +370,7 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
     if let Some(waiting) = interim_page(&document, post_id.is_some()) {
         return Err(format!("{INTERIM}{waiting}").into());
     }
-    if crate::reddit_modern::is_modern(&document) {
+    if crate::reddit_modern::is_modern(&document, searching) {
         let mut page =
             crate::reddit_modern::parse(&document, &base, searching, post_id.as_deref())?;
         if !searching && post_id.is_none() {
