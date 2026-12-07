@@ -343,11 +343,30 @@ fn stages_only_the_exact_target_in_the_active_generation() {
 
 #[test]
 fn failed_attempts_can_retry_the_same_token_and_target() {
+    let fixture = SearchStore::new();
+    let store = &fixture.store;
+    let first = reddit_html::parse(captured(PRIMARY, 0, &card("first"))).unwrap();
+    store
+        .capture_page(&serde_json::to_string(&first).unwrap())
+        .unwrap();
+    let cached = store.read("t3_first").unwrap().unwrap();
+    let position = store.browser_position().unwrap();
     let now = Instant::now();
     let deadline = now + TOKEN_TTL;
     let mut pages = SearchPages::default();
     let token = issue(&mut pages, now);
     let request = pages.lookup(PRIMARY, &token, now).unwrap().request.clone();
+    let assert_unchanged = |pages: &SearchPages| {
+        let entry = pages.lookup(PRIMARY, &token, now).unwrap();
+        assert!(entry.request == request);
+        assert_eq!(entry.seen, BTreeSet::from([seen_id("t3_first")]));
+        assert!(entry.consumed.is_empty());
+        assert_eq!(entry.expires, deadline);
+        assert_eq!(pages.0.len(), 1);
+        assert_eq!(store.read("t3_first").unwrap().as_ref(), Some(&cached));
+        assert!(store.read("t3_next").unwrap().is_none());
+        assert_eq!(store.browser_position().unwrap(), position);
+    };
     let html = format!("{}{}", card("next"), marker(LAST));
 
     let timeout = retire(staged(&request, 1, &html), now, now, Ok(()));
@@ -378,6 +397,16 @@ fn failed_attempts_can_retry_the_same_token_and_target() {
         marker(&NEXT.replace("cursor=next", "cursor=%6Eext")),
     );
     let echo = retire(staged(&request, 6, &echo), now, deadline, Ok(()));
+    let broken_marker = |generation, route: &str| {
+        let html = format!("{}{}", card("next"), marker(route));
+        retire(staged(&request, generation, &html), now, deadline, Ok(()))
+    };
+    let repeats = format!("{}&%71=rust%20async", LAST.replace("/r/rust/", "/r/RuSt/"));
+    let cutoff = format!(
+        "{}?cursor={}",
+        LAST.split_once('?').unwrap().0,
+        "x".repeat(MAX_SEARCH_TARGET_BYTES),
+    );
 
     for (failure, message) in [
         (timeout, TIMEOUT),
@@ -386,6 +415,8 @@ fn failed_attempts_can_retry_the_same_token_and_target() {
         (parse, "25-post"),
         (invalid_next, "invalid next continuation"),
         (echo, "did not advance"),
+        (broken_marker(7, &repeats), "invalid next continuation"),
+        (broken_marker(8, &cutoff), "invalid next continuation"),
     ] {
         let error = pages
             .advance(
@@ -398,34 +429,38 @@ fn failed_attempts_can_retry_the_same_token_and_target() {
             )
             .unwrap_err();
         assert!(error.contains(message), "{error}");
-        assert!(pages.lookup(PRIMARY, &token, now).unwrap().request == request);
+        assert_unchanged(&pages);
     }
 
     let failed_commit = pages.advance(
         PRIMARY,
         &token,
         &request,
-        retire(staged(&request, 7, &html), now, deadline, Ok(())),
+        retire(staged(&request, 9, &html), now, deadline, Ok(())),
         |_| Err("Mock cache failure".into()),
         now,
     );
     assert_eq!(failed_commit.unwrap_err(), "Mock cache failure");
-    assert!(pages.lookup(PRIMARY, &token, now).unwrap().request == request);
+    assert_unchanged(&pages);
 
     let success = pages
         .advance(
             PRIMARY,
             &token,
             &request,
-            retire(staged(&request, 8, &html), now, deadline, Ok(())),
+            retire(staged(&request, 10, &html), now, deadline, Ok(())),
             |page| {
                 assert_eq!(page.threads[0].id, "t3_next");
-                Ok(())
+                store
+                    .capture_search_fragment(&serde_json::to_string(page).unwrap())
+                    .map_err(|e| e.to_string())
             },
             now,
         )
         .unwrap();
     assert_eq!(success.posts[0].id, "t3_next");
+    assert!(store.read("t3_next").unwrap().is_some());
+    assert_eq!(store.browser_position().unwrap(), position);
     let next_token = success.search_page.cursor.unwrap();
     assert_ne!(token, next_token);
     assert!(pages.lookup(PRIMARY, &token, now).is_err());

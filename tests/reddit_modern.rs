@@ -963,6 +963,105 @@ fn invalid_same_scope_search_markers_leave_the_first_page_usable_but_reject_frag
 }
 
 #[test]
+fn repeated_identity_and_community_case_recognize_invalid_markers_only() {
+    let card = search_preview_result("result", "rust");
+    let next = SCOPED_PARTIAL.replace("opaque1", "opaque2");
+    let case_only = next.replace("/r/rust/", "/r/RuSt/");
+    for invalid in [
+        format!("{next}&%71=borrow+checker"),
+        format!("{next}&s%6Frt=%6Eew"),
+        format!("{next}&%74=w%65ek"),
+        case_only.clone(),
+        format!("{case_only}&%71=borrow+checker&sort=new&t=week"),
+    ] {
+        let html = format!("{card}{}", search_marker(&invalid, ""));
+        let initial = reddit_html::parse(response_at(SCOPED_SEARCH, &html)).unwrap();
+        assert_eq!(initial.threads.len(), 1);
+        assert!(initial.more_url.is_none(), "advertised {invalid}");
+        assert!(reddit_html::parse_search_partial(response(&invalid, &card), SCOPED_SEARCH).is_err());
+        let error = err_of(reddit_html::parse_search_partial(
+            response(SCOPED_PARTIAL, &html), SCOPED_SEARCH,
+        ));
+        assert!(error.contains("invalid next continuation"), "{invalid}: {error}");
+    }
+}
+
+#[test]
+fn conflicting_or_lossy_identity_repeats_do_not_identify_a_loader() {
+    let parent = SCOPED_SEARCH.replace("borrow+checker", "%25+%EF%BF%BD");
+    let current = SCOPED_PARTIAL.replace("borrow%20checker", "%25+%EF%BF%BD");
+    let card = search_preview_result("result", "rust");
+    for field in ["q=other", "%71=%25+%FF", "q=%+%EF%BF%BD", "sort=top", "t=month"] {
+        for invalid in [
+            format!("{current}&{field}"),
+            current.replacen('?', &format!("?{field}&"), 1),
+        ] {
+            let html = format!("{card}{}", search_marker(&invalid, ""));
+            let fragment =
+                reddit_html::parse_search_partial(response(&current, &html), &parent).unwrap();
+            assert_eq!(fragment.threads.len(), 1);
+            assert!(fragment.more_url.is_none(), "advertised {invalid}");
+        }
+    }
+}
+
+#[test]
+fn oversized_search_markers_require_bounded_evidence_that_they_are_unrelated() {
+    let card = search_preview_result("result", "rust");
+    let (path, _) = SCOPED_PARTIAL.split_once('?').unwrap();
+    let padding = "x".repeat(browsing::MAX_SEARCH_TARGET_BYTES);
+    let next = SCOPED_PARTIAL.replace("opaque1", "opaque2");
+    // Empty form fields do not affect a valid query at the inclusive limit.
+    let at_query_limit = format!(
+        "{next}{}",
+        "&".repeat(2048 - next.split_once('?').unwrap().1.len()),
+    );
+    let at_target_limit = format!(
+        "{}{next}",
+        " ".repeat(browsing::MAX_SEARCH_TARGET_BYTES - next.len()),
+    );
+    for (valid, expected) in [(&at_query_limit, &at_query_limit), (&at_target_limit, &next)] {
+        let html = format!("{card}{}", search_marker(valid, ""));
+        let fragment =
+            reddit_html::parse_search_partial(response(SCOPED_PARTIAL, &html), SCOPED_SEARCH).unwrap();
+        assert_eq!(fragment.more_url.as_deref(), Some(expected.as_str()));
+    }
+
+    for (invalid, unrelated) in [
+        (format!("{at_query_limit}&"), false),
+        (format!(" {at_target_limit}"), false),
+        (format!("{next}&extra={padding}"), false),
+        (format!("{path}?cursor={padding}&q=other&sort=new&t=week"), false),
+        (format!("{path}?cursor={}&q=other&sort=new&t=week", "x".repeat(2048)), false),
+        // The raw query fits, but URL percent-encoding pushes the conflicting
+        // identity beyond the bounded scan of the normalized query.
+        (format!("{path}?cursor={}&q=other&sort=new&t=week", "é".repeat(400)), false),
+        (format!("{path}?q=other&cursor={}", "x".repeat(2048)), true),
+        (format!("{path}?q=other&cursor={padding}"), true),
+        (format!("{path}?q=borrow%20checker&q=other&cursor={padding}"), true),
+        (format!("{}?cursor={padding}", path.replace("/rust/", "/go/")), true),
+        (format!("https://example.com{path}?cursor={padding}"), true),
+        (format!("{}{next}", " ".repeat(browsing::MAX_SEARCH_TARGET_BYTES)), false),
+        (format!("{path}{padding}/../?q=other"), false),
+        (format!("/{}é?q=other", "x".repeat(browsing::MAX_SEARCH_TARGET_BYTES - 2)), false),
+        (format!("{path}?q=other#{padding}"), true),
+    ] {
+        let html = format!("{card}{}", search_marker(&invalid, ""));
+        let initial = reddit_html::parse(response_at(SCOPED_SEARCH, &html)).unwrap();
+        assert_eq!(initial.threads.len(), 1);
+        assert!(initial.more_url.is_none());
+        let fragment =
+            reddit_html::parse_search_partial(response(SCOPED_PARTIAL, &html), SCOPED_SEARCH);
+        if unrelated {
+            assert!(fragment.unwrap().more_url.is_none());
+        } else {
+            let error = err_of(fragment);
+            assert!(error.contains("invalid next continuation"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn community_search_fragment_keeps_only_its_community_and_can_end_paging() {
     let good = search_preview_result("last", "Rust");
     let bootstrap = format!(
