@@ -6,8 +6,13 @@ const GENERATION: u64 = 7;
 const POST: &str = "t3_a1";
 const FOCUS: &str = "t1_focus";
 const TARGET: &str = "https://www.reddit.com/r/soccer/comments/a1/comment/focus";
+const DETAIL: &str = "https://www.reddit.com/r/soccer/comments/a1/cached_slug/";
+const DETAIL_HTML: &str = concat!(
+    r#"<shreddit-post id="t3_a1" post-title="Cached title" permalink="/r/soccer/comments/a1/cached_slug/" comment-count="999"><div slot="text-body"><p class="md">Cached body</p></div><div slot="post-media-container"><video src="https://v.redd.it/example/DASH_720.mp4"></video></div></shreddit-post>"#,
+    r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t3_a1" permalink="/r/soccer/comments/a1/comment/focus"><div slot="comment">Cached focus</div></shreddit-comment>"#,
+);
 const MARKER: &str = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t3_a1"></shreddit-comment>"#;
-const CHILD: &str = r#"<shreddit-comment thingid="t1_child" postid="t3_a1" parentid="t1_focus"><div slot="comment">branchneedle</div></shreddit-comment>"#;
+const CHILD: &str = r#"<shreddit-comment thingid="t1_child" postid="t3_a1" parentid="t1_focus" permalink="/r/soccer/comments/a1/comment/child"><div slot="comment">branchneedle</div></shreddit-comment>"#;
 
 struct Fixture {
     dir: PathBuf,
@@ -25,7 +30,7 @@ impl Fixture {
         ));
         std::fs::create_dir(&dir).unwrap();
         let store = DesktopStore::new(dir.join("cache.sqlite"));
-        let original = serde_json::from_value(serde_json::json!({
+        let seed: Thread = serde_json::from_value(serde_json::json!({
             "id": POST, "subreddit": "soccer", "title": "Cached title", "body": "Cached body",
             "captured_at": (reddit_offline::diagnostics::now_ms() / 1000) - 60,
             "comments": [
@@ -40,7 +45,12 @@ impl Fixture {
         }))
         .unwrap();
         let mut cache = Cache::open(store.path()).unwrap();
-        cache.import(&original, PAYLOAD_BUDGET).unwrap();
+        cache.import(&seed, PAYLOAD_BUDGET).unwrap();
+        assert!(FocusedCommentRequest::from_cache(&store, POST.into(), FOCUS.into()).is_err());
+        store.capture_native_page(reddit_offline::reddit_html::parse_native(
+            captured(DETAIL, DETAIL_HTML),
+        ).unwrap()).unwrap();
+        let original = cache.read(POST).unwrap().unwrap();
         cache.save_position(POST, FOCUS).unwrap();
         Self {
             dir,
@@ -55,10 +65,10 @@ impl Fixture {
 
     fn progress(&self) -> Progress {
         let request = self.request(POST, FOCUS).unwrap();
-        assert_eq!(request.url, TARGET);
+        assert_eq!(request.url(), TARGET);
         Progress {
             generation: GENERATION,
-            url: request.url.clone(),
+            url: request.url().to_owned(),
             focused: Some(FocusedCapture {
                 request,
                 comments: None,
@@ -229,7 +239,9 @@ fn full_branch_capture_appends_only_its_parsed_delta_and_updates_search() {
     assert_eq!(response.added, 1);
     let cached = fixture.cached();
     assert_eq!(response.thread, cached);
-    assert!(cached.captured_at > fixture.original.captured_at);
+    assert!(cached.captured_at >= fixture.original.captured_at);
+    assert!(fixture.request(POST, "t1_child").is_err());
+    assert!(fixture.request(POST, FOCUS).is_ok());
     let before = fixture.original.comments.len();
     assert_eq!(cached.comments.len(), before + 1);
     assert_eq!(&cached.comments[..before], fixture.original.comments.as_slice());
@@ -265,7 +277,7 @@ fn empty_and_duplicate_only_deltas_succeed_without_altering_discussion() {
         assert_eq!(response.added, 0);
         let mut cached = fixture.cached();
         assert_eq!(response.thread, cached);
-        assert!(cached.captured_at > fixture.original.captured_at);
+        assert!(cached.captured_at >= fixture.original.captured_at);
         cached.captured_at = fixture.original.captured_at;
         assert_eq!(cached, fixture.original);
     }
@@ -375,6 +387,7 @@ fn preflight_requires_valid_cached_ids() {
         ("t3_a2", FOCUS),
         ("/r/soccer/", FOCUS),
         (POST, "t1_unknown"), // A known missing ID is not a cached comment.
+        (POST, "t1_other"),   // A retained but unwitnessed owner is not eligible.
         (POST, "t1_"),
         (POST, "t1_a/b"),
         (POST, "t1_abcdefghijklmnopqrstuvwxyz1234"),
@@ -398,7 +411,9 @@ fn preflight_rejects_ineligible_rows_without_mutating_them() {
             }
             _ => unreachable!(),
         }
-        cache.import(&fixture.original, PAYLOAD_BUDGET).unwrap();
+        if condition != "keep-forever" {
+            cache.import(&fixture.original, PAYLOAD_BUDGET).unwrap();
+        }
         assert!(fixture.request(POST, FOCUS).is_err(), "{condition}");
         assert_eq!(fixture.cached(), fixture.original);
     }
@@ -409,6 +424,9 @@ fn merge_rechecks_eligibility_and_ancestry_after_acquisition() {
     for (change, expected_error) in [
         ("permalink", "does not match"),
         ("keep-forever", "keep-forever"),
+        ("same import", "observation changed"),
+        ("same detail", "observation changed"),
+        ("delete and detail", "observation changed"),
         ("parent", "changes a cached comment parent"),
     ] {
         let mut fixture = Fixture::new();
@@ -433,22 +451,65 @@ fn merge_rechecks_eligibility_and_ancestry_after_acquisition() {
                 cache.save_item(POST, "post", "Saved", true).unwrap();
             }
             "parent" => {
-                fixture.original.missing.retain(|id| id != "t1_child");
-                fixture.original.comments.push(Comment {
-                    id: "t1_child".into(),
-                    parent_id: "t1_other".into(),
-                    body: "Cached in another branch".into(),
-                    ..Comment::default()
-                });
+                // Model a core delta that does not change provenance. The
+                // staged native delta must still reject conflicting ancestry.
+                fixture.store.merge_comment_page(
+                    POST, DETAIL, "t1_other", vec![Comment {
+                        id: "t1_child".into(),
+                        parent_id: "t1_other".into(),
+                        body: "Cached in another branch".into(),
+                        ..Comment::default()
+                    }],
+                ).unwrap();
+            }
+            "same import" => {},
+            "same detail" | "delete and detail" => {
+                if change == "delete and detail" {
+                    cache.prune(i64::MAX).unwrap();
+                    assert!(fixture.request(POST, FOCUS).is_err());
+                }
+                fixture.store.capture_native_page(reddit_offline::reddit_html::parse_native(
+                    captured(DETAIL, DETAIL_HTML),
+                ).unwrap()).unwrap();
+                assert!(fixture.request(POST, FOCUS).is_ok());
             }
             _ => unreachable!(),
         }
-        cache.import(&fixture.original, PAYLOAD_BUDGET).unwrap();
+        if matches!(change, "permalink" | "same import") {
+            cache.import(&fixture.original, PAYLOAD_BUDGET).unwrap();
+        }
+        let before = fixture.cached();
         progress.url.clear();
         let delta = progress.finish_focused_capture(Ok(())).unwrap();
         let error = request.commit(&fixture.store, delta).unwrap_err();
         assert!(error.contains(expected_error), "{change}: {error}");
-        assert_eq!(fixture.cached(), fixture.original);
+        assert_eq!(fixture.cached(), before);
         assert!(cache.search("branchneedle", None, 10).unwrap().is_empty());
     }
+}
+
+#[test]
+fn native_detail_must_pass_current_url_generation_and_mode_before_commit() {
+    let fixture = Fixture::new();
+    let capture = reddit_offline::reddit_html::parse_native(captured(DETAIL, DETAIL_HTML)).unwrap();
+    let mut progress = Progress { generation: GENERATION, url: DETAIL.into(), ..Progress::default() };
+    assert!(progress.accepts_native_page(&capture));
+    progress.generation += 1;
+    assert!(!progress.accepts_native_page(&capture));
+    progress.generation = GENERATION;
+    progress.url = DETAIL.replace("cached_slug", "redirected");
+    assert!(!progress.accepts_native_page(&capture));
+    progress.url.clear();
+    assert!(!progress.accepts_native_page(&capture));
+    progress = fixture.progress();
+    progress.url = DETAIL.into();
+    assert!(!progress.accepts_native_page(&capture));
+    progress.focused = None;
+    let parent = "https://www.reddit.com/search/?q=rust".parse().unwrap();
+    let request = SearchRequest::from_marker(
+        &parent, "/svc/shreddit/search/?q=rust&sort=relevance&t=all&cursor=next",
+    ).unwrap();
+    progress.search_fragment = Some(SearchCapture::new(request));
+    assert!(!progress.accepts_native_page(&capture));
+    assert_eq!(fixture.cached(), fixture.original);
 }

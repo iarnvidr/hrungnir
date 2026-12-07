@@ -1,6 +1,6 @@
 //! Shared desktop operations. Every call uses the same disk-backed cache as the CLI.
 pub use crate::SearchHit;
-use crate::{Cache, Result, Thread};
+use crate::{focused_branches, Cache, Result, Thread};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -34,6 +34,22 @@ pub struct Snapshot {
     pub diagnostics: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listing_page: Option<ListingPageState>,
+}
+
+/// A native-only preflight ticket. No serde or caller-supplied revision.
+#[derive(Clone)]
+pub struct FocusedCommentTarget {
+    url: String,
+    permalink: String,
+    id: String,
+    owner: String,
+    revision: i64,
+}
+
+impl FocusedCommentTarget {
+    pub fn url(&self) -> &str { &self.url }
+    pub fn post_id(&self) -> &str { &self.id }
+    pub fn comment_id(&self) -> &str { &self.owner }
 }
 
 /// A path owned by the native application, never supplied by web content.
@@ -262,30 +278,30 @@ impl DesktopStore {
         cache.read(id)
     }
 
-    /// Preflight a comment acquisition without pruning rows or refreshing retention.
-    /// The merge transaction must recheck eligibility after the network request.
-    pub fn read_comment_page_thread(&self, id: &str, deadline: Instant) -> Result<Option<Thread>> {
+    /// Preflight without pruning rows or refreshing retention. The native
+    /// request must present the very same observation when committing its delta.
+    pub fn focused_comment_target(
+        &self, id: &str, comment: &str, deadline: Instant,
+    ) -> Result<Option<FocusedCommentTarget>> {
+        if focused_branches::short_id(id, "t3_").is_none()
+            || focused_branches::short_id(comment, "t1_").is_none()
+            || !self.path.exists()
+        {
+            return Ok(None);
+        }
         self.with_retained_cache(deadline, |db, now, hours| {
-            let expiry = crate::post_cache_expiry_predicate();
             bound_lock_wait(db, deadline)?;
-            let payload: Option<String> = db
-                .query_row(
-                    &format!(
-                        "SELECT payload FROM threads WHERE id=?3 AND ({expiry}) IS NOT TRUE
-                         AND NOT EXISTS(SELECT 1 FROM saved_items WHERE id=?3 AND keep_forever=1)"
-                    ),
-                    params![now, hours, id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let thread: Option<Thread> = payload.as_deref().map(serde_json::from_str).transpose()?;
-            Ok(thread.filter(|thread| {
-                thread.id == id
-                    && matches!(thread.source.as_deref(), Some("browser" | "proxy"))
-                    && thread
-                        .permalink
-                        .as_deref()
-                        .is_some_and(|url| crate::permalink_matches_thread(url, thread))
+            let Some(thread) = Cache::read_from(db, id)?.filter(|thread| thread.id == id) else {
+                return Ok(None);
+            };
+            let Some((_, revision)) = focused_branches::retained_owners(db, &thread, now, hours)?
+                .into_iter().find(|(owner, _)| owner == comment) else { return Ok(None) };
+            Ok(Some(FocusedCommentTarget {
+                url: focused_branches::target(&thread, comment).ok_or("Missing focused address")?,
+                permalink: thread.permalink.ok_or("Missing post permalink")?,
+                id: id.into(),
+                owner: comment.into(),
+                revision,
             }))
         })
     }
@@ -340,6 +356,28 @@ impl DesktopStore {
                 threads.push(thread);
             }
         }
+        self.make_snapshot(&cache.0, threads)
+    }
+
+    /// Read the selected payload and its owner IDs in one SQLite snapshot.
+    /// Ordinary snapshots (including preview, listings and bundles) stay unchanged.
+    pub fn selected_thread_snapshot(&self, id: &str) -> Result<(Snapshot, Vec<String>)> {
+        let cache = Cache::open(&self.path)?;
+        let now = (crate::diagnostics::now_ms() / 1000) as i64;
+        cache.expire_post_cache(now)?;
+        let db = cache.0.unchecked_transaction()?;
+        let thread = Cache::read_from(&db, id)?;
+        let owners = match thread.as_ref().filter(|thread| thread.id == id) {
+            Some(thread) => focused_branches::retained_owners(
+                &db, thread, now, crate::read_post_cache_hours(&db)?,
+            )?.into_iter().map(|(owner, _)| owner).collect(),
+            None => Vec::new(),
+        };
+        let snapshot = self.make_snapshot(&db, thread.into_iter().collect())?;
+        Ok((snapshot, owners))
+    }
+
+    fn make_snapshot(&self, db: &Connection, threads: Vec<Thread>) -> Result<Snapshot> {
         let media_hints = threads
             .iter()
             .filter_map(|thread| crate::media::hint(thread).map(|hint| (thread.id.clone(), hint)))
@@ -352,8 +390,8 @@ impl DesktopStore {
             ),
             threads,
             media_hints,
-            position: cache.position()?,
-            diagnostics: cache.summary()?,
+            position: Cache::position_from(db)?,
+            diagnostics: Cache::summary_from(db)?,
             listing_page: None,
         })
     }
@@ -398,24 +436,38 @@ impl DesktopStore {
     }
 
     fn capture_page_inner(&self, json: &str, before_write: impl FnOnce()) -> Result<usize> {
-        Ok(self.commit_capture(json, false, before_write)?.list()?.len())
+        let page = Self::decode_capture(json)?;
+        Ok(self.commit_capture(page, None, false, before_write)?.list()?.len())
+    }
+
+    /// Called by the native worker only after the active URL/generation gates.
+    pub fn capture_native_page(&self, capture: crate::reddit_html::NativePage) -> Result<usize> {
+        if serde_json::to_vec(capture.page())?.len() > 512 * 1024 {
+            return Err("Page capture exceeds 512 KiB".into());
+        }
+        Ok(self.commit_capture(capture.page, capture.observation.as_ref(), false, || {})?.list()?.len())
     }
 
     /// Cache a bounded search continuation without moving the saved browser position.
     pub fn capture_search_fragment(&self, json: &str) -> Result<()> {
-        self.commit_capture(json, true, || {}).map(|_| ())
+        let page = Self::decode_capture(json)?;
+        self.commit_capture(page, None, true, || {}).map(|_| ())
+    }
+
+    fn decode_capture(json: &str) -> Result<crate::browsing::PageCapture> {
+        if json.len() > 512 * 1024 {
+            return Err("Page capture exceeds 512 KiB".into());
+        }
+        Ok(serde_json::from_str(json)?)
     }
 
     fn commit_capture(
         &self,
-        json: &str,
+        mut page: crate::browsing::PageCapture,
+        observation: Option<&focused_branches::Observation>,
         search_fragment: bool,
         before_write: impl FnOnce(),
     ) -> Result<Cache> {
-        if json.len() > 512 * 1024 {
-            return Err("Page capture exceeds 512 KiB".into());
-        }
-        let page: crate::browsing::PageCapture = serde_json::from_str(json)?;
         page.validate()?;
         let url = url::Url::parse(&page.url)?;
         if search_fragment && !crate::browsing::search_path(url.path()) {
@@ -428,25 +480,25 @@ impl DesktopStore {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        if !page.threads.is_empty()
-            && (listing || page.threads.iter().any(Self::has_partial_comments))
-        {
-            // A comment merge must either commit before these preservation
-            // reads or wait until the refreshed batch has been written.
+        if !page.threads.is_empty() {
+            // Observe the old address/discussion and apply the write policy
+            // under the same lock as replacement and focused merges.
             cache.import_batch_immediate(PAYLOAD_BUDGET, search_fragment, |tx| {
-                let threads = Self::prepare_capture_threads(page.threads, now, listing, |id| {
-                    Cache::read_from(tx, id)
-                })?;
+                let mut carried = std::collections::HashSet::new();
+                let threads = Self::prepare_capture_threads(
+                    std::mem::take(&mut page.threads), now, listing, &mut carried,
+                    |id| Cache::read_from(tx, id),
+                )?;
                 before_write();
-                Ok(threads)
+                let policy = if listing {
+                    focused_branches::Write::Listing { carried, now }
+                } else if let Some(observation) = observation {
+                    focused_branches::Write::Native(observation)
+                } else {
+                    focused_branches::Write::Clear
+                };
+                Ok((threads, policy))
             })?;
-        } else {
-            let threads =
-                Self::prepare_capture_threads(page.threads, now, listing, |id| cache.read(id))?;
-            if !threads.is_empty() {
-                before_write();
-            }
-            cache.import_batch(&threads, PAYLOAD_BUDGET)?;
         }
         if !search_fragment {
             cache.save_browser(&page.url, page.scroll_y)?;
@@ -465,6 +517,7 @@ impl DesktopStore {
         captured: Vec<Thread>,
         now: i64,
         listing: bool,
+        carried: &mut std::collections::HashSet<String>,
         mut read: impl FnMut(&str) -> Result<Option<Thread>>,
     ) -> Result<Vec<Thread>> {
         let mut threads = Vec::with_capacity(captured.len());
@@ -480,6 +533,12 @@ impl DesktopStore {
                         || (thread.comments_status.is_none() && thread.comments.is_empty()))
                         && crate::browsing::comments_ready(&previous)
                     {
+                        if thread.permalink == previous.permalink
+                            && thread.subreddit == previous.subreddit
+                            && thread.source == previous.source
+                        {
+                            carried.insert(thread.id.clone());
+                        }
                         thread.body = previous.body;
                         thread.comments = previous.comments;
                         thread.missing = previous.missing;
@@ -553,6 +612,16 @@ impl DesktopStore {
             }
             threads.push(thread);
         }
+        // Repeated rows are not a single summary update. Preserve existing
+        // capture behavior but do not carry the observation through them.
+        if listing && !carried.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for thread in &threads {
+                if !seen.insert(thread.id.as_str()) {
+                    carried.remove(&thread.id);
+                }
+            }
+        }
         Ok(threads)
     }
 
@@ -567,6 +636,18 @@ impl DesktopStore {
         let mut cache = Cache::open(&self.path)?;
         let now = (crate::diagnostics::now_ms() / 1000) as i64;
         cache.merge_comment_page(id, permalink, requested_parent, page, now, PAYLOAD_BUDGET)
+    }
+
+    pub fn merge_native_comment_page(
+        &self,
+        target: FocusedCommentTarget,
+        page: Vec<crate::Comment>,
+    ) -> Result<(Thread, usize)> {
+        let mut cache = Cache::open(&self.path)?;
+        cache.merge_comment_page_checked(
+            &target.id, &target.permalink, &target.owner, page,
+            (crate::diagnostics::now_ms() / 1000) as i64, PAYLOAD_BUDGET, Some(target.revision),
+        )
     }
 
     pub fn browser_position(&self) -> Result<Option<(String, f64)>> {
@@ -865,14 +946,14 @@ mod tests {
 
         assert!(cache.read("t3_older").unwrap().is_some());
         cache
-            .import_batch_immediate(budget, true, |_| Ok(vec![new]))
+            .import_batch_immediate(budget, true, |_| Ok((vec![new], focused_branches::Write::Clear)))
             .unwrap();
         assert!(cache.read("t3_older").unwrap().is_none());
         let first = thread("t3_page1", 4, "First row");
         let second = thread("t3_page2", 4, "Second row");
         assert!(bytes(&first) + bytes(&second) <= budget);
         let error = cache
-            .import_batch_immediate(budget, true, |_| Ok(vec![first, second]))
+            .import_batch_immediate(budget, true, |_| Ok((vec![first, second], focused_branches::Write::Clear)))
             .unwrap_err();
         assert!(error
             .to_string()
@@ -906,7 +987,7 @@ mod tests {
 
         // The intermediate batch does not fit, and neither row may be evicted.
         cache
-            .import_batch_immediate(budget, true, |_| Ok(vec![new, refreshed]))
+            .import_batch_immediate(budget, true, |_| Ok((vec![new, refreshed], focused_branches::Write::Clear)))
             .unwrap();
         assert_eq!(cache.list().unwrap(), ["t3_anchor", "t3_new"]);
         assert_eq!(cache.read("t3_anchor").unwrap().unwrap().body, "Shorter body");

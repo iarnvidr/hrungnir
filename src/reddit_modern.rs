@@ -54,26 +54,46 @@ fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url
     .then_some(url)
 }
 
-/// Source-rendered child permalink targets, keyed by their owning comment.
+/// Bounded source-rendered permalinks, keyed by their unambiguous owner.
+/// Callers must still check community, retained owner and query eligibility.
 pub fn focused_comment_targets(document: &Html, post_id: &str) -> HashMap<String, String> {
+    use crate::focused_branches::short_id;
+    if short_id(post_id, "t3_").is_none() {
+        return HashMap::new();
+    }
+    let mut seen = HashSet::new();
     let mut targets = HashMap::new();
     for comment in document
         .select(&selector("shreddit-comment[thingid]"))
         .take(MAX_COMMENTS)
     {
         let value = comment.value();
-        if value.attr("postid") != Some(post_id) {
-            continue;
-        }
-        let (Some(id), Some(href)) = (value.attr("thingid"), value.attr("permalink")) else {
+        let Some(id) = value.attr("thingid").filter(|id| short_id(id, "t1_").is_some()) else {
             continue;
         };
-        if href.len() > MAX_FOCUSED_PERMALINK_BYTES {
+        // Even a bodyless, foreign-post or malformed duplicate is ambiguous.
+        if !seen.insert(id) {
+            targets.remove(id);
+            continue;
+        }
+        let Some(href) = value.attr("permalink") else { continue };
+        if value.attr("postid") != Some(post_id)
+            || href.len() > MAX_FOCUSED_PERMALINK_BYTES
+            || !href.starts_with("/r/")
+            || href.bytes().any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\\'))
+        {
+            continue;
+        }
+        // Do not turn a dot-segment or other URL normalization into a witness.
+        let raw_path = href.split(['?', '#']).next().unwrap_or_default();
+        if raw_path.split('/').any(|part| matches!(part, "." | "..")) {
             continue;
         }
         if let Some(url) = focused_comment_url(&format!("https://www.reddit.com{href}"), post_id, id)
         {
-            targets.insert(id.to_owned(), url.to_string());
+            if url.path() == raw_path {
+                targets.insert(id.to_owned(), url.to_string());
+            }
         }
     }
     targets

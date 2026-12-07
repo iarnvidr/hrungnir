@@ -1,7 +1,8 @@
 //! Invisible acquisition worker. Remote website content never becomes the UI.
 use crate::focused_comments::{CommentPageResponse, FocusedCommentRequest};
 use reddit_offline::{
-    browsing::{classic_url, listing_url, reddit_url, PageCapture},
+    browsing::{classic_url, listing_url, reddit_url},
+    reddit_html::NativePage,
     desktop::DesktopStore,
     proxy::BrowserProxy,
     response_capture::CapturedResponse,
@@ -190,6 +191,13 @@ fn receive_focused_capture(
 impl Progress {
     fn accepts_capture(&self, generation: u64) -> bool {
         self.generation == generation && !self.url.is_empty()
+    }
+
+    fn accepts_native_page(&self, capture: &NativePage) -> bool {
+        self.accepts_capture(capture.generation())
+            && self.focused.is_none()
+            && self.search_fragment.is_none()
+            && self.url == capture.page().url
     }
 
     fn focused_navigation(&mut self, url: &tauri::Url) -> Option<bool> {
@@ -436,27 +444,21 @@ impl Browser {
                             // Parse one whole source fragment. Up to 25 posts are
                             // returned; a 26th sentinel detects an oversized
                             // fragment instead of advancing past discarded posts.
-                            reddit_offline::reddit_html::parse_listing_partial(response, &listing, 26usize.saturating_sub(taken))
+                            reddit_offline::reddit_html::parse_native_listing_partial(response, &listing, 26usize.saturating_sub(taken))
                         } else {
-                            reddit_offline::reddit_html::parse(response)
+                            reddit_offline::reddit_html::parse_native(response)
                         };
                         let result = parsed
                             .map_err(|error| error.to_string())
-                            .and_then(|page| {
-                                let actual = page
-                                    .url
-                                    .parse::<tauri::Url>()
-                                    .map_err(|error| error.to_string())?;
-                                let json = serde_json::to_string(&page)
-                                    .map_err(|error| error.to_string())?;
-                                let page_more = page.more_url.clone();
+                            .and_then(|capture| {
+                                let page_more = capture.page().more_url.clone();
                                 let more = if partial {
                                     page_more.clone()
                                 } else {
                                     let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
                                     progress.requested_cursor.clone().or_else(|| page_more.clone())
                                 };
-                                let count = browser.capture_page(&json, actual, generation, partial, more.is_some(), page_more)?;
+                                let count = browser.capture_page(capture, partial, more.is_some())?;
                                 let can_continue = {
                                     let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
                                     progress.generation == generation
@@ -500,53 +502,62 @@ impl Browser {
 
     fn capture_page(
         &self,
-        json: &str,
-        mut actual: tauri::Url,
-        generation: u64,
+        capture: NativePage,
         partial: bool,
         more_expected: bool,
-        more_url: Option<String>,
     ) -> Result<usize, String> {
-        if json.len() > 512 * 1024 {
-            return Err("Capture exceeds 512 KiB".into());
-        }
-        if !reddit_offline::browsing::search_path(actual.path()) { actual.set_query(None); }
-        actual.set_fragment(None);
-        let page: PageCapture = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        if !reddit_url(actual.as_str()) || page.url != actual.as_str() {
+        let page = capture.page();
+        let generation = capture.generation();
+        let actual = page.url.parse::<tauri::Url>().map_err(|e| e.to_string())?;
+        if !reddit_url(actual.as_str()) || page.url != actual.as_str()
+            || actual.fragment().is_some()
+            || (!reddit_offline::browsing::search_path(actual.path()) && actual.query().is_some())
+        {
             return Err("Capture URL mismatch".into());
         }
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if progress.focused.is_some()
-            || progress.search_fragment.is_some()
-            || progress.url != page.url
-            || progress.generation != generation
-        {
+        if !progress.accepts_native_page(&capture) {
             return Err("Expired acquisition request".into());
         }
         let started = Instant::now();
-        let count = self.store.capture_page(json).map_err(|e| e.to_string())?;
-        self.record_detail("cache_commit", "complete", started.elapsed().as_millis() as u64,None,serde_json::json!({"generation":generation,"posts":page.threads.len(),"comments":page.threads.iter().map(|t|t.comments.len()).sum::<usize>()}));
+        let current = actual
+            .path()
+            .split('/')
+            .nth(4)
+            .filter(|_| actual.path().contains("/comments/"))
+            .map(|id| format!("t3_{id}"));
+        let searching = reddit_offline::browsing::search_path(actual.path());
+        let ready = searching || page.threads.iter().any(|thread| {
+            current.as_ref().is_none_or(|id| {
+                thread.id == *id && reddit_offline::browsing::comments_ready(thread)
+            })
+        });
+        let ids: Vec<_> = page.threads.iter().map(|thread| thread.id.clone()).collect();
+        let comments = page.threads.iter().map(|thread| thread.comments.len()).sum::<usize>();
+        let layout = page.layout.clone();
+        let layout_preference = page.layout_preference;
+        let more_url = page.more_url.clone();
+        let count = self.store.capture_native_page(capture).map_err(|e| e.to_string())?;
+        self.record_detail("cache_commit", "complete", started.elapsed().as_millis() as u64,None,serde_json::json!({"generation":generation,"posts":ids.len(),"comments":comments}));
         eprintln!(
             "source observation: layout={}, posts={}, classic_preference_present={}",
-            page.layout.as_deref().unwrap_or("unspecified"),
-            page.threads.len(),
+            layout.as_deref().unwrap_or("unspecified"),
+            ids.len(),
             progress.preference_present
         );
         if partial {
-            for thread in &page.threads {
-                if !progress.ids.contains(&thread.id) {
-                    progress.ids.push(thread.id.clone());
+            for id in ids {
+                if !progress.ids.contains(&id) {
+                    progress.ids.push(id);
                 }
             }
-            progress.more_url = more_url.clone();
+            progress.more_url = more_url;
             // One continuation request is one UI page. The next cursor is
             // returned immediately; chaining here could skip overflow posts.
             progress.more_until = None;
             self.ready.notify_one();
             return Ok(count);
         }
-        let searching = reddit_offline::browsing::search_path(actual.path());
         if searching {
             progress.set_first_search_target(&actual, more_url.as_deref());
         } else {
@@ -561,23 +572,13 @@ impl Browser {
         progress.ids = if progress.requested_cursor.is_some() {
             Vec::new()
         } else {
-            page.threads.iter().map(|thread| thread.id.clone()).collect()
+            ids
         };
-        progress.layout = page.layout.clone();
-        if let Some(present) = page.layout_preference {
+        progress.layout = layout;
+        if let Some(present) = layout_preference {
             progress.preference_present = present;
         }
-        let current = actual
-            .path()
-            .split('/')
-            .nth(4)
-            .filter(|_| actual.path().contains("/comments/"))
-            .map(|id| format!("t3_{id}"));
-        progress.captured = searching || page.threads.iter().any(|thread| {
-            current.as_ref().is_none_or(|id| {
-                thread.id == *id && reddit_offline::browsing::comments_ready(thread)
-            })
-        });
+        progress.captured = ready;
         progress.revision += 1;
         self.ready.notify_one();
         Ok(count)
@@ -949,7 +950,7 @@ impl Browser {
         .await
         .map_err(|error| error.to_string())??;
         let comments = self
-            .acquire_page(request.url.clone(), None, Some(request.clone()))
+            .acquire_page(request.url().to_owned(), None, Some(request.clone()))
             .await?
             .ok_or("No focused comment response was captured")?;
         // Unlike a regular page capture, this path has no cache side effects

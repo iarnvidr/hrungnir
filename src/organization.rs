@@ -161,6 +161,9 @@ fn write_item(db: &Connection, item: &SavedItem) -> Result<()> {
     }
     db.execute("INSERT INTO saved_items VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,collection=excluded.collection,keep_forever=excluded.keep_forever,saved_at=excluded.saved_at",
         params![item.id,item.kind,item.collection,item.keep_forever,item.saved_at])?;
+    if item.keep_forever {
+        crate::focused_branches::clear(db, &item.id)?;
+    }
     Ok(())
 }
 
@@ -296,6 +299,7 @@ impl Cache {
                 return Err("Duplicate imported thread identity".into());
             }
             let payload = serde_json::to_string(thread)?;
+            crate::focused_branches::clear(&tx, &thread.id)?;
             tx.execute("INSERT INTO threads VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET captured_at=excluded.captured_at,bytes=excluded.bytes,payload=excluded.payload",
                 params![thread.id,thread.captured_at,payload.len() as i64,payload])?;
             tx.execute("UPDATE browsing SET anchor=?1 WHERE thread_id=?1 AND anchor!=?1 AND anchor NOT IN (SELECT json_extract(value,'$.id') FROM json_each(?2,'$.comments'))",params![thread.id,payload])?;
