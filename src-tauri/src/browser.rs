@@ -220,7 +220,7 @@ impl Progress {
 
     // Called with the progress lock held through the cache write.
     fn commit_native_page(
-        &self,
+        &mut self,
         store: &DesktopStore,
         capture: NativePage,
         partial: bool,
@@ -228,7 +228,11 @@ impl Progress {
         if !self.accepts_native_page(&capture, partial) {
             return Err("Expired acquisition request".into());
         }
-        store.capture_native_page(capture).map_err(|e| e.to_string())
+        let actual = capture.page().url.parse::<tauri::Url>().map_err(|e| e.to_string())?;
+        let route = capture.page().more_url.clone();
+        self.commit_page_in_scope(&actual, route.as_deref(), || {
+            store.capture_native_page(capture).map_err(|e| e.to_string())
+        })
     }
 
     fn complete_acquisition_if_ready(&mut self, now: Instant) -> bool {
@@ -606,9 +610,7 @@ impl Browser {
             self.ready.notify_one();
             return Ok(count);
         }
-        if searching {
-            progress.set_first_search_target(&actual, more_url.as_deref());
-        } else {
+        if !searching {
             progress.more_url = more_url;
         }
         // Initial listings return their server-rendered first chunk and cursor.

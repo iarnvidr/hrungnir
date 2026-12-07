@@ -3,7 +3,10 @@
 //! and search are read from the server-rendered `shreddit-*` markup. Like the
 //! classic parser it only reads inert markup; no script is executed.
 use crate::{
-    browsing::{PageCapture, MAX_SEARCH_TARGET_BYTES},
+    browsing::{
+        search_marker_may_match, search_query_prefix, PageCapture, MAX_SEARCH_QUERY_BYTES,
+        MAX_SEARCH_TARGET_BYTES,
+    },
     reddit_html::{body_text, decode, resolve, selector, text},
     Comment, Result, Thread,
 };
@@ -338,11 +341,38 @@ fn search_cursor(url: &Url) -> Option<std::borrow::Cow<'_, str>> {
         .find_map(|(key, value)| (key == "cursor").then_some(value))
 }
 
+// Keep the complete URL reference up to the query/fragment delimiter, and
+// only complete query fields within budget. A truncated path is not a usable
+// probe: normalization of the unseen suffix could change what it resolves to.
+fn search_marker_probe(src: &str) -> Option<(&str, bool)> {
+    let mut end = src.len().min(MAX_SEARCH_TARGET_BYTES);
+    while !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &src[..end];
+    let before_fragment = prefix.split('#').next().unwrap_or_default();
+    let has_fragment = before_fragment.len() < prefix.len();
+    if let Some((path, query)) = before_fragment.split_once('?') {
+        if query.len() > MAX_SEARCH_QUERY_BYTES || (end < src.len() && !has_fragment) {
+            let query = search_query_prefix(query);
+            return Some((&prefix[..path.len() + 1 + query.len()], true));
+        }
+    }
+    if end == src.len() {
+        Some((src, false))
+    } else if has_fragment {
+        Some((&prefix[..before_fragment.len() + 1], false))
+    } else {
+        None
+    }
+}
+
 fn search_more_url(
     document: &Html,
     search: &Url,
     continuation: Option<&Url>,
 ) -> Result<Option<String>> {
+    const INVALID_NEXT: &str = "Search response contained an invalid next continuation";
     let current_cursor = continuation.and_then(search_cursor);
     let base = continuation.unwrap_or(search);
     let mut saw_current = false;
@@ -358,17 +388,39 @@ fn search_more_url(
         {
             continue;
         }
-        let Some(url) = marker
-            .attr("src")
-            .filter(|src| src.len() <= MAX_SEARCH_TARGET_BYTES && !src.trim().is_empty())
-            .and_then(|src| base.join(src).ok())
-            .filter(|url| search_continuation_matches(search, url))
-        else {
+        let Some(src) = marker.attr("src") else {
             continue;
         };
-        let Some(cursor) = search_cursor(&url) else {
+        let Some((probe, query_clipped)) = search_marker_probe(src) else {
+            if continuation.is_some() {
+                return Err(INVALID_NEXT.into());
+            }
             continue;
         };
+        let clipped = probe.len() != src.len();
+        if (clipped && continuation.is_none()) || probe.trim().is_empty() {
+            continue;
+        }
+        let Ok(url) = base.join(probe) else {
+            // Any omitted bytes are after the complete URL reference's
+            // query or fragment delimiter; they cannot fix a parse error.
+            continue;
+        };
+        if clipped
+            || probe.bytes().any(|byte| byte.is_ascii_control())
+            || !search_continuation_matches(search, &url)
+        {
+            // A broken same-search loader (or a clipped target we cannot rule
+            // out) is not evidence of exhaustion. Never follow the probe.
+            if continuation.is_some()
+                && url.origin() == search.origin()
+                && search_marker_may_match(search, &url, query_clipped)
+            {
+                return Err(INVALID_NEXT.into());
+            }
+            continue;
+        }
+        let cursor = search_cursor(&url).expect("validated search continuation has a cursor");
         let cursor_value: &str = &cursor;
         if current_cursor.as_deref() == Some(cursor_value) {
             saw_current = true;

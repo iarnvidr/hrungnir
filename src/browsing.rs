@@ -183,6 +183,16 @@ pub fn validate_search_url(url: &Url) -> Result<()> {
 
 /// Bound the raw and parsed absolute URL of a search continuation.
 pub const MAX_SEARCH_TARGET_BYTES: usize = 4096;
+pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = 2048;
+
+/// The inspected part of an incomplete query, ending at a field delimiter.
+pub(crate) fn search_query_prefix(query: &str) -> &str {
+    let end = query.as_bytes()[..query.len().min(MAX_SEARCH_QUERY_BYTES)]
+        .iter()
+        .rposition(|&byte| byte == b'&')
+        .map_or(0, |index| index + 1);
+    &query[..end]
+}
 
 /// Validate Reddit's bounded search continuation query grammar.
 pub fn search_partial_path(path: &str, query: Option<&str>) -> bool {
@@ -197,7 +207,8 @@ pub fn search_partial_path(path: &str, query: Option<&str>) -> bool {
             && parts[2] == "r"
             && subreddit_url(parts[3]).is_ok()
             && parts[4] == "search");
-    let Some(query) = query.filter(|query| !query.is_empty() && query.len() <= 2048) else {
+    let Some(query) = query.filter(|query| !query.is_empty() && query.len() <= MAX_SEARCH_QUERY_BYTES)
+    else {
         return false;
     };
     if !route_ok || !strict_search_query(query) {
@@ -221,36 +232,74 @@ pub fn search_partial_path(path: &str, query: Option<&str>) -> bool {
         && fields.get("t").is_some_and(|value| matches!(value.as_str(), "hour" | "day" | "week" | "month" | "year" | "all"))
 }
 
-/// Check that a continuation is for the same search and community scope.
-pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
-    if !reddit_url(continuation.as_str())
-        || !search_partial_path(continuation.path(), continuation.query())
-        || validate_search_url(scope).is_err()
+/// Recognize an unusable loader under a validated search scope. Unlike
+/// request validation, recognition looks past ASCII case in the community.
+pub(crate) fn search_marker_may_match(scope: &Url, marker: &Url, query_clipped: bool) -> bool {
+    fn community(path: &str) -> Option<&str> {
+        path.strip_prefix("/r/")?.strip_suffix("/search")
+    }
+
+    let parent_path = scope.path().trim_end_matches('/');
+    let Some(marker_path) = marker.path().trim_end_matches('/').strip_prefix("/svc/shreddit") else {
+        return false;
+    };
+    if !public_reddit_origin(marker)
+        || (parent_path != marker_path
+            && !community(parent_path)
+                .zip(community(marker_path))
+                .is_some_and(|(parent, marker)| parent.eq_ignore_ascii_case(marker)))
     {
         return false;
     }
-    let scope_parts: Vec<_> = scope.path().trim_matches('/').split('/').collect();
-    let expected_path = if scope_parts.len() == 1 {
-        "/svc/shreddit/search/".to_owned()
+    let query = marker.query().unwrap_or_default();
+    if query.len() > MAX_SEARCH_QUERY_BYTES {
+        search_identity_matches(scope, search_query_prefix(query), true)
     } else {
-        format!("/svc/shreddit/r/{}/search/", scope_parts[1])
-    };
-    if continuation.path().trim_end_matches('/') != expected_path.trim_end_matches('/') {
-        return false;
+        search_identity_matches(scope, query, query_clipped)
     }
-    let fields: std::collections::HashMap<_, _> = continuation.query_pairs().collect();
+}
+
+/// The caller supplies only complete fields, within the query budget. For a
+/// clipped query a missing field is inconclusive; a conflicting one is not.
+fn search_identity_matches(scope: &Url, query: &str, query_clipped: bool) -> bool {
     let requested: std::collections::HashMap<_, _> = scope.query_pairs().collect();
-    ["q", "sort", "t"].into_iter().all(|key| {
-        let default = match key {
-            "sort" => "relevance",
-            "t" => "all",
-            _ => "",
+    let expected = [
+        requested.get("q").map_or("", |value| value.as_ref()),
+        requested.get("sort").map_or("relevance", |value| value.as_ref()),
+        requested.get("t").map_or("all", |value| value.as_ref()),
+    ];
+    let mut matched = [false; 3];
+    for field in query.split('&') {
+        let Some((key, value)) = url::form_urlencoded::parse(field.as_bytes()).next() else {
+            continue;
         };
-        let expected: &str = requested.get(key).map(|value| value.as_ref()).unwrap_or(default);
-        fields
-            .get(key)
-            .is_some_and(|value| value.as_ref() == expected)
-    })
+        let index = match key.as_ref() {
+            "q" => 0,
+            "sort" => 1,
+            "t" => 2,
+            _ => continue,
+        };
+        // Identical repeats still identify the loader (but not a valid
+        // request). Ignore malformed non-identity fields, not malformed or
+        // conflicting occurrences of identity fields.
+        if !strict_search_query(field) || value.as_ref() != expected[index] {
+            return false;
+        }
+        matched[index] = true;
+    }
+    query_clipped || matched.into_iter().all(|field| field)
+}
+
+/// Check that a valid continuation is for the same search and community scope.
+pub fn search_partial_matches(scope: &Url, continuation: &Url) -> bool {
+    search_partial_path(continuation.path(), continuation.query())
+        && continuation
+            .path()
+            .strip_prefix("/svc/shreddit")
+            .is_some_and(|path| path.trim_end_matches('/') == scope.path().trim_end_matches('/'))
+        && public_reddit_origin(continuation)
+        && validate_search_url(scope).is_ok()
+        && search_identity_matches(scope, continuation.query().unwrap_or_default(), false)
 }
 
 pub fn public_content_path(path: &str) -> bool {
@@ -381,18 +430,20 @@ pub fn is_listing_partial_url(input: &str) -> bool {
 }
 
 pub fn reddit_url(input: &str) -> bool {
-    Url::parse(input).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port().is_none_or(|port| port == 443)
-            && url.host_str().is_some_and(|h| {
-                matches!(
-                    h,
-                    "www.reddit.com" | "old.reddit.com" | "sh.reddit.com" | "reddit.com"
-                )
-            })
-    })
+    Url::parse(input).is_ok_and(|url| public_reddit_origin(&url))
+}
+
+fn public_reddit_origin(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none_or(|port| port == 443)
+        && url.host_str().is_some_and(|h| {
+            matches!(
+                h,
+                "www.reddit.com" | "old.reddit.com" | "sh.reddit.com" | "reddit.com"
+            )
+        })
 }
 
 /// Every public page is acquired from www.reddit.com: the old hostname now

@@ -172,9 +172,9 @@ pub fn parse_listing_partial(
 
 /// Parse a captured modern search fragment under its parent search URL.
 /// The service URL must match the canonical search scope; it is not a page URL.
-/// A valid fragment with no advancing marker has no `more_url`. An echoed
-/// cursor alone is an error, not the end of paging. Callers must separately
-/// match the captured cursor to the particular request they are awaiting.
+/// A valid fragment with no relevant marker has no `more_url`. An invalid
+/// same-search target or an echoed cursor alone is an error. Callers must
+/// separately match the captured cursor to the particular request they are awaiting.
 pub fn parse_search_partial(
     response: crate::response_capture::CapturedResponse,
     search_url: &str,
