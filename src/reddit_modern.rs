@@ -694,7 +694,8 @@ pub(crate) fn parse_search(
     // Initial aggregate searches historically accepted rows from any community.
     // The fragment parser still requires a literal community match and cannot
     // safely page through such results.
-    let aggregate_initial = continuation.is_none() && matches!(scope.as_str(), "popular" | "all");
+    let aggregate_initial =
+        continuation.is_none() && crate::browsing::is_aggregate_subreddit(&scope);
     let row_scope = if aggregate_initial { "" } else { scope.as_str() };
     let threads = search_threads(document, search, row_scope);
     let row_overflow = threads.len() > MAX_THREADS;

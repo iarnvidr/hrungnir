@@ -813,7 +813,7 @@ const SCOPED_PARTIAL: &str =
 
 #[test]
 fn aggregate_initial_search_keeps_cross_community_rows_without_paging() {
-    for scope in ["popular", "all"] {
+    for scope in ["popular", "all", "PoPuLaR", "aLl"] {
         let parent = SCOPED_SEARCH.replace("/r/rust/", &format!("/r/{scope}/"));
         let target = SCOPED_PARTIAL.replace("/r/rust/", &format!("/r/{scope}/"));
         let html = format!(
@@ -940,7 +940,12 @@ fn search_fragments_still_require_literal_community_matches_for_aggregate_names(
         search_result("first", "rust", 3),
         search_preview_result("second", "golang"),
     );
-    for scope in ["popular", "all"] {
+    for (scope, literal) in [
+        ("popular", "popular"),
+        ("all", "all"),
+        ("PoPuLaR", "popular"),
+        ("aLl", "all"),
+    ] {
         let parent = SCOPED_SEARCH.replace("/r/rust/", &format!("/r/{scope}/"));
         let target = SCOPED_PARTIAL.replace("/r/rust/", &format!("/r/{scope}/"));
         let error = err_of(reddit_html::parse_search_partial(
@@ -952,12 +957,12 @@ fn search_fragments_still_require_literal_community_matches_for_aggregate_names(
             "{scope}: {error}"
         );
 
-        let html = format!("{other_rows}{}", search_preview_result("literal", scope));
+        let html = format!("{other_rows}{}", search_preview_result("literal", literal));
         let page = reddit_html::parse_search_partial(response(&target, &html), &parent).unwrap();
         assert_eq!(page.url, parent);
         assert_eq!(page.threads.len(), 1);
         assert_eq!(page.threads[0].id, "t3_literal");
-        assert_eq!(page.threads[0].subreddit, scope);
+        assert_eq!(page.threads[0].subreddit, literal);
         assert!(page.more_url.is_none());
     }
 }

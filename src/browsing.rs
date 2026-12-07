@@ -19,14 +19,16 @@ pub fn subreddit_url(input: &str) -> Result<String> {
     Ok(format!("https://www.reddit.com/r/{name}/"))
 }
 
+pub(crate) fn is_aggregate_subreddit(name: &str) -> bool {
+    name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case("popular")
+}
+
 /// Whether a captured thread belongs to the requested listing scope.
 /// Reddit's `all` and `popular` listings contain posts from many communities.
 pub fn listing_scope_matches(requested: &str, actual: &str) -> bool {
     let requested = requested.trim().trim_matches('/');
     let requested = requested.strip_prefix("r/").unwrap_or(requested);
-    requested.eq_ignore_ascii_case("all")
-        || requested.eq_ignore_ascii_case("popular")
-        || actual.eq_ignore_ascii_case(requested)
+    is_aggregate_subreddit(requested) || actual.eq_ignore_ascii_case(requested)
 }
 
 /// Select and order a listing response by the IDs returned for that request.
@@ -429,8 +431,9 @@ impl PageCapture {
                         && parts[2] == "comments"
                         && thread.id == format!("t3_{}", parts[3])
                 });
-            if subreddit.is_some_and(|name| !matches!(name, "popular" | "all") && !thread.subreddit.eq_ignore_ascii_case(name))
-                || !matches!(thread.source.as_deref(), Some("browser" | "proxy"))
+            if subreddit.is_some_and(|name| {
+                !is_aggregate_subreddit(name) && !thread.subreddit.eq_ignore_ascii_case(name)
+            }) || !matches!(thread.source.as_deref(), Some("browser" | "proxy"))
                 || !permalink_valid
             {
                 return Err("Capture does not match the public subreddit page".into());
