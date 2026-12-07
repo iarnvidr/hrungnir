@@ -112,6 +112,20 @@ async (page) => {
   await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_stale"]'));
   assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false', 'cached reply replay expanded the comment');
   assert(await page.locator('.comment-list > [data-comment-id="t1_sibling"]').count() === 1, 'persisted sibling branch was not reconciled');
+  // Capture owners before saving; the late refresh may update discussion but
+  // must not reinstall the revoked action.
+  await page.evaluate(() => {
+    window.__ux.search.refreshHold = true;
+    document.querySelector('#save-post-forever').checked = true;
+  });
+  await page.locator('.discussion-refresh').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
+  await page.locator('#save-post-button').click();
+  await page.waitForFunction(() => document.querySelector('#save-post-status')?.textContent === 'Saved for offline reading.');
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'Keep forever did not remove the reply control');
+  await page.evaluate(() => window.__ux.search.releaseRefresh());
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'late refresh restored a revoked reply control');
   // Same media identity, but the newer native owner list is empty. A held reply
   // must not commit into this mounted discussion after the owner is revoked.
   await page.evaluate(() => localStorage.clear());

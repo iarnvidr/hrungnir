@@ -155,6 +155,7 @@
           return { snapshot: mediaSnapshot, media: [{ kind: 'video', name: 'Fixture clip', url: `https://asset.localhost/${'a'.repeat(64)}/${args.id}/clip.mp4` }], cache: { comments_hit: true, media_hit: true } };
         }
         if (args.refresh) {
+          const focusedOwners = [...search.focusedCommentIds];
           if (search.refreshHold) await new Promise(resolve => { search.releaseRefresh = resolve; });
           if (search.refreshNotLoaded) {
             const thread = { ...threads.find(t => t.id === args.id), comments_status: 'not_loaded', comments: [], missing: [] };
@@ -165,7 +166,7 @@
             { id: 't1_parent', parent_id: args.id, body: 'Updated parent comment.' },
             { id: 't1_reply', parent_id: 't1_parent', body: 'A newly downloaded reply.' },
           ] };
-          return { snapshot: snap([thread]), media: [], cache: { comments_hit: false, media_hit: true } };
+          return { snapshot: { ...snap([thread]), focused_comment_ids: focusedOwners }, media: [], cache: { comments_hit: false, media_hit: true } };
         }
         await wait(posts, args.id);
         completed.push(args.id);
@@ -177,6 +178,7 @@
         return { title: 'The next space mission', body: Array.from({length: 16}, (_, i) => `Paragraph ${i + 1}. A synthetic article used to check stable expansion, readable line length and shared article rendering. This content belongs in both the listing and the opened post.`).join('\n\n'), url: 'https://example.org/story', cached: false };
       }
       if (command === 'save_library_post') {
+        if (args.keep_forever) search.focusedCommentIds = [];
         const thread = threads.find(t => t.id === args.id);
         library = { ...library, items: [{ id: args.id, kind: 'post', collection: args.collection, keep_forever: args.keep_forever, thread, media: [] }] };
         return library;

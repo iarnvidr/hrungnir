@@ -1777,8 +1777,9 @@
     const transition = background ? null : ++operationSequence;
     if (!background) { setTab('reader'); setReaderMessage('Opening linked post…'); }
     try {
+      const requestOwners = ownerGeneration(id);
       const result = await invoke('open_link_post', { url: value });
-      const thread = acceptThreadDownload(result, id);
+      const thread = acceptThreadDownload(result, id, requestOwners);
       mediaByThread.set(id, result.media);
       ensurePostTab(thread, id, { activate: !background });
       if (!background && transition === operationSequence) {
@@ -2472,7 +2473,7 @@
     }
   }
 
-  function acceptThreadDownload(result, id, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false, acceptOwners = true } = {}) {
+  function acceptThreadDownload(result, id, requestOwners, { allowNotLoaded = false, updateListings = true, fetchPreviews = true, preserveDiscussion = false } = {}) {
     let thread = validateThreadDownload(result, id, { allowNotLoaded });
     const focusedIds = result.snapshot.focused_comment_ids;
     if (preserveDiscussion && threadCache.has(id)) {
@@ -2482,7 +2483,7 @@
       for (const key of ['source', 'permalink', 'link_url', 'media_urls']) current[key] = thread[key];
       thread = current;
     }
-    if (acceptOwners) setFocusedOwners(id, focusedIds, preserveDiscussion, !preserveDiscussion);
+    if (ownerGeneration(id) === requestOwners) setFocusedOwners(id, focusedIds, preserveDiscussion, !preserveDiscussion);
     const mergedThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((item) => [item.id, item]));
     for (const returned of result.snapshot.threads) mergedThreads.set(returned.id, returned.id === id ? thread : (threadCache.get(returned.id) || returned));
     snapshot = mergeSnapshot(result.snapshot, { threads: [...mergedThreads.values()] });
@@ -2621,9 +2622,10 @@
     if (refreshButton) { refreshButton.setAttribute('aria-disabled', 'true'); refreshButton.textContent = 'Refreshing…'; }
     if (status) { status.hidden = false; status.classList.remove('error'); status.textContent = 'Refreshing discussion from Reddit.'; }
     try {
+      const requestOwners = ownerGeneration(id);
       const result = await invoke('fetch_thread', { id, include_media: false, refresh: true });
       const previousCandidateSource = videoCandidateSourceKey(id);
-      const thread = acceptThreadDownload(result, id);
+      const thread = acceptThreadDownload(result, id, requestOwners);
       if (mediaHintsByThread.get(id)?.kind === 'video' || previousCandidateSource !== videoCandidateSourceKey(id)) {
         videoStreamCandidates.delete(id);
         void prepareVideoStreamCandidate(id, true);
@@ -2836,8 +2838,7 @@
           }
           const preserveDiscussion = Boolean(current && loadedThreadIds.has(id) && current.comments_status !== 'not_loaded');
           // Native snapshots owners before the media wait; don't roll back a newer discussion transaction.
-          const acceptOwners = ownerGeneration(id) === requestOwners;
-          const thread = acceptThreadDownload(result, id, { preserveDiscussion, acceptOwners });
+          const thread = acceptThreadDownload(result, id, requestOwners, { preserveDiscussion });
           if (mediaSourceKey(thread) !== currentSource) videoStreamCandidates.delete(id);
           const media = result.media;
           mediaByThread.set(id, media);
@@ -3764,8 +3765,9 @@
   function getPostDownload(id) {
     let pending = postLoadsInFlight.get(id);
     if (!pending) {
+      const requestOwners = ownerGeneration(id);
       pending = invoke('fetch_thread', { id, include_media: false }).then((result) => {
-        const thread = acceptThreadDownload(result, id, { allowNotLoaded: true });
+        const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true });
         if (result.media.length || !mediaByThread.has(id)) mediaByThread.set(id, result.media);
         return { cached: result.cache?.comments_hit === true, thread, media: result.media };
       }).finally(() => postLoadsInFlight.delete(id));
@@ -3782,8 +3784,9 @@
   async function getCachedThreadDownload(id) {
     let pending = cachedThreadOpensInFlight.get(id);
     if (!pending) {
+      const requestOwners = ownerGeneration(id);
       pending = invoke('open_cached_thread', { id }).then((result) => {
-        const thread = acceptThreadDownload(result, id, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
+        const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
         const media = result.media;
         mediaByThread.set(id, media);
         return { cached: true, thread, media };
@@ -3984,9 +3987,10 @@
     setStatus('Opening shared post…');
     startOperationProgress('Opening shared post', transition);
     try {
+      const requestOwners = ownerGeneration(link.id);
       const result = await invoke('open_link_post', { url: link.url });
       if (transition !== operationSequence) return;
-      const thread = acceptThreadDownload(result, link.id);
+      const thread = acceptThreadDownload(result, link.id, requestOwners);
       const media = result.media;
       mediaByThread.set(link.id, media);
       activeId = link.id;
