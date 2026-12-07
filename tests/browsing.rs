@@ -2,10 +2,10 @@ use url::Url;
 
 use reddit_offline::{
     browsing::{
-        classic_url, is_listing_partial_url, listing_partial_path, listing_url,
-        search_partial_matches, search_partial_path, search_url,
-        public_content_path, reddit_url, select_listing_threads, subreddit_url,
-        without_challenge_params,
+        classic_url, is_listing_partial_url, listing_partial_path, listing_url, public_content_path,
+        reddit_url, search_partial_matches, search_partial_path, search_path, search_url,
+        select_listing_threads, subreddit_url, validate_search_url, without_challenge_params,
+        PageCapture,
     },
     desktop::DesktopStore,
     proxy::allowed_host,
@@ -196,6 +196,10 @@ fn verification_fields_never_become_part_of_a_content_address() {
         classic_url("https://www.reddit.com/search/?solution=a&js_challenge=1&jsc_token=t&jsc_orig_r=&q=a+b&sort=new&t=week").unwrap(),
         "https://www.reddit.com/search/?q=a+b&sort=new&t=week"
     );
+    assert_eq!(
+        without_challenge_params("https://www.reddit.com/search/?q=a%20b&%73olution=ignored&sort=new"),
+        "https://www.reddit.com/search/?q=a%20b&sort=new"
+    );
     // Untouched addresses keep their exact spelling.
     assert_eq!(
         without_challenge_params("https://www.reddit.com/search/?q=a%20b&sort=new"),
@@ -244,6 +248,71 @@ fn only_the_listing_continuation_is_allowed_beyond_public_pages() {
     assert!(!is_listing_partial_url(
         "https://example.com/svc/shreddit/community-more-posts/hot/?name=soccer"
     ));
+}
+
+#[test]
+fn search_paths_require_a_single_leading_slash_at_all_public_boundaries() {
+    for (path, query) in [
+        ("/search", "q=rust"),
+        ("/r/rust/search/", "q=rust&restrict_sr=on"),
+    ] {
+        let mut capture = PageCapture {
+            url: format!("https://www.reddit.com{path}?{query}"),
+            scroll_y: 0.0,
+            threads: Vec::new(),
+            layout: Some("classic".into()),
+            layout_preference: None,
+            more_url: None,
+        };
+        assert!(search_path(path));
+        assert!(classic_url(&capture.url).is_ok());
+        assert!(capture.validate().is_ok());
+
+        for extra in ["/", "//"] {
+            let path = format!("{extra}{path}");
+            capture.url = format!("https://www.reddit.com{path}?{query}");
+            assert!(!search_path(&path));
+            assert!(!public_content_path(&path));
+            assert!(validate_search_url(&Url::parse(&capture.url).unwrap()).is_err());
+            assert!(classic_url(&capture.url).is_err());
+            assert!(capture.validate().is_err());
+        }
+    }
+
+    let query = Some("cursor=next&q=rust&sort=relevance&t=all");
+    for path in ["/svc/shreddit/search", "/svc/shreddit/r/rust/search/"] {
+        assert!(search_partial_path(path, query));
+        assert!(!search_partial_path(&format!("/{path}"), query));
+        assert!(!search_partial_path(&format!("//{path}"), query));
+    }
+}
+
+#[test]
+fn search_query_validation_rejects_bad_escapes_and_invalid_utf8() {
+    for invalid in ["%", "%2", "%GG", "%FF", "%C3%28", "%E2%82"] {
+        let url = format!("https://www.reddit.com/search/?q=rust{invalid}");
+        let scope = Url::parse(&url).unwrap();
+        assert!(validate_search_url(&scope).is_err(), "{url}");
+        assert!(classic_url(&url).is_err(), "{url}");
+        let capture = PageCapture {
+            url: url.clone(),
+            scroll_y: 0.0,
+            threads: Vec::new(),
+            layout: Some("classic".into()),
+            layout_preference: None,
+            more_url: None,
+        };
+        assert!(capture.validate().is_err(), "{url}");
+        let verification_url = format!("{url}&solution=ignored");
+        assert!(classic_url(&verification_url).is_err(), "{verification_url}");
+
+        for query in [
+            format!("cursor=next{invalid}&q=rust&sort=relevance&t=all"),
+            format!("cursor=next&q=rust{invalid}&sort=relevance&t=all"),
+        ] {
+            assert!(!search_partial_path("/svc/shreddit/search/", Some(&query)), "{query}");
+        }
+    }
 }
 
 #[test]

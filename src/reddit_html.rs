@@ -397,10 +397,9 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
         layout_preference: None,
         more_url: None,
     };
-    for node in document
-        .select(&selector(".thing.link[data-fullname], .search-result-link"))
-        .take(100)
-    {
+    let row_selector = selector(".thing.link[data-fullname], .search-result-link");
+    let mut rows = document.select(&row_selector);
+    for node in rows.by_ref().take(100) {
         if page.threads.len() >= 25 {
             break;
         }
@@ -647,8 +646,16 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
         page.threads.push(thread);
         if serde_json::to_vec(&page)?.len() > 500000 {
             page.threads.pop();
+            // No layout marker can turn a dropped first search row into an empty result.
+            if searching && page.threads.is_empty() {
+                return Err("Classic search response is too large".into());
+            }
             break;
         }
+    }
+    // Reaching the scan limit is only a cutoff if a candidate was left unread.
+    if searching && page.threads.is_empty() && rows.next().is_some() {
+        return Err("Classic search response exceeded its row scan limit".into());
     }
     if page.threads.is_empty()
         && !(searching

@@ -17,6 +17,10 @@ const MAX_COMMENT_BODY_BYTES: usize = 350_000;
 const MAX_FOCUSED_PERMALINK_BYTES: usize = 2048;
 const MAX_SEARCH_TARGET_BYTES: usize = 4096;
 const MAX_SEARCH_CAPTURE_BYTES: usize = 500_000;
+const MAX_SEARCH_TITLE_NODE_VISITS: usize = 16_384;
+// Shared by all titles in one modern search response (not a per-row limit).
+const MAX_SEARCH_TITLE_INPUT_CHARS: usize = 65_536;
+const MAX_SEARCH_TITLE_CHARS: usize = 1000;
 
 fn focused_comment_url(input: &str, post_id: &str, focus_id: &str) -> Option<Url> {
     let url = Url::parse(input).ok()?;
@@ -297,8 +301,7 @@ pub fn more_posts_url(document: &Html, listing: &Url) -> Option<String> {
 }
 
 pub(crate) fn search_continuation_matches(search: &Url, url: &Url) -> bool {
-    !search.path().starts_with("//")
-        && url.as_str().len() <= MAX_SEARCH_TARGET_BYTES
+    url.as_str().len() <= MAX_SEARCH_TARGET_BYTES
         && url.origin() == search.origin()
         && url.fragment().is_none()
         && crate::browsing::search_partial_matches(search, url)
@@ -596,7 +599,89 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
     }
 }
 
-fn search_threads(document: &Html, base: &Url, scope: &str) -> Vec<Thread> {
+struct SearchTitleBudget {
+    remaining_visits: usize,
+    remaining_input_chars: usize,
+}
+
+impl SearchTitleBudget {
+    fn new(node_visits: usize, input_chars: usize) -> Self {
+        Self {
+            remaining_visits: node_visits,
+            remaining_input_chars: input_chars,
+        }
+    }
+
+    fn visit_node(&mut self) -> Option<()> {
+        self.remaining_visits = self.remaining_visits.checked_sub(1)?;
+        Some(())
+    }
+
+    /// `Some(None)` is end of input; `None` is a cutoff before a character read.
+    fn read_char(&mut self, chars: &mut std::str::Chars<'_>) -> Option<Option<char>> {
+        if chars.as_str().is_empty() {
+            return Some(None);
+        }
+        self.remaining_input_chars = self.remaining_input_chars.checked_sub(1)?;
+        Some(chars.next())
+    }
+}
+
+/// None means the shared title budget ran out before the title was known.
+fn search_title(link: ElementRef<'_>, budget: &mut SearchTitleBudget) -> Option<String> {
+    let mut title = String::new();
+    let mut remaining_output_chars = MAX_SEARCH_TITLE_CHARS;
+    for node in link.descendants() {
+        budget.visit_node()?;
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        // Match text(): join text nodes with spaces, collapse Unicode
+        // whitespace, and then take the first MAX_SEARCH_TITLE_CHARS chars.
+        let mut space_pending = !title.is_empty();
+        let mut chars = text.chars();
+        while let Some(ch) = budget.read_char(&mut chars)? {
+            if ch.is_whitespace() {
+                space_pending = !title.is_empty();
+                continue;
+            }
+            if space_pending {
+                title.push(' ');
+                remaining_output_chars -= 1;
+                if remaining_output_chars == 0 {
+                    return Some(title);
+                }
+                space_pending = false;
+            }
+            title.push(ch);
+            remaining_output_chars -= 1;
+            if remaining_output_chars == 0 {
+                return Some(title);
+            }
+        }
+    }
+    if title.is_empty() {
+        if let Some(label) = link.value().attr("aria-label") {
+            let mut chars = label.chars();
+            while let Some(ch) = budget.read_char(&mut chars)? {
+                title.push(ch);
+                remaining_output_chars -= 1;
+                if remaining_output_chars == 0 {
+                    return Some(title);
+                }
+            }
+        }
+    }
+    Some(title)
+}
+
+/// Returns the ordered rows and whether either shared title budget was exhausted.
+fn search_threads(
+    document: &Html,
+    base: &Url,
+    scope: &str,
+    mut title_budget: SearchTitleBudget,
+) -> (Vec<Thread>, bool) {
     let mut threads: Vec<Thread> = Vec::new();
     // Reddit currently renders one full SDUI result plus additional lightweight
     // preview cards on global search pages. Both carry the same post-title
@@ -609,12 +694,32 @@ fn search_threads(document: &Html, base: &Url, scope: &str) -> Vec<Thread> {
         if threads.len() > MAX_THREADS {
             break;
         }
-        let Some(link) = result
-            .select(&selector(
-                "a[data-testid=\"post-title-text\"][href], a[data-testid=\"post-title\"][href]",
-            ))
-            .next()
-        else {
+        // Charge every node visited (including the card root), not just
+        // elements or matches. Share the budget across overlapping cards too.
+        let mut link = None;
+        for node in result.descendants() {
+            if title_budget.visit_node().is_none() {
+                return (threads, true);
+            }
+            // ElementRef::select only matched descendants, not the card itself.
+            if node.id() == result.id() {
+                continue;
+            }
+            if let Some(element) = ElementRef::wrap(node) {
+                let value = element.value();
+                if value.name() == "a"
+                    && matches!(
+                        value.attr("data-testid"),
+                        Some("post-title-text" | "post-title")
+                    )
+                    && value.attr("href").is_some()
+                {
+                    link = Some(element);
+                    break;
+                }
+            }
+        }
+        let Some(link) = link else {
             continue;
         };
         let Some(mut permalink) = link
@@ -640,13 +745,8 @@ fn search_threads(document: &Html, base: &Url, scope: &str) -> Vec<Thread> {
         {
             continue;
         }
-        let title = {
-            let visible = text(link, 1000);
-            if visible.is_empty() {
-                link.value().attr("aria-label").map(|label| label.chars().take(1000).collect()).unwrap_or_default()
-            } else {
-                visible
-            }
+        let Some(title) = search_title(link, &mut title_budget) else {
+            return (threads, true);
         };
         if title.is_empty() {
             continue;
@@ -674,7 +774,7 @@ fn search_threads(document: &Html, base: &Url, scope: &str) -> Vec<Thread> {
             media_urls: Vec::new(),
         });
     }
-    threads
+    (threads, false)
 }
 
 /// Parse a search document or a fragment whose service URL was already
@@ -684,11 +784,6 @@ pub(crate) fn parse_search(
     search: &Url,
     continuation: Option<&Url>,
 ) -> Result<PageCapture> {
-    // A doubled leading slash can pass the existing path grammar while
-    // bypassing the literal /r/ prefix used to detect a community restriction.
-    if search.path().starts_with("//") {
-        return Err("Invalid public search path".into());
-    }
     crate::browsing::validate_search_url(search)?;
     let scope = listing_subreddit(search);
     // Initial aggregate searches historically accepted rows from any community.
@@ -697,8 +792,17 @@ pub(crate) fn parse_search(
     let aggregate_initial =
         continuation.is_none() && crate::browsing::is_aggregate_subreddit(&scope);
     let row_scope = if aggregate_initial { "" } else { scope.as_str() };
-    let threads = search_threads(document, search, row_scope);
+    let (threads, title_budget_exhausted) = search_threads(
+        document,
+        search,
+        row_scope,
+        SearchTitleBudget::new(MAX_SEARCH_TITLE_NODE_VISITS, MAX_SEARCH_TITLE_INPUT_CHARS),
+    );
     let row_overflow = threads.len() > MAX_THREADS;
+    // Only an initial page with a usable prefix may recover from a cutoff.
+    if title_budget_exhausted && (continuation.is_some() || threads.is_empty()) {
+        return Err("Search response exceeded its title scan limit".into());
+    }
     if row_overflow && continuation.is_some() {
         return Err("Search response exceeded the 25-post page limit".into());
     }
@@ -721,7 +825,7 @@ pub(crate) fn parse_search(
         layout_preference: None,
         more_url: None,
     };
-    let mut truncated = row_overflow;
+    let mut truncated = row_overflow || title_budget_exhausted;
     if continuation.is_some() {
         page.threads = threads;
     } else {
@@ -795,6 +899,100 @@ pub fn parse(
     }
     page.validate()?;
     Ok(page)
+}
+
+#[cfg(test)]
+mod search_title_tests {
+    use super::*;
+
+    #[test]
+    fn title_discovery_and_text_share_one_node_budget() {
+        let document = Html::parse_document(concat!(
+            r#"<a data-testid="search-post-with-content-preview" href="/r/rust/comments/preview/story/">Preview</a>"#,
+            r#"<div data-testid="search-sdui-post"><a data-testid="post-title" href="/r/rust/comments/first/story/">First</a></div>"#,
+            r#"<div data-testid="search-sdui-post"><a data-testid="post-title" href="/r/rust/comments/second/story/">Second<span>story</span></a></div>"#,
+        ));
+        let search = Url::parse("https://www.reddit.com/search/?q=rust").unwrap();
+        // Discovery costs two visits per card, even when the only link is
+        // the card itself. Reading the two titles adds two and four visits.
+        // A partially read title must not be included in the prefix.
+        let (prefix, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(11, 20));
+        assert!(cutoff);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].title, "First");
+
+        let (complete, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(12, 20));
+        assert!(!cutoff);
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete[0], prefix[0]);
+        assert_eq!(complete[1].title, "Second story");
+    }
+
+    #[test]
+    fn title_text_preserves_unicode_whitespace_and_character_truncation() {
+        let prefix = format!("  Café\u{2003}{}", "é".repeat(MAX_SEARCH_TITLE_CHARS - 6));
+        let document = Html::parse_fragment(&format!(
+            r#"<a aria-label="Unused">{prefix}<span>story</span><!-- note --></a>"#,
+        ));
+        let link = document.select(&selector("a")).next().unwrap();
+        // The first char of the span is inspected to decide whether to emit
+        // the final separator, even though the char itself is not emitted.
+        let mut budget = SearchTitleBudget::new(4, prefix.chars().count() + 1);
+        let title = search_title(link, &mut budget).unwrap();
+        assert_eq!(
+            title,
+            format!("Café {} ", "é".repeat(MAX_SEARCH_TITLE_CHARS - 6)),
+        );
+        assert_eq!(title, text(link, MAX_SEARCH_TITLE_CHARS));
+        assert_eq!(budget.remaining_visits, 0);
+        assert_eq!(budget.remaining_input_chars, 0); // No suffix was needed.
+    }
+
+    #[test]
+    fn title_uses_the_aria_label_only_after_finishing_the_text_walk() {
+        let document = Html::parse_fragment(r#"<a aria-label="  A story  "><!-- note --></a>"#);
+        let link = document.select(&selector("a")).next().unwrap();
+        let mut budget = SearchTitleBudget::new(1, 11);
+        assert_eq!(search_title(link, &mut budget), None);
+        let mut budget = SearchTitleBudget::new(2, 11);
+        assert_eq!(search_title(link, &mut budget).as_deref(), Some("  A story  "));
+    }
+
+    #[test]
+    fn title_input_budget_counts_trailing_unicode_whitespace() {
+        let document = Html::parse_fragment("<a aria-label=\"Unused\">É \u{2003}</a>");
+        let link = document.select(&selector("a")).next().unwrap();
+        let mut budget = SearchTitleBudget::new(2, 2);
+        assert_eq!(search_title(link, &mut budget), None);
+        let mut budget = SearchTitleBudget::new(2, 3);
+        assert_eq!(search_title(link, &mut budget).as_deref(), Some("É"));
+        assert_eq!(budget.remaining_input_chars, 0);
+    }
+
+    #[test]
+    fn title_input_budget_is_shared_across_visible_and_fallback_titles() {
+        let document = Html::parse_document(concat!(
+            r#"<div data-testid="search-sdui-post"><a data-testid="post-title" href="/r/rust/comments/first/story/">One</a></div>"#,
+            "<div data-testid=\"search-sdui-post\"><a data-testid=\"post-title\" href=\"/r/rust/comments/second/story/\" aria-label=\" É \">\u{2003}</a></div>",
+        ));
+        let search = Url::parse("https://www.reddit.com/search/?q=rust").unwrap();
+        // Three visible chars, one whitespace-only text char, and three
+        // label chars. The unfinished label must not become a result.
+        let (prefix, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(12, 6));
+        assert!(cutoff);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].title, "One");
+
+        let (complete, cutoff) =
+            search_threads(&document, &search, "", SearchTitleBudget::new(12, 7));
+        assert!(!cutoff);
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete[0], prefix[0]);
+        assert_eq!(complete[1].title, " É ");
+    }
 }
 
 #[cfg(test)]

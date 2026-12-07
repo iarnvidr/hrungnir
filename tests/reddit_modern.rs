@@ -904,6 +904,33 @@ fn global_search_fragment_skips_the_echo_and_deduplicates_rows_and_next_cursor()
 }
 
 #[test]
+fn search_compares_strictly_decoded_queries_and_preserves_target_bytes() {
+    let parent = "https://www.reddit.com/search/?%71=caf%c3%a9+%25+%EF%BF%BD";
+    let initial_url = format!("{parent}&solution=ignored");
+    let target = "/svc/shreddit/search/?t=all&cursor=next%2b%25&q=caf%C3%A9%20%25%20%EF%BF%BD&sort=relevance";
+    let card = search_preview_result("result", "rust");
+    let valid_html = format!("{card}{}", search_marker(target, ""));
+    let page = reddit_html::parse(response_at(&initial_url, &valid_html)).unwrap();
+    assert_eq!(page.url, parent);
+    assert_eq!(page.more_url.as_deref(), Some(target));
+    assert!(reddit_html::parse_search_partial(response(target, &card), parent).is_ok());
+
+    for malformed in [
+        target.replace("%EF%BF%BD", "%FF"),
+        target.replace("%25%20", "%%20"),
+        target.replace("next%2b%25", "next%2b%"),
+    ] {
+        let html = format!("{card}{}", search_marker(&malformed, ""));
+        let page = reddit_html::parse(response_at(parent, &html)).unwrap();
+        assert_eq!(page.threads.len(), 1);
+        assert!(page.more_url.is_none(), "advertised {malformed}");
+        let fragment = reddit_html::parse_search_partial(response(target, &html), parent).unwrap();
+        assert!(fragment.more_url.is_none(), "advertised {malformed}");
+        assert!(reddit_html::parse_search_partial(response(&malformed, &card), parent).is_err());
+    }
+}
+
+#[test]
 fn community_search_fragment_keeps_only_its_community_and_can_end_paging() {
     let good = search_preview_result("last", "Rust");
     let bootstrap = format!(
@@ -991,6 +1018,13 @@ fn search_continuation_scope_is_checked_for_both_marker_and_capture() {
             "accepted {invalid}"
         );
     }
+    let doubled_path = format!("https://www.reddit.com/{SCOPED_PARTIAL}");
+    let html = format!("{card}{}", search_marker(&doubled_path, ""));
+    let page = reddit_html::parse(response_at(SCOPED_SEARCH, &html)).unwrap();
+    assert!(page.more_url.is_none());
+    assert!(reddit_html::parse_search_partial(response_at(&doubled_path, &card), SCOPED_SEARCH)
+        .is_err());
+
     for origin in [
         "https://example.com",
         "https://old.reddit.com",
@@ -1046,6 +1080,50 @@ fn search_sort_dropdown_does_not_override_an_empty_classic_search() {
     let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
     assert_eq!(page.layout.as_deref(), Some("classic"));
     assert!(page.threads.is_empty());
+    assert!(page.more_url.is_none());
+}
+
+#[test]
+fn oversize_classic_search_row_rejects_an_empty_prefix_and_preserves_a_nonempty_one() {
+    // The title link is stored as both the permalink and the link URL.
+    let slug = "x".repeat(260_000);
+    let oversized = format!(
+        r#"<div class="search-result-link"><a class="search-title" href="/r/rust/comments/large/{slug}/">Large row</a></div>"#,
+    );
+    let chrome = format!("{SEARCH_SORT_DROPDOWN}{}", search_marker(GLOBAL_PARTIAL, ""));
+    let html = format!("{chrome}{oversized}");
+    assert!(err_of(reddit_html::parse(response_at(GLOBAL_SEARCH, &html))).contains("too large"));
+
+    let html = format!(r#"{chrome}<div class="search-result-listing">{oversized}</div>"#);
+    assert!(err_of(reddit_html::parse(response_at(GLOBAL_SEARCH, &html))).contains("too large"));
+
+    let small = r#"<div class="search-result-link"><a class="search-title" href="/r/rust/comments/small/story/">Small row</a></div>"#;
+    let html = format!("{chrome}{small}{oversized}");
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("classic"));
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_small");
+    assert!(page.more_url.is_none());
+}
+
+#[test]
+fn classic_search_distinguishes_empty_results_from_a_row_scan_cutoff() {
+    let placeholders = r#"<div class="search-result-link">Pending</div>"#.repeat(100);
+    let shell = |rows: &str| format!(r#"<div class="search-result-listing">{rows}</div>"#);
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &shell(&placeholders))).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("classic"));
+    assert!(page.threads.is_empty());
+    assert!(page.more_url.is_none());
+
+    let row = r#"<div class="search-result-link"><a class="search-title" href="/r/rust/comments/small/story/">Small row</a></div>"#;
+    let html = shell(&format!("{placeholders}{row}"));
+    assert!(err_of(reddit_html::parse(response_at(GLOBAL_SEARCH, &html))).contains("row scan limit"));
+
+    let html = shell(&format!("{row}{placeholders}"));
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("classic"));
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_small");
     assert!(page.more_url.is_none());
 }
 
@@ -1138,6 +1216,44 @@ fn unique_row_overflow_keeps_the_initial_prefix_but_rejects_fragments() {
         GLOBAL_SEARCH,
     ))
     .contains("25-post page limit"));
+}
+
+#[test]
+fn aggregate_title_scan_limit_preserves_the_initial_prefix_but_rejects_fragments() {
+    // Two lightweight preview cards have no title link yet. Each fits the
+    // scan budget alone; together their placeholder nodes exhaust it.
+    let placeholder = format!(
+        r#"<div data-testid="search-post-with-content-preview">{}</div>"#,
+        "<!-- placeholder -->".repeat(9_000),
+    );
+    let first = search_preview_result("first", "rust");
+    let last = search_preview_result("last", "rust");
+    let next = GLOBAL_PARTIAL.replace("opaque1", "opaque2");
+    let marker = search_marker(&next, "");
+    let html = format!("{first}{placeholder}{last}{marker}");
+    let initial = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    let fragment =
+        reddit_html::parse_search_partial(response(GLOBAL_PARTIAL, &html), GLOBAL_SEARCH).unwrap();
+    for page in [initial, fragment] {
+        let ids: Vec<_> = page.threads.iter().map(|thread| thread.id.as_str()).collect();
+        assert_eq!(ids, ["t3_first", "t3_last"]);
+        assert_eq!(page.more_url.as_deref(), Some(next.as_str()));
+    }
+
+    let html = format!("{first}{placeholder}{placeholder}{last}{marker}");
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(page.threads.len(), 1);
+    assert_eq!(page.threads[0].id, "t3_first");
+    assert!(page.more_url.is_none());
+    assert!(err_of(reddit_html::parse_search_partial(
+        response(GLOBAL_PARTIAL, &html),
+        GLOBAL_SEARCH,
+    ))
+    .contains("title scan limit"));
+
+    let html = format!("{SEARCH_TABS}{placeholder}{placeholder}{last}{marker}");
+    assert!(err_of(reddit_html::parse(response_at(GLOBAL_SEARCH, &html)))
+        .contains("title scan limit"));
 }
 
 fn search_result_with_slug(id: &str, slug_bytes: usize) -> String {
