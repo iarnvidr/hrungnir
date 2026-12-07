@@ -1038,6 +1038,18 @@ fn search_leaves_unsupported_controls_and_classic_markup_unpaged() {
 }
 
 #[test]
+fn search_sort_dropdown_does_not_override_an_empty_classic_search() {
+    let html = format!(
+        r#"{SEARCH_SORT_DROPDOWN}<div class="search-result-listing">No results</div>{}"#,
+        search_marker(GLOBAL_PARTIAL, ""),
+    );
+    let page = reddit_html::parse(response_at(GLOBAL_SEARCH, &html)).unwrap();
+    assert_eq!(page.layout.as_deref(), Some("classic"));
+    assert!(page.threads.is_empty());
+    assert!(page.more_url.is_none());
+}
+
+#[test]
 fn ambiguous_search_cursors_disable_initial_paging_but_reject_fragments() {
     let next = search_marker(&GLOBAL_PARTIAL.replace("opaque1", "opaque2"), "");
     let other = search_marker(&GLOBAL_PARTIAL.replace("opaque1", "opaque3"), "");

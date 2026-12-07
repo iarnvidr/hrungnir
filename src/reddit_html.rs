@@ -650,17 +650,6 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
             break;
         }
     }
-    // A sort dropdown can identify a modern search shell, but it does not
-    // override accepted classic rows in the absence of stronger modern markup.
-    if searching
-        && page.threads.is_empty()
-        && document
-            .select(&selector("search-sort-dropdown-menu"))
-            .next()
-            .is_some()
-    {
-        return crate::reddit_modern::parse_search(&document, &base, None);
-    }
     if page.threads.is_empty()
         && !(searching
             && document
@@ -670,6 +659,16 @@ pub fn parse(response: crate::response_capture::CapturedResponse) -> Result<Page
                 .next()
                 .is_some())
     {
+        // A sort dropdown identifies a modern search shell only as a fallback
+        // when there are neither classic rows nor a recognized classic container.
+        if searching
+            && document
+                .select(&selector("search-sort-dropdown-menu"))
+                .next()
+                .is_some()
+        {
+            return crate::reddit_modern::parse_search(&document, &base, None);
+        }
         return Err("Response did not contain classic public posts".into());
     }
     page.validate()?;
