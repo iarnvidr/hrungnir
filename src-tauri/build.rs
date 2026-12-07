@@ -16,6 +16,7 @@ fn main() {
             "fetch_link_article",
             "fetch_link_previews",
             "fetch_thread",
+            "fetch_comment_page",
             "app_diagnostics",
             "trust_source_certificate",
             "export_support_bundle",

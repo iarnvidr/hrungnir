@@ -1,8 +1,11 @@
 //! Invisible acquisition worker. Remote website content never becomes the UI.
+use crate::focused_comments::{CommentPageResponse, FocusedCommentRequest};
 use reddit_offline::{
     browsing::{classic_url, listing_url, reddit_url, PageCapture},
     desktop::DesktopStore,
     proxy::BrowserProxy,
+    response_capture::CapturedResponse,
+    Comment,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -131,6 +134,7 @@ mod listing_cursor_tests {
     }
 }
 
+#[derive(Default)]
 struct Progress {
     generation: u64,
     url: String,
@@ -147,6 +151,89 @@ struct Progress {
     page_scope: String,
     requested_cursor: Option<String>,
     more_url: Option<String>,
+    focused: Option<FocusedCapture>,
+}
+
+struct FocusedCapture {
+    request: FocusedCommentRequest,
+    comments: Option<Vec<Comment>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FocusedCaptureOutcome {
+    Ignored,
+    Waiting,
+    Complete,
+    Failed(String),
+}
+
+fn receive_focused_capture(
+    progress: &Mutex<Progress>,
+    request: &FocusedCommentRequest,
+    response: CapturedResponse,
+) -> FocusedCaptureOutcome {
+    let generation = response.generation;
+    // Parsing can be slow; don't hold the navigation callback's lock during it.
+    let parsed = request.parse_capture(response);
+    progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .apply_focused_capture(generation, parsed)
+}
+
+impl Progress {
+    fn accepts_capture(&self, generation: u64) -> bool {
+        self.generation == generation && !self.url.is_empty()
+    }
+
+    fn focused_navigation(&mut self, url: &tauri::Url) -> Option<bool> {
+        let focused = self.focused.as_ref()?;
+        // Do not let a redirect replace the scope of a branch fetch.
+        let allowed = focused.request.matches_url(url.as_str());
+        if !allowed {
+            self.error = Some("Reddit navigated outside the requested comment branch".into());
+        }
+        Some(allowed)
+    }
+
+    fn apply_focused_capture(
+        &mut self,
+        generation: u64,
+        parsed: Result<Option<Vec<Comment>>, String>,
+    ) -> FocusedCaptureOutcome {
+        use FocusedCaptureOutcome::*;
+        if !self.accepts_capture(generation) || self.captured || self.error.is_some() {
+            return Ignored;
+        }
+        let Some(focused) = self.focused.as_mut() else {
+            return Ignored;
+        };
+        match parsed {
+            Ok(None) => Ignored,
+            Err(error) if reddit_offline::reddit_html::is_interim(&error) => Waiting,
+            Err(error) => {
+                self.error = Some(error.clone());
+                Failed(error)
+            }
+            Ok(Some(comments)) => {
+                focused.comments = Some(comments);
+                self.captured = true;
+                Complete
+            }
+        }
+    }
+
+    fn finish_focused_capture(&mut self, result: Result<(), String>) -> Result<Vec<Comment>, String> {
+        if !self.url.is_empty() {
+            return Err("Focused comment acquisition is still active".into());
+        }
+        let comments = self.focused.take().and_then(|capture| capture.comments);
+        result?;
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        comments.ok_or_else(|| "No focused comment response was captured".into())
+    }
 }
 
 #[derive(Clone)]
@@ -212,21 +299,7 @@ impl Browser {
             store,
             webview_store_identifier,
             proxy,
-            progress: Mutex::new(Progress {
-                generation: 0,
-                url: String::new(),
-                revision: 0,
-                error: None,
-                rejected_path: None,
-                captured: false,
-                ids: Vec::new(),
-                layout: None,
-                preference_present: false,
-                more_until: None,
-                page_scope: String::new(),
-                requested_cursor: None,
-                more_url: None,
-            }),
+            progress: Mutex::new(Progress::default()),
             gate: tokio::sync::Mutex::new(()),
             trust_gate: tokio::sync::Mutex::new(()),
             trust_recovery: Mutex::new(
@@ -268,7 +341,38 @@ impl Browser {
                     tauri::async_runtime::spawn_blocking(move || {
                         let generation = response.generation;
                         let started = Instant::now();
+                        let focused = {
+                            let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
+                            if !progress.accepts_capture(generation) {
+                                return;
+                            }
+                            if let Some(capture) = &progress.focused {
+                                if progress.captured || progress.error.is_some() {
+                                    return;
+                                }
+                                Some(capture.request.clone())
+                            } else {
+                                None
+                            }
+                        };
                         browser.record_detail("parse", "running", 0, None, serde_json::json!({"generation":generation,"compressed_bytes":response.bytes.len()}));
+                        if let Some(request) = focused {
+                            let outcome = receive_focused_capture(&browser.progress, &request, response);
+                            let (status, error) = match outcome {
+                                FocusedCaptureOutcome::Ignored => ("ignored", None),
+                                FocusedCaptureOutcome::Waiting => ("waiting", None),
+                                FocusedCaptureOutcome::Complete => {
+                                    browser.ready.notify_one();
+                                    ("complete", None)
+                                }
+                                FocusedCaptureOutcome::Failed(error) => {
+                                    browser.ready.notify_one();
+                                    ("failed", Some(error))
+                                }
+                            };
+                            browser.record_detail("parse", status, started.elapsed().as_millis() as u64, error, serde_json::json!({"generation":generation}));
+                            return;
+                        }
                         eprintln!(
                             "proxy capture: generation={generation}, compressed_bytes={}",
                             response.bytes.len()
@@ -402,7 +506,8 @@ impl Browser {
             return Err("Capture URL mismatch".into());
         }
         let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if progress.url != page.url || progress.generation != generation {
+        if progress.focused.is_some() || progress.url != page.url || progress.generation != generation
+        {
             return Err("Expired acquisition request".into());
         }
         let started = Instant::now();
@@ -483,23 +588,24 @@ impl Browser {
         Ok(finished)
     }
 
-    fn start(self: &Arc<Self>, url: String, requested_cursor: Option<String>) -> Result<(), String> {
+    fn start(
+        self: &Arc<Self>,
+        url: String,
+        requested_cursor: Option<String>,
+        focused: Option<FocusedCommentRequest>,
+    ) -> Result<(), String> {
         let generation = self.proxy.begin_acquisition();
         self.proxy.set_online(true);
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = Progress {
             generation,
             url: url.clone(),
-            revision: 0,
-            error: None,
-            rejected_path: None,
-            captured: false,
-            ids: Vec::new(),
-            layout: None,
-            preference_present: false,
-            more_until: None,
             page_scope: url.clone(),
             requested_cursor,
-            more_url: None,
+            focused: focused.map(|request| FocusedCapture {
+                request,
+                comments: None,
+            }),
+            ..Progress::default()
         };
         let navigation = self.clone();
         let builder = WebviewWindowBuilder::new(
@@ -537,8 +643,14 @@ impl Browser {
                 .progress
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if progress.generation != generation || progress.url.is_empty() {
+            if !progress.accepts_capture(generation) {
                 return false;
+            }
+            if let Some(allowed) = progress.focused_navigation(url) {
+                if !allowed {
+                    navigation.ready.notify_one();
+                }
+                return allowed;
             }
             let allowed = reddit_url(url.as_str())
                 && reddit_offline::browsing::public_content_path(url.path());
@@ -787,16 +899,40 @@ impl Browser {
         true
     }
 
-    pub async fn acquire(self: &Arc<Self>, url: String, post: bool) -> Result<(), String> {
-        self.acquire_page(url, post, None).await
+    pub async fn acquire(self: &Arc<Self>, url: String, _post: bool) -> Result<(), String> {
+        self.acquire_page(url, None, None).await.map(|_| ())
+    }
+
+    pub(crate) async fn fetch_comment_page(
+        self: &Arc<Self>,
+        post_id: String,
+        comment_id: String,
+    ) -> Result<CommentPageResponse, String> {
+        let _guard = self.gate.lock().await;
+        let store = self.store.clone();
+        let request = tauri::async_runtime::spawn_blocking(move || {
+            FocusedCommentRequest::from_cache(&store, post_id, comment_id)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let comments = self
+            .acquire_page(request.url.clone(), None, Some(request.clone()))
+            .await?
+            .ok_or("No focused comment response was captured")?;
+        // Unlike a regular page capture, this path has no cache side effects
+        // until transport, parsing and worker teardown have all succeeded.
+        let store = self.store.clone();
+        tauri::async_runtime::spawn_blocking(move || request.commit(&store, comments))
+            .await
+            .map_err(|error| error.to_string())?
     }
 
     async fn acquire_page(
         self: &Arc<Self>,
         url: String,
-        _post: bool,
         requested_cursor: Option<String>,
-    ) -> Result<(), String> {
+        focused: Option<FocusedCommentRequest>,
+    ) -> Result<Option<Vec<Comment>>, String> {
         if !reddit_url(&url)
             || !reddit_offline::browsing::public_content_path(url.parse::<tauri::Url>().map_err(|e|e.to_string())?.path())
         {
@@ -810,8 +946,16 @@ impl Browser {
         self.record("source", "running", 0, None);
         let setup = Instant::now();
         self.record("source_startup", "running", 0, None);
-        if let Err(error) = super::on_main(self.app.clone(), move || browser.start(classic, requested_cursor)).await {
+        let is_focused = focused.is_some();
+        if let Err(error) = super::on_main(self.app.clone(), move || {
+            browser.start(classic, requested_cursor, focused)
+        })
+        .await
+        {
             let _ = self.stop().await;
+            if is_focused {
+                self.progress.lock().unwrap_or_else(|e| e.into_inner()).focused = None;
+            }
             self.record(
                 "source_startup",
                 "failed",
@@ -834,11 +978,13 @@ impl Browser {
                 if let Some(error) = &progress.error {
                     break Err(error.clone());
                 }
-                // A response is published only after a complete body and atomic
-                // parse/commit. There is no DOM settling interval to wait for.
+                if is_focused && Instant::now() >= deadline {
+                    break Err("Reddit acquisition timed out; cached content is preserved".into());
+                }
+                // A response is published only after the complete body has
+                // been parsed. There is no DOM settling interval to wait for.
                 if progress.captured {
-                    // The posts are stored; only a pending listing continuation
-                    // is worth a short extra wait.
+                    // Only a pending listing continuation needs an extra wait.
                     match progress.more_until {
                         Some(until) if Instant::now() < until => deadline = deadline.min(until),
                         _ => break Ok(()),
@@ -852,7 +998,7 @@ impl Browser {
             .await
             .is_err()
             {
-                if self.progress.lock().unwrap_or_else(|e| e.into_inner()).captured {
+                if !is_focused && self.progress.lock().unwrap_or_else(|e| e.into_inner()).captured {
                     continue;
                 }
                 break Err(
@@ -862,6 +1008,17 @@ impl Browser {
         };
         let cleanup = self.stop().await;
         let result = result.and(cleanup);
+        let result = if is_focused {
+            // stop() retires the generation before we can consume a result.
+            // Honor errors reported while the worker was closing, too.
+            self.progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish_focused_capture(result)
+                .map(Some)
+        } else {
+            result.map(|()| None)
+        };
         eprintln!(
             "acquisition: classic www source, elapsed_ms={}, success={}",
             started.elapsed().as_millis(),
@@ -1006,7 +1163,7 @@ impl Browser {
             Some(query) => format!("{}?{query}", cursor_url.path()),
             None => cursor_url.path().to_owned(),
         };
-        self.acquire_page(scope.clone(), false, Some(cursor_target)).await?;
+        self.acquire_page(scope.clone(), Some(cursor_target), None).await?;
         let ids = self.progress.lock().unwrap_or_else(|e| e.into_inner()).ids.clone();
         let seen = cursor.seen;
         let new_ids = unseen_page_ids(ids, &seen);
@@ -1130,3 +1287,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod focused_comment_tests;

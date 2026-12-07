@@ -1,7 +1,7 @@
 //! Shared desktop operations. Every call uses the same disk-backed cache as the CLI.
 pub use crate::SearchHit;
 use crate::{Cache, Result, Thread};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -260,6 +260,34 @@ impl DesktopStore {
             .as_secs() as i64;
         cache.expire_post_cache(now)?;
         cache.read(id)
+    }
+
+    /// Preflight a comment acquisition without pruning rows or refreshing retention.
+    /// The merge transaction must recheck eligibility after the network request.
+    pub fn read_comment_page_thread(&self, id: &str, deadline: Instant) -> Result<Option<Thread>> {
+        self.with_retained_cache(deadline, |db, now, hours| {
+            let expiry = crate::post_cache_expiry_predicate();
+            bound_lock_wait(db, deadline)?;
+            let payload: Option<String> = db
+                .query_row(
+                    &format!(
+                        "SELECT payload FROM threads WHERE id=?3 AND ({expiry}) IS NOT TRUE
+                         AND NOT EXISTS(SELECT 1 FROM saved_items WHERE id=?3 AND keep_forever=1)"
+                    ),
+                    params![now, hours, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let thread: Option<Thread> = payload.as_deref().map(serde_json::from_str).transpose()?;
+            Ok(thread.filter(|thread| {
+                thread.id == id
+                    && matches!(thread.source.as_deref(), Some("browser" | "proxy"))
+                    && thread
+                        .permalink
+                        .as_deref()
+                        .is_some_and(|url| crate::permalink_matches_thread(url, thread))
+            }))
+        })
     }
 
     pub fn search(

@@ -7,6 +7,7 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 mod browser;
 mod browser_api;
+mod focused_comments;
 mod web_links;
 mod connection_test;
 mod native_cli;
@@ -962,6 +963,15 @@ async fn fetch_thread(
     result
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn fetch_comment_page(
+    browser: State<'_, Arc<browser::Browser>>,
+    post_id: String,
+    comment_id: String,
+) -> Result<focused_comments::CommentPageResponse, String> {
+    browser.fetch_comment_page(post_id, comment_id).await
+}
+
 #[tauri::command]
 fn video_stream_candidate(
     browser: State<'_, Arc<browser::Browser>>,
@@ -1497,6 +1507,7 @@ fn main() {
             web_links::fetch_link_article,
             web_links::fetch_link_previews,
             fetch_thread,
+            fetch_comment_page,
             video_stream_candidate,
             app_diagnostics,
             trust_source_certificate,

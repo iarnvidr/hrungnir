@@ -1,0 +1,454 @@
+use super::*;
+use reddit_offline::{desktop::PAYLOAD_BUDGET, Cache, Thread};
+use std::path::PathBuf;
+
+const GENERATION: u64 = 7;
+const POST: &str = "t3_a1";
+const FOCUS: &str = "t1_focus";
+const TARGET: &str = "https://www.reddit.com/r/soccer/comments/a1/comment/focus";
+const MARKER: &str = r#"<shreddit-comment thingid="t1_focus" postid="t3_a1" parentid="t3_a1"></shreddit-comment>"#;
+const CHILD: &str = r#"<shreddit-comment thingid="t1_child" postid="t3_a1" parentid="t1_focus"><div slot="comment">branchneedle</div></shreddit-comment>"#;
+
+struct Fixture {
+    dir: PathBuf,
+    store: DesktopStore,
+    original: Thread,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "hrungnir-focused-{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let store = DesktopStore::new(dir.join("cache.sqlite"));
+        let original = serde_json::from_value(serde_json::json!({
+            "id": POST, "subreddit": "soccer", "title": "Cached title", "body": "Cached body",
+            "captured_at": (reddit_offline::diagnostics::now_ms() / 1000) - 60,
+            "comments": [
+                {"id": FOCUS, "parent_id": POST, "body": "Cached focus"},
+                {"id": "t1_known", "parent_id": FOCUS, "body": "Keep the cached reply"},
+                {"id": "t1_other", "parent_id": POST, "body": "Other branch"}
+            ],
+            "missing": ["t1_child", "t1_unknown"], "comment_count": 999,
+            "source": "proxy", "comments_status": "partial_proxy",
+            "permalink": "https://old.reddit.com/r/soccer/comments/a1/cached_slug/?sort=top#saved",
+            "media_urls": ["https://v.redd.it/example/DASH_720.mp4"]
+        }))
+        .unwrap();
+        let mut cache = Cache::open(store.path()).unwrap();
+        cache.import(&original, PAYLOAD_BUDGET).unwrap();
+        cache.save_position(POST, FOCUS).unwrap();
+        Self {
+            dir,
+            store,
+            original,
+        }
+    }
+
+    fn request(&self, post: &str, focus: &str) -> Result<FocusedCommentRequest, String> {
+        FocusedCommentRequest::from_cache(&self.store, post.into(), focus.into())
+    }
+
+    fn progress(&self) -> Progress {
+        let request = self.request(POST, FOCUS).unwrap();
+        assert_eq!(request.url, TARGET);
+        Progress {
+            generation: GENERATION,
+            url: request.url.clone(),
+            focused: Some(FocusedCapture {
+                request,
+                comments: None,
+            }),
+            ..Progress::default()
+        }
+    }
+
+    fn cache(&self) -> Cache {
+        Cache::open(self.store.path()).unwrap()
+    }
+
+    fn cached(&self) -> Thread {
+        self.cache().read(POST).unwrap().unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn captured(url: &str, html: &str) -> CapturedResponse {
+    CapturedResponse {
+        generation: GENERATION,
+        url: url.into(),
+        encoding: "identity".into(),
+        bytes: html.as_bytes().to_vec(),
+    }
+}
+
+fn parse(progress: &Progress, response: CapturedResponse) -> Result<Option<Vec<Comment>>, String> {
+    progress
+        .focused
+        .as_ref()
+        .unwrap()
+        .request
+        .parse_capture(response)
+}
+
+fn complete(fixture: &Fixture, mut progress: Progress) -> CommentPageResponse {
+    let request = progress.focused.as_ref().unwrap().request.clone();
+    assert!(progress.finish_focused_capture(Ok(())).is_err());
+    assert_eq!(fixture.cached(), fixture.original);
+    progress.url.clear(); // The worker has stopped and the generation is retired.
+    let delta = progress.finish_focused_capture(Ok(())).unwrap();
+    request.commit(&fixture.store, delta).unwrap()
+}
+
+fn navigate(progress: &Mutex<Progress>, url: &str) -> bool {
+    progress
+        .lock()
+        .unwrap()
+        .focused_navigation(&url.parse().unwrap())
+        .unwrap()
+}
+
+fn assert_waiting(progress: &Mutex<Progress>, fixture: &Fixture) {
+    let progress = progress.lock().unwrap();
+    assert_eq!(progress.url, TARGET);
+    assert!(progress.error.is_none());
+    assert!(!progress.captured);
+    assert!(progress.focused.as_ref().unwrap().comments.is_none());
+    assert_eq!(fixture.cached(), fixture.original);
+}
+
+#[test]
+fn focused_navigation_waits_for_verification_and_canonical_shell_then_captures_branch() {
+    use FocusedCaptureOutcome::*;
+
+    let fixture = Fixture::new();
+    let progress = Mutex::new(fixture.progress());
+    let request = progress.lock().unwrap().focused.as_ref().unwrap().request.clone();
+    let receive = |url: &str, html: &str| {
+        receive_focused_capture(&progress, &request, captured(url, html))
+    };
+
+    assert!(navigate(&progress, TARGET));
+    assert_eq!(
+        receive(TARGET, r#"<form><input name="js_challenge"></form>"#),
+        Waiting
+    );
+    assert_waiting(&progress, &fixture);
+
+    // Model the browser's own follow-up requests, not a verification bypass.
+    let verified = format!("{TARGET}?solution=1&jsc_token=mock");
+    assert!(navigate(&progress, &verified));
+    let updater = format!(r#"<div id="canonical-url-updater" value="{TARGET}/"></div>"#);
+    assert_eq!(receive(&verified, &updater), Waiting);
+    assert_waiting(&progress, &fixture);
+
+    let canonical = format!("{TARGET}/");
+    assert!(navigate(&progress, &format!("{canonical}#comment-thing")));
+    let html = format!("{updater}{MARKER}{CHILD}");
+    assert_eq!(receive(&canonical, &html), Complete);
+    let result = complete(&fixture, progress.into_inner().unwrap());
+    assert_eq!(result.added, 1);
+    assert_eq!(result.thread.comments.last().unwrap().id, "t1_child");
+    assert_eq!(result.thread, fixture.cached());
+}
+
+#[test]
+fn focused_shell_does_not_authorize_another_route_or_query() {
+    use FocusedCaptureOutcome::*;
+
+    for other in [
+        "https://www.reddit.com/r/soccer/comments/a1/cached_slug/focus/".into(),
+        format!("{TARGET}?sort=top&solution=1"),
+        TARGET.replace("/focus", "/other"),
+    ] {
+        let fixture = Fixture::new();
+        let progress = Mutex::new(fixture.progress());
+        let request = progress.lock().unwrap().focused.as_ref().unwrap().request.clone();
+        let receive = |url: &str, html: &str| {
+            receive_focused_capture(&progress, &request, captured(url, html))
+        };
+        let updater = format!(r#"<div id="canonical-url-updater" value="{other}"></div>"#);
+        let html = format!("{MARKER}{CHILD}");
+
+        assert!(navigate(&progress, TARGET));
+        assert_eq!(receive(&other, &updater), Ignored);
+        assert_eq!(receive(TARGET, &updater), Waiting);
+        assert_eq!(receive(&other, &html), Ignored);
+        assert_waiting(&progress, &fixture);
+        assert!(!navigate(&progress, &other));
+        assert_eq!(receive(TARGET, &html), Ignored);
+        let mut progress = progress.into_inner().unwrap();
+        progress.url.clear();
+        assert_eq!(
+            progress.finish_focused_capture(Ok(())).unwrap_err(),
+            "Reddit navigated outside the requested comment branch"
+        );
+        assert_eq!(fixture.cached(), fixture.original);
+    }
+}
+
+#[test]
+fn full_branch_capture_appends_only_its_parsed_delta_and_updates_search() {
+    let fixture = Fixture::new();
+    let mut progress = fixture.progress();
+    let challenge = parse(
+        &progress,
+        captured(TARGET, r#"<form><input name="js_challenge"></form>"#),
+    )
+    .unwrap_err();
+    assert!(reddit_offline::reddit_html::is_interim(&challenge));
+    let known = CHILD
+        .replace("t1_child", "t1_known")
+        .replace("branchneedle", "do not overwrite");
+    let unrelated = CHILD
+        .replace("t1_child", "t1_unrelated")
+        .replace("t1_focus", "t1_other");
+    let delta = parse(
+        &progress,
+        captured(
+            &format!("{TARGET}/?solution=1&jsc_token=verification"),
+            &format!("{MARKER}{known}{unrelated}{CHILD}"),
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        progress.apply_focused_capture(GENERATION, Ok(Some(delta))),
+        FocusedCaptureOutcome::Complete
+    );
+    let response = complete(&fixture, progress);
+    assert_eq!(response.added, 1);
+    let cached = fixture.cached();
+    assert_eq!(response.thread, cached);
+    assert!(cached.captured_at > fixture.original.captured_at);
+    let before = fixture.original.comments.len();
+    assert_eq!(cached.comments.len(), before + 1);
+    assert_eq!(&cached.comments[..before], fixture.original.comments.as_slice());
+    assert_eq!(cached.comments[before].id, "t1_child");
+    assert_eq!(cached.comments[before].parent_id, FOCUS);
+    assert_eq!(cached.missing, vec![String::from("t1_unknown")]);
+    assert_eq!(cached.comment_count, fixture.original.comment_count);
+    assert_eq!(cached.comments_status, fixture.original.comments_status);
+    assert_eq!(cached.body, fixture.original.body);
+    assert_eq!(cached.permalink, fixture.original.permalink);
+    assert_eq!(cached.media_urls, fixture.original.media_urls);
+    let cache = fixture.cache();
+    assert_eq!(cache.position().unwrap(), Some((POST.into(), FOCUS.into())));
+    let hits = cache.search("branchneedle", None, 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].comment_id.as_deref(), Some("t1_child"));
+}
+
+#[test]
+fn empty_and_duplicate_only_deltas_succeed_without_altering_discussion() {
+    let reply = CHILD.replace("t1_child", "t1_known");
+    let duplicate_only = format!("{MARKER}{reply}");
+    for (html, delta_len) in [(MARKER, 0), (duplicate_only.as_str(), 1)] {
+        let fixture = Fixture::new();
+        let mut progress = fixture.progress();
+        let delta = parse(&progress, captured(TARGET, html)).unwrap().unwrap();
+        assert_eq!(delta.len(), delta_len);
+        assert_eq!(
+            progress.apply_focused_capture(GENERATION, Ok(Some(delta))),
+            FocusedCaptureOutcome::Complete
+        );
+        let response = complete(&fixture, progress);
+        assert_eq!(response.added, 0);
+        let mut cached = fixture.cached();
+        assert_eq!(response.thread, cached);
+        assert!(cached.captured_at > fixture.original.captured_at);
+        cached.captured_at = fixture.original.captured_at;
+        assert_eq!(cached, fixture.original);
+    }
+}
+
+#[test]
+fn unrelated_captures_and_bad_branch_markup_cannot_supply_a_delta() {
+    let fixture = Fixture::new();
+    let progress = fixture.progress();
+    let html = format!("{MARKER}{CHILD}");
+    for url in [
+        TARGET.replace("/soccer/", "/tennis/"),
+        TARGET.replace("/a1/", "/a2/"),
+        TARGET.replace("/focus", "/other"),
+        TARGET.replace("www.reddit.com", "example.org"),
+        TARGET.replace("www.reddit.com", "@www.reddit.com"),
+        format!("{TARGET}?sort=top"),
+        "https://www.reddit.com/r/soccer/comments/a1/cached_slug/".into(),
+        "https://www.reddit.com/svc/shreddit/community-more-posts/hot?name=soccer".into(),
+    ] {
+        assert!(
+            parse(&progress, captured(&url, &html)).unwrap().is_none(),
+            "{url}"
+        );
+    }
+    let conflicting_child = CHILD.replace("parentid=\"t1_focus\"", "parentid=\"t1_other\"");
+    let conflicting = format!("{html}{conflicting_child}");
+    let wrong_post = html.replace(POST, "t3_a2");
+    let updater = r#"<div id="canonical-url-updater"></div>"#;
+    let post_with_updater = format!("<shreddit-post></shreddit-post>{updater}");
+    let wrong_post_with_updater = format!("{wrong_post}{updater}");
+    for bad_html in [
+        CHILD,
+        conflicting.as_str(),
+        wrong_post.as_str(),
+        &post_with_updater,
+        &wrong_post_with_updater,
+        "<html><body></body></html>",
+    ] {
+        let error = parse(&progress, captured(TARGET, bad_html)).unwrap_err();
+        assert!(!reddit_offline::reddit_html::is_interim(&error), "{error}");
+    }
+    let request = progress.focused.as_ref().unwrap().request.clone();
+    let progress = Mutex::new(progress);
+    let outcome = receive_focused_capture(
+        &progress,
+        &request,
+        captured(TARGET, &wrong_post_with_updater),
+    );
+    let FocusedCaptureOutcome::Failed(error) = outcome else {
+        panic!("expected a terminal parse failure, got {outcome:?}");
+    };
+    let progress = progress.into_inner().unwrap();
+    assert_eq!(progress.error.as_deref(), Some(error.as_str()));
+    assert!(!progress.captured);
+    assert_eq!(fixture.cached(), fixture.original);
+    assert!(fixture.cache().search("branchneedle", None, 10).unwrap().is_empty());
+}
+
+#[test]
+fn stale_captures_and_transport_failures_discard_staged_comments() {
+    let fixture = Fixture::new();
+    let mut retired = fixture.progress();
+    retired.url.clear();
+    assert_eq!(
+        retired.apply_focused_capture(GENERATION, Ok(Some(Vec::new()))),
+        FocusedCaptureOutcome::Ignored
+    );
+    assert!(retired.finish_focused_capture(Ok(())).is_err());
+
+    let navigation_error = "Reddit navigated outside the requested comment branch";
+    for failure in ["timeout", "teardown", navigation_error] {
+        let mut progress = fixture.progress();
+        let delta = parse(&progress, captured(TARGET, &format!("{MARKER}{CHILD}")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            progress.apply_focused_capture(GENERATION - 1, Ok(Some(delta.clone()))),
+            FocusedCaptureOutcome::Ignored
+        );
+        assert_eq!(
+            progress.apply_focused_capture(GENERATION, Ok(Some(delta))),
+            FocusedCaptureOutcome::Complete
+        );
+        assert_eq!(
+            progress.apply_focused_capture(GENERATION, Ok(Some(Vec::new()))),
+            FocusedCaptureOutcome::Ignored
+        );
+        let result = if failure == navigation_error {
+            let outside = TARGET.replace("/focus", "/other").parse().unwrap();
+            assert_eq!(progress.focused_navigation(&outside), Some(false));
+            Ok(())
+        } else {
+            Err(failure.into())
+        };
+        progress.url.clear();
+        assert_eq!(progress.finish_focused_capture(result).unwrap_err(), failure);
+        assert!(progress.focused.is_none());
+        assert_eq!(fixture.cached(), fixture.original);
+    }
+}
+
+#[test]
+fn preflight_requires_valid_cached_ids() {
+    let fixture = Fixture::new();
+    for (post, focus) in [
+        ("t3_a2", FOCUS),
+        ("/r/soccer/", FOCUS),
+        (POST, "t1_unknown"), // A known missing ID is not a cached comment.
+        (POST, "t1_"),
+        (POST, "t1_a/b"),
+        (POST, "t1_abcdefghijklmnopqrstuvwxyz1234"),
+    ] {
+        assert!(fixture.request(post, focus).is_err(), "{post}: {focus}");
+    }
+    assert_eq!(fixture.cached(), fixture.original);
+}
+
+#[test]
+fn preflight_rejects_ineligible_rows_without_mutating_them() {
+    for condition in ["source", "permalink", "expired", "keep-forever"] {
+        let mut fixture = Fixture::new();
+        let mut cache = fixture.cache();
+        match condition {
+            "source" => fixture.original.source = None,
+            "permalink" => fixture.original.permalink = Some(TARGET.replace("/a1/", "/a2/")),
+            "expired" => fixture.original.captured_at = 0,
+            "keep-forever" => {
+                cache.save_item(POST, "post", "Saved", true).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        cache.import(&fixture.original, PAYLOAD_BUDGET).unwrap();
+        assert!(fixture.request(POST, FOCUS).is_err(), "{condition}");
+        assert_eq!(fixture.cached(), fixture.original);
+    }
+}
+
+#[test]
+fn merge_rechecks_eligibility_and_ancestry_after_acquisition() {
+    for (change, expected_error) in [
+        ("permalink", "does not match"),
+        ("keep-forever", "keep-forever"),
+        ("parent", "changes a cached comment parent"),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut progress = fixture.progress();
+        let request = progress.focused.as_ref().unwrap().request.clone();
+        let delta = parse(&progress, captured(TARGET, &format!("{MARKER}{CHILD}")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            progress.apply_focused_capture(GENERATION, Ok(Some(delta))),
+            FocusedCaptureOutcome::Complete
+        );
+
+        let mut cache = fixture.cache();
+        // Simulate a concurrent cache writer after preflight.
+        match change {
+            "permalink" => {
+                fixture.original.permalink =
+                    Some("https://www.reddit.com/r/soccer/comments/a1/new_slug/".into());
+            }
+            "keep-forever" => {
+                cache.save_item(POST, "post", "Saved", true).unwrap();
+            }
+            "parent" => {
+                fixture.original.missing.retain(|id| id != "t1_child");
+                fixture.original.comments.push(Comment {
+                    id: "t1_child".into(),
+                    parent_id: "t1_other".into(),
+                    body: "Cached in another branch".into(),
+                    ..Comment::default()
+                });
+            }
+            _ => unreachable!(),
+        }
+        cache.import(&fixture.original, PAYLOAD_BUDGET).unwrap();
+        progress.url.clear();
+        let delta = progress.finish_focused_capture(Ok(())).unwrap();
+        let error = request.commit(&fixture.store, delta).unwrap_err();
+        assert!(error.contains(expected_error), "{change}: {error}");
+        assert_eq!(fixture.cached(), fixture.original);
+        assert!(cache.search("branchneedle", None, 10).unwrap().is_empty());
+    }
+}
