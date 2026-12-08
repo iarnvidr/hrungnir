@@ -348,6 +348,27 @@ async (page) => {
     }
   }
 
+  // Validation can take the feedback channel without changing the visit or status.
+  await page.locator('#cache-search-input').fill('');
+  for (const fail of [true, false]) {
+    await holdCommunityFetch('soccer');
+    await page.locator('#header-search-submit').click();
+    assert(await feedback.innerText() === newerFeedback && await page.locator('#browse-submit').isDisabled(),
+      'search validation did not replace feedback while community IPC was held');
+    await settleCommunityFetch(fail);
+    assert(await feedback.innerText() === newerFeedback && await feedback.evaluate(node => node.classList.contains('error')),
+      `community ${fail ? 'failure' : 'success'} overwrote newer validation feedback`);
+    if (fail) {
+      assert(await heading.innerText() === 'Posts in r/space' && await listingIds() === underlyingIds,
+        'failed community fetch with newer feedback changed the listing');
+    } else {
+      assert(await heading.innerText() === 'Posts in r/soccer' && await page.locator('.thread-item').count() === 28,
+        'newer feedback blocked a successful community commit');
+    }
+    assert(await connection.innerText() === (fail ? 'Fetch failed · /r/soccer' : '/r/soccer · 28 posts'),
+      'the community did not announce terminal status on its independently owned channel');
+  }
+
   // Use button activation away from the sentinel so only one page appends.
   const activateListingPage = () => page.evaluate(() => {
     window.scrollTo(0, 0);
@@ -432,19 +453,79 @@ async (page) => {
   assert(await listingIds() === accumulatedIds && await pagination.innerText() === 'Load more posts',
     'old same-scope reply overwrote the newer listing or retired its cursor');
 
-  // A stale request for another sort does not invalidate this community's hot cursor.
-  await armCommunityFetch();
-  await page.locator('#post-sort').selectOption('top');
-  await waitForHeldCommunity();
-  await libraryRoundTrip();
-  await settleCommunityFetch(false);
-  assert(await listingIds() === accumulatedIds && await pagination.innerText() === 'Load more posts',
-    'stale top refresh replaced or invalidated the hot listing');
   await appendListingPage(28, true);
   assert(await page.evaluate(() => {
     const call = window.__ux.search.pageCalls.at(-1);
     return call.scope === 'https://www.reddit.com/r/space/hot/' && call.cursor === 'fresh-page-2';
-  }), 'the winning hot continuation did not survive both stale replies');
+  }), 'the winning hot continuation did not survive the stale reply');
+
+  // Install a first page before changing the preference, so recovery tests the
+  // cursor of the retained listing without an intervening toolbar Refresh.
+  await page.locator('#browse-refresh').click();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 25 && !document.querySelector('#browse-submit').disabled);
+  const hotIds = await listingIds();
+  const postSort = page.locator('#post-sort');
+  const topPeriod = page.locator('#top-period');
+  const periodWrap = page.locator('#top-period-wrap');
+  const lastListingRequest = () => page.evaluate(() => window.__ux.calls.findLast(call => call.command === 'fetch_subreddit').args);
+  await armCommunityFetch();
+  await postSort.selectOption('top');
+  await waitForHeldCommunity();
+  assert((await lastListingRequest()).sort === 'top', 'selecting Top did not request Top');
+  await libraryRoundTrip();
+  await settleCommunityFetch(false);
+  assert(await listingIds() === hotIds && await pagination.innerText() === 'Load more posts',
+    'stale top refresh replaced or invalidated the hot listing');
+  assert(await postSort.inputValue() === 'hot' && await periodWrap.isHidden(), 'abandoned Top relabeled the Hot controls');
+  await page.evaluate(() => document.querySelector('#flair-filter').dispatchEvent(new Event('change', {bubbles:true})));
+  assert(await postSort.inputValue() === 'hot' && await periodWrap.isHidden(), 'redraw relabeled the retained Hot listing');
+
+  // An expired continuation refreshes the applied scope, not the saved default.
+  const expireAndRefreshListing = async (sort, period) => {
+    const priorCalls = await page.evaluate(() => {
+      window.__ux.search.pageExpired = true;
+      return window.__ux.search.pageCalls.length;
+    });
+    await activateListingPage();
+    await page.waitForFunction(() => document.querySelector('#listing-load-more').textContent === 'Refresh listing');
+    const scope = `https://www.reddit.com/r/space/${sort}/${sort === 'top' ? `?t=${period}` : ''}`;
+    const continuation = await page.evaluate(before => window.__ux.search.pageCalls.slice(before), priorCalls);
+    assert(continuation.length === 1 && continuation[0].scope === scope && continuation[0].cursor === 'page-1',
+      `the expired cursor did not belong to the retained ${sort}/${period} listing`);
+    await armCommunityFetch();
+    await activateListingPage();
+    await waitForHeldCommunity();
+    const request = await lastListingRequest();
+    assert(request.subreddit === 'space' && request.sort === sort && request.top_period === period,
+      `expired cursor did not request a fresh ${sort}/${period} listing`);
+    await page.evaluate(() => { window.__ux.search.pageExpired = false; });
+    await settleCommunityFetch(false);
+    assert(await postSort.inputValue() === sort && await topPeriod.inputValue() === period,
+      'cursor recovery changed the applied sort or period');
+  };
+  await expireAndRefreshListing('hot', 'day');
+  assert(await page.evaluate(() => {
+    const saved = JSON.parse(localStorage.getItem('offline-reader.preferences.v1'));
+    return saved.postSort === 'top' && saved.listingSpecs.space.sort === 'hot';
+  }), 'saved default and applied listing sort were not kept separate');
+
+  await submitWinner();
+  assert(await postSort.inputValue() === 'relevance' && await topPeriod.inputValue() === 'all',
+    'applied community controls overrode search controls');
+  await page.locator('#cache-search-clear').click();
+  assert(await postSort.inputValue() === 'hot' && await periodWrap.isHidden(), 'clearing search did not restore applied Hot controls');
+
+  await postSort.selectOption('top');
+  await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled && document.querySelector('#post-sort').value === 'top');
+  assert(await periodWrap.isVisible() && await topPeriod.inputValue() === 'day', 'winning Top listing did not expose its period');
+  await armCommunityFetch();
+  await topPeriod.selectOption('week');
+  await waitForHeldCommunity();
+  assert((await lastListingRequest()).top_period === 'week', 'selecting Week did not request Week');
+  await libraryRoundTrip();
+  await settleCommunityFetch(false);
+  assert(await postSort.inputValue() === 'top' && await topPeriod.inputValue() === 'day', 'abandoned Week relabeled the applied Top period');
+  await expireAndRefreshListing('top', 'day');
   return {passed:[
     'native search paging preserves query/spec and cursor',
     'unseen results append and overlapping IDs deduplicate',
@@ -458,6 +539,8 @@ async (page) => {
     'a stale community completion cannot release list controls held by a newer search',
     'abandoned community progress cannot poll again, publish late diagnostics, or clear newer feedback',
     'Clear Search and suggestion Escape each preserve the underlying listing and feedback on late community success or failure',
+    'same-visit community success and failure preserve newer validation and announce status independently',
     'stale first pages keep accumulated rows and retire only the superseded cursor, not a newer listing or another sort',
+    'abandoned sort and period requests preserve the applied controls and expired-cursor refresh scope',
   ]};
 }

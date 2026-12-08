@@ -118,10 +118,11 @@
   const discussionRefreshStates = new Map();
   const discussionRefreshInFlight = new Map();
   const listingBySubreddit = new Map();
+  // Applied source requests describe the rows, not the user's default for a new fetch.
+  const listingSpecBySubreddit = new Map();
   const listingPaginationBySubreddit = new Map();
   const listingPageInFlight = new Map();
   let listingPageRequestSequence = 0;
-  let activePublicHome = false;
   let listingSentinelObserver = null;
   const threadCache = new Map();
   const loadedThreadIds = new Set();
@@ -1271,9 +1272,10 @@
     renderSubreddits();
   }
 
-  function updateSortNotice() {
-    const sort = redditSearch ? redditSearch.sort : activePublicHome ? 'hot' : preferences.postSort;
-    const period = redditSearch ? redditSearch.period : preferences.topPeriod;
+  function renderSortControls() {
+    const applied = redditSearch || listingSpecBySubreddit.get(activeSubreddit);
+    const sort = applied?.sort ?? preferences.postSort;
+    const period = applied?.period ?? preferences.topPeriod;
     for (const option of ui.postSort.options) {
       const hiddenForContext = redditSearch
         ? option.dataset.sortScope === 'subreddit'
@@ -1281,12 +1283,14 @@
       option.hidden = hiddenForContext;
       option.disabled = hiddenForContext;
     }
+    ui.postSort.value = sort;
+    ui.topPeriod.value = period;
     ui.sortContractNote.hidden = redditSearch ? true : (sort === 'top' || period === 'day');
     $('#top-period-label').textContent = redditSearch ? 'Time period' : 'Top period';
     $('#top-period-wrap').hidden = redditSearch ? false : sort !== 'top';
   }
 
-  function listingScopeUrl(subreddit, sort = preferences.postSort, period = preferences.topPeriod) {
+  function listingScopeUrl(subreddit, sort, period) {
     const base = `https://www.reddit.com/r/${encodeURIComponent(subreddit)}`;
     return sort === 'top'
       ? `${base}/top/?t=${encodeURIComponent(period)}`
@@ -1392,7 +1396,7 @@
       const snapshotThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((thread) => [thread.id, thread]));
       for (const thread of returned) snapshotThreads.set(thread.id, threadCache.get(thread.id));
       snapshot = mergeSnapshot({ diagnostics: snapshot?.diagnostics || {}, media_hints: result.media_hints || {}, link_previews: {} }, { threads: [...snapshotThreads.values()] });
-      persistListingIds();
+      persistListings();
       const nextCursor = typeof result.listing_page.cursor === 'string' && result.listing_page.cursor ? result.listing_page.cursor : null;
       if ((nextCursor && nextCursor === cursor) || added.length === 0) {
         state.cursor = null;
@@ -1461,9 +1465,7 @@
     filter.value = selectedFlair;
     $('#flair-filter-wrap').hidden = flairs.length === 0;
     const threads = selectedFlair ? sourceThreads.filter((thread) => thread.flair === selectedFlair) : sourceThreads;
-    updateSortNotice();
-    ui.postSort.value = redditSearch ? redditSearch.sort : activePublicHome ? 'hot' : preferences.postSort;
-    ui.topPeriod.value = redditSearch ? redditSearch.period : preferences.topPeriod;
+    renderSortControls();
     const current = activeSubreddit || (threads.length ? threads[0].subreddit : '');
     ui.currentSubreddit.textContent = redditSearch ? `${redditSearch.subreddit ? `r/${redditSearch.subreddit}` : 'Reddit'} results for “${redditSearch.query}”` : (current ? `Posts in r/${current}` : 'Choose a subreddit');
     ui.count.textContent = `${threads.length} ${threads.length === 1 ? 'post' : 'posts'}`;
@@ -2836,20 +2838,21 @@
     };
   }
 
-  function persistListingIds() {
+  function persistListings() {
     preferences.listings = Object.fromEntries([...listingBySubreddit.entries()].map(([subreddit, threads]) => [subreddit, threads.map((thread) => thread.id)]));
+    preferences.listingSpecs = Object.fromEntries(listingSpecBySubreddit);
     savePreferences();
   }
 
-  function installSourceListing(subreddit, threads) {
+  function installSourceListing(subreddit, threads, spec) {
     const sourceListing = threads.filter(isSubredditListingThread).map((thread) => {
       unavailableThreadIds.delete(thread.id);
       if (!threadCache.has(thread.id)) threadCache.set(thread.id, thread);
       return thread;
     });
     listingBySubreddit.set(subreddit, sourceListing);
-    if (subreddit !== 'popular') preferences.lastSubreddit = subreddit;
-    persistListingIds();
+    listingSpecBySubreddit.set(subreddit, spec);
+    persistListings();
   }
 
   function mergeImportedListings(threads) {
@@ -2869,7 +2872,7 @@
       preferences.lastSubreddit = activeSubreddit;
       ui.input.value = `/r/${activeSubreddit}`;
     }
-    persistListingIds();
+    persistListings();
   }
 
   function hydrateListings(result) {
@@ -2885,7 +2888,15 @@
         droppedLinkedIds = true;
       }
       const listing = ids.map((id) => threadCache.get(id)).filter(isSubredditListingThread);
-      if (listing.length === ids.length && listing.length) listingBySubreddit.set(subreddit, listing);
+      if (listing.length === ids.length && listing.length) {
+        listingBySubreddit.set(subreddit, listing);
+        const spec = preferences.listingSpecs?.[subreddit];
+        if (['hot', 'new', 'top', 'rising'].includes(spec?.sort)
+          && ['hour', 'day', 'week', 'month', 'year', 'all'].includes(spec.period)) {
+          const { sort, period } = spec;
+          listingSpecBySubreddit.set(subreddit, { sort, period, publicHome: subreddit === 'popular' && sort === 'hot' && spec.publicHome === true });
+        }
+      }
     }
     if (!listingBySubreddit.has(activeSubreddit)) {
       const browseableThreads = result.threads.filter(isSubredditListingThread);
@@ -2901,6 +2912,13 @@
           preferences.lastSubreddit = activeSubreddit;
           ui.input.value = `/r/${activeSubreddit}`;
         }
+      }
+    }
+    // A legacy cached listing has no recorded request. Preserve its initial
+    // fallback label until a source fetch replaces those rows.
+    for (const subreddit of listingBySubreddit.keys()) {
+      if (!listingSpecBySubreddit.has(subreddit)) {
+        listingSpecBySubreddit.set(subreddit, { sort: preferences.postSort, period: preferences.topPeriod, publicHome: false });
       }
     }
     if (droppedLinkedIds) savePreferences();
@@ -3244,16 +3262,17 @@
     return name.toLowerCase();
   }
 
-  async function browseSubreddit(rawValue = ui.input.value, { authoritative = false, publicHome = false } = {}) {
+  async function browseSubreddit(rawValue = ui.input.value, {
+    publicHome = false, sort = publicHome ? 'hot' : preferences.postSort, period = preferences.topPeriod,
+  } = {}) {
     let subreddit;
     try { subreddit = normalizeSubreddit(rawValue); }
     catch (error) { setFeedback(explainError(error), true); ui.input.focus(); return; }
     const listingScroll = scrollView === `browse:${subreddit}` ? window.scrollY : (viewScrollPositions.get(`browse:${subreddit}`) || 0);
     const searchDraftAtStart = ui.cacheSearch.value;
     const restoreInputFocus = [ui.input, ui.browse, ui.browseRefresh].includes(document.activeElement);
-    const requestedSort = publicHome ? 'hot' : preferences.postSort;
-    const requestedPeriod = preferences.topPeriod;
-    const scope = listingScopeUrl(subreddit, requestedSort, requestedPeriod);
+    const spec = { sort, period, publicHome };
+    const scope = listingScopeUrl(subreddit, sort, period);
     const previousPage = listingPaginationBySubreddit.get(subreddit);
     ui.input.value = `/r/${subreddit}`;
     cancelRedditSearch();
@@ -3273,13 +3292,14 @@
     ui.input.disabled = true;
     ui.postSort.disabled = true;
     ui.topPeriod.disabled = true;
+    renderSortControls();
     updateListingPagination();
     setFeedback(`Fetching posts from /r/${subreddit}…`, false, null, null, community);
     setStatus(`Fetching /r/${subreddit}…`, '', community);
     startOperationProgress('Fetching subreddit posts', transition, community);
     let failedRequest = false;
     try {
-      const result = await invoke('fetch_subreddit', { subreddit, sort: requestedSort, top_period: requestedPeriod });
+      const result = await invoke('fetch_subreddit', { subreddit, sort, top_period: period });
       if (!result || !Array.isArray(result.threads) || !result.diagnostics) throw new Error('Native command returned an invalid Snapshot.');
       const pageInfo = result.listing_page;
       if (request !== subredditRequestSequence || !communityOwnsView(community)) {
@@ -3297,18 +3317,20 @@
         }
         return;
       }
+      // setTab can clear owned progress when installing the new view.
+      const announceFeedback = feedbackOwner === community;
+      const announceStatus = statusOwner === community;
       snapshot = mergeSnapshot(result);
       rememberSnapshotThreads(result);
       redditSearch = null;
       pendingId = null;
       activeSubreddit = subreddit;
-      activePublicHome = publicHome;
       if (!publicHome) preferences.lastSubreddit = subreddit;
-      installSourceListing(subreddit, result.threads);
+      installSourceListing(subreddit, result.threads, spec);
       if (pageInfo && typeof pageInfo.exhausted === 'boolean') {
         listingPaginationBySubreddit.set(subreddit, {
           scope,
-          publicHome,
+          spec,
           cursor: typeof pageInfo.cursor === 'string' && pageInfo.cursor ? pageInfo.cursor : null,
           exhausted: pageInfo.exhausted,
           stopReason: '', error: '', loading: false, request: 0, unrenderedIds: new Set(),
@@ -3323,7 +3345,6 @@
         ui.cacheSearchClear.disabled = true;
         ui.cacheSearchClear.hidden = true;
       }
-      updateSortNotice();
       refreshDiagnostics(snapshot);
       renderList();
       window.scrollTo(0, targetScroll);
@@ -3333,8 +3354,8 @@
       const elapsed = performance.now() - startedAt;
       recordClientEvent('source_fetch', elapsed, result.threads.length);
       if (transition === operationSequence) {
-        setFeedback('');
-        setStatus(`/r/${subreddit} · ${result.threads.length} posts`, 'ready');
+        if (announceFeedback) setFeedback('');
+        if (announceStatus) setStatus(`/r/${subreddit} · ${result.threads.length} posts`, 'ready');
       }
     } catch (error) {
       if (request === subredditRequestSequence && communityOwnsView(community)) {
@@ -3353,8 +3374,8 @@
             ui.cacheSearch.focus();
           },
         } : null;
-        setFeedback(message, true, unsupportedAllRedirect ? null : () => void browseSubreddit(`/r/${subreddit}`, { publicHome }), useSearch);
-        setStatus(unsupportedAllRedirect ? 'r/all listing unavailable' : `Fetch failed · /r/${subreddit}`, 'error');
+        if (feedbackOwner === community) setFeedback(message, true, unsupportedAllRedirect ? null : () => void browseSubreddit(`/r/${subreddit}`, spec), useSearch);
+        if (statusOwner === community) setStatus(unsupportedAllRedirect ? 'r/all listing unavailable' : `Fetch failed · /r/${subreddit}`, 'error');
       }
     } finally {
       stopOperationProgress(transition);
@@ -3379,7 +3400,7 @@
     }
   }
 
-  async function searchReddit(query = ui.cacheSearch.value.trim(), sort = ui.postSort.value, period = ui.topPeriod.value, smart = $('#search-smart').checked, original = null) {
+  async function searchReddit(query, sort, period, smart = $('#search-smart').checked, original = null) {
     const normalizedQuery = String(query || '').trim();
     if (!normalizedQuery) {
       setFeedback('Enter a search term to search Reddit.', true);
@@ -3410,6 +3431,7 @@
     ui.topPeriod.disabled = true;
     ui.list.inert = true;
     ui.list.setAttribute('aria-busy', 'true');
+    renderSortControls();
     updateListingPagination();
     updateFetchAllMediaControl();
     if (restartVisit === undefined) {
@@ -3440,7 +3462,6 @@
       pendingId = null;
       operation.restartVisit = undefined;
       setTab('browse');
-      updateSortNotice();
       refreshDiagnostics(snapshot);
       renderList();
       if (focusResults) $('#current-subreddit').focus({ preventScroll: true });
@@ -4104,13 +4125,9 @@
     if (link.kind === 'subreddit') {
       preferences.postSort = link.sort;
       preferences.topPeriod = link.top_period;
-      ui.postSort.value = link.sort;
-      ui.topPeriod.value = link.top_period;
-      updateSortNotice();
       savePreferences();
       setTab('browse');
-      ui.input.value = `/r/${link.subreddit}`;
-      await browseSubreddit(`/r/${link.subreddit}`, { authoritative: true });
+      await browseSubreddit(`/r/${link.subreddit}`);
       return;
     }
 
@@ -4480,9 +4497,9 @@
     }
     ui.listingLoadMore.addEventListener('click', () => {
       if (redditSearch && !redditSearch.cached) { void loadMoreSearchResults(); return; }
-      if (ui.browse.disabled || listingPageInFlight.has(activeSubreddit)) return;
+      if (redditSearch || ui.browsePanel.hidden || ui.browse.disabled || listingPageInFlight.has(activeSubreddit)) return;
       const state = listingPaginationBySubreddit.get(activeSubreddit);
-      if (state?.error && isExpiredListingCursor(state.error)) void browseSubreddit(`/r/${activeSubreddit}`, { publicHome: Boolean(state.publicHome) });
+      if (isExpiredListingCursor(state?.error)) void browseSubreddit(`/r/${activeSubreddit}`, state.spec);
       else void loadNextListingPage();
     });
     document.addEventListener('keydown', (event) => {
@@ -4663,9 +4680,11 @@
     });
     ui.postCacheApply.addEventListener('click', () => void applyPostCacheSettings());
     ui.browseRefresh.addEventListener('click', () => {
-      let publicHome = false;
-      try { publicHome = activePublicHome && normalizeSubreddit(ui.input.value) === 'popular'; } catch (_) { /* ordinary fetch reports validation */ }
-      void browseSubreddit(ui.input.value, { publicHome });
+      let spec;
+      try {
+        if (normalizeSubreddit(ui.input.value) === activeSubreddit) spec = listingSpecBySubreddit.get(activeSubreddit);
+      } catch (_) { /* browseSubreddit reports validation */ }
+      void browseSubreddit(ui.input.value, spec);
     });
     ui.favoriteCurrent.addEventListener('click', () => {
       try { toggleFavorite(normalizeSubreddit(ui.input.value)); } catch (_) { /* disabled until valid */ }
@@ -4695,24 +4714,27 @@
     ui.groupSave.addEventListener('click', () => void saveGroup());
     ui.groupDelete.addEventListener('click', () => void deleteGroup());
     ui.postSort.addEventListener('change', () => {
+      const sort = ui.postSort.value;
       if (redditSearch) {
-        void searchReddit(redditSearch.query, ui.postSort.value, redditSearch.period);
+        void searchReddit(redditSearch.query, sort, redditSearch.period, redditSearch.smart, redditSearch);
         return;
       }
-      preferences.postSort = ui.postSort.value;
+      preferences.postSort = sort;
       savePreferences();
-      updateSortNotice();
       if (listingBySubreddit.has(activeSubreddit)) void browseSubreddit(`/r/${activeSubreddit}`);
+      else renderSortControls();
     });
     ui.topPeriod.addEventListener('change', () => {
+      const period = ui.topPeriod.value;
       if (redditSearch) {
-        void searchReddit(redditSearch.query, redditSearch.sort, ui.topPeriod.value);
+        void searchReddit(redditSearch.query, redditSearch.sort, period, redditSearch.smart, redditSearch);
         return;
       }
-      preferences.topPeriod = ui.topPeriod.value;
+      preferences.topPeriod = period;
       savePreferences();
-      updateSortNotice();
-      if (preferences.postSort === 'top' && listingBySubreddit.has(activeSubreddit)) void browseSubreddit(`/r/${activeSubreddit}`);
+      const sort = listingSpecBySubreddit.get(activeSubreddit)?.sort ?? preferences.postSort;
+      if (sort === 'top' && listingBySubreddit.has(activeSubreddit)) void browseSubreddit(`/r/${activeSubreddit}`, { sort, period });
+      else renderSortControls();
     });
     ui.mediaPresentation.addEventListener('change', () => {
       preferences.mediaPresentation = ui.mediaPresentation.value;
@@ -4775,7 +4797,7 @@
       document.documentElement.style.setProperty('--masthead-height', `${$('.masthead').offsetHeight}px`);
     }).observe($('.masthead'));
     setTab(preferences.tab, false);
-    updateSortNotice();
+    renderSortControls();
     renderSubreddits();
     renderLibrary();
 
