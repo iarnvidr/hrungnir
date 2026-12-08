@@ -1,7 +1,7 @@
 //! Portable, bounded saved-library archives. Only explicitly listed media is copied.
 use crate::{
     organization::{SavedItem, SubredditGroup},
-    Cache, Result, Thread,
+    Cache, Comment, Result, Thread,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,9 +22,80 @@ struct Manifest {
     schema: u32,
     groups: Vec<SubredditGroup>,
     items: Vec<SavedItem>,
+    #[serde(deserialize_with = "schema_one_threads")]
     threads: Vec<Thread>,
     media: BTreeMap<String, Vec<String>>,
 }
+
+// Keep the schema-1 import shape separate from the live cache format.
+#[derive(Deserialize)]
+#[serde(remote = "Thread", deny_unknown_fields)]
+struct SchemaOneThread {
+    id: String,
+    subreddit: String,
+    title: String,
+    body: String,
+    captured_at: i64,
+    #[serde(deserialize_with = "schema_one_comments")]
+    comments: Vec<Comment>,
+    missing: Vec<String>,
+    #[serde(default)]
+    permalink: Option<String>,
+    #[serde(default)]
+    link_url: Option<String>,
+    #[serde(default)]
+    thumbnail_url: Option<String>,
+    #[serde(default)]
+    flair: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    comments_status: Option<String>,
+    #[serde(default)]
+    comment_count: Option<u64>,
+    #[serde(default)]
+    media_urls: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "Comment", deny_unknown_fields)]
+struct SchemaOneComment {
+    id: String,
+    parent_id: String,
+    // Not a recognized input key, even when explicitly set to null.
+    #[serde(skip)]
+    source_parent_id: Option<String>,
+    body: String,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    author_flair: Option<String>,
+}
+
+fn schema_one_threads<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<Thread>, D::Error> {
+    #[derive(Deserialize)]
+    struct Row(#[serde(with = "SchemaOneThread")] Thread);
+
+    Ok(Vec::<Row>::deserialize(deserializer)?
+        .into_iter()
+        .map(|row| row.0)
+        .collect())
+}
+
+fn schema_one_comments<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<Comment>, D::Error> {
+    #[derive(Deserialize)]
+    struct Row(#[serde(with = "SchemaOneComment")] Comment);
+
+    Ok(Vec::<Row>::deserialize(deserializer)?
+        .into_iter()
+        .map(|row| row.0)
+        .collect())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Complete {

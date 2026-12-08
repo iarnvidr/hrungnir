@@ -131,17 +131,30 @@ async (page) => {
   const pagination = page.locator('#listing-load-more');
   const listingStatus = page.locator('#listing-pagination-status');
   const outgoingCount = await page.locator('.thread-item').count();
-  const holdCommunityFetch = async () => {
-    await page.evaluate(() => {
+  const armCommunityFetch = async (name = 'space') => {
+    await page.evaluate(name => {
       const search = window.__ux.search;
       search.releaseCommunity = null;
-      search.holdCommunityFor = 'space';
-    });
-    await page.locator('#subreddit-input').fill('space');
-    await page.locator('#browse-submit').click();
-    await page.waitForFunction(() => typeof window.__ux.search.releaseCommunity === 'function'
-      && document.querySelector('#browse-submit').disabled);
+      search.holdCommunityFor = name;
+    }, name);
   };
+  const waitForHeldCommunity = () => page.waitForFunction(() => typeof window.__ux.search.releaseCommunity === 'function'
+    && document.querySelector('#browse-submit').disabled);
+  const holdCommunityFetch = async (name = 'space') => {
+    await armCommunityFetch(name);
+    await page.locator('#subreddit-input').fill(name);
+    await page.locator('#browse-submit').click();
+    await waitForHeldCommunity();
+  };
+  const libraryRoundTrip = async () => {
+    await page.locator('#tab-library').click();
+    await page.waitForFunction(() => !document.querySelector('#library-panel').hidden);
+    await page.locator('#tab-browse').click();
+    await page.waitForFunction(() => !document.querySelector('#browse-panel').hidden);
+  };
+  const feedback = page.locator('#reader-feedback');
+  const connection = page.locator('#connection-status');
+  const listingIds = () => page.evaluate(() => [...document.querySelectorAll('.thread-item')].map(row => row.dataset.threadId).join(' '));
   const settleCommunityFetch = async fail => {
     await page.evaluate(fail => {
       const search = window.__ux.search;
@@ -190,11 +203,9 @@ async (page) => {
     const outcome = fail ? 'failure' : 'success';
     await holdCommunityFetch();
     assert(await pagination.getAttribute('aria-disabled') === 'true', 'the initiating search could page while its community fetch was held');
-    await page.locator('#tab-library').click();
-    await page.waitForFunction(() => !document.querySelector('#library-panel').hidden);
-    await page.locator('#tab-browse').click();
-    await page.waitForFunction(() => !document.querySelector('#browse-panel').hidden);
+    await libraryRoundTrip();
     assert(await page.locator('#browse-submit').isDisabled(), `community fetch settled before the Library round trip (${outcome})`);
+    assert(await feedback.isHidden() && await connection.innerText() === 'Ready', 'leaving the visit did not clear its progress while IPC was held');
     assert(await heading.innerText() === searchHeading && await pagination.isVisible()
       && await pagination.innerText() === 'Load more posts' && await pagination.getAttribute('aria-disabled') === 'false',
       `returning from Library did not re-enable pagination before the held community ${outcome}`);
@@ -212,6 +223,37 @@ async (page) => {
         'late community failure published error feedback after a Library round trip');
     }
   }
+
+  // Hold a diagnostics poll across navigation, after observing an owning poll.
+  await page.evaluate(() => { window.__ux.search.diagnosticOperations = [{stage:'source', elapsed_ms:1234}]; });
+  await holdCommunityFetch();
+  await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.startsWith('Fetching subreddit source ·'));
+  await page.evaluate(() => { window.__ux.search.holdDiagnostics = true; });
+  await page.waitForFunction(() => typeof window.__ux.search.releaseDiagnostics === 'function');
+  // Validation publishes newer feedback without starting a new operation.
+  await page.locator('#cache-search-input').fill('');
+  await page.locator('#header-search-submit').click();
+  const newerFeedback = 'Enter a search term to search Reddit.';
+  assert(await feedback.innerText() === newerFeedback, 'search validation did not publish newer feedback');
+  await libraryRoundTrip();
+  assert(await feedback.innerText() === newerFeedback && await connection.innerText() === 'Ready',
+    'leaving the visit cleared newer feedback or retained its own progress');
+  const diagnosticsCalls = await page.evaluate(async () => {
+    const { search, calls } = window.__ux;
+    search.holdDiagnostics = false;
+    search.releaseDiagnostics();
+    // Leave the community IPC held across at least one more polling interval.
+    const before = calls.filter(call => call.command === 'app_diagnostics').length;
+    await new Promise(resolve => setTimeout(resolve, 1700));
+    return calls.filter(call => call.command === 'app_diagnostics').length - before;
+  });
+  assert(diagnosticsCalls === 0 && await feedback.innerText() === newerFeedback && await connection.innerText() === 'Ready',
+    'abandoned community polled again or published stale diagnostics');
+  await settleCommunityFetch(true);
+  assert(await feedback.innerText() === newerFeedback && await connection.innerText() === 'Ready',
+    'late community failure or cleanup replaced newer feedback');
+  // Restore the draft without submitting a different search.
+  await page.locator('#cache-search-input').fill('outgoing native search');
 
   await browseWithOutgoingPagination('Load more posts', { fail: true });
   await expireSearchPage();
@@ -256,7 +298,25 @@ async (page) => {
     && await page.locator('[data-thread-id="t3_discussion"]').isVisible() && await listingStatus.innerText() === 'End of search results.',
     'late community success displaced the newer search or its appended page');
 
-  await submitWinner();
+  // Settling a stale community releases its form, not the newer search's list.
+  await holdCommunityFetch();
+  await page.evaluate(() => {
+    window.__ux.search.release = null;
+    window.__ux.search.hold = true;
+  });
+  await page.locator('#cache-search-input').fill(winnerQuery);
+  await page.locator('#header-search-submit').click();
+  await page.waitForFunction(() => typeof window.__ux.search.release === 'function');
+  await settleCommunityFetch(false);
+  assert(await page.evaluate(() => document.querySelector('#thread-list').inert
+    && document.querySelector('#thread-list').getAttribute('aria-busy') === 'true'
+    && document.querySelector('#post-sort').disabled && document.querySelector('#top-period').disabled
+    && document.querySelector('#header-search-submit').disabled), 'stale community cleanup released the newer search controls');
+  await page.evaluate(() => {
+    window.__ux.search.hold = false;
+    window.__ux.search.release();
+  });
+  await page.waitForFunction(() => !document.querySelector('#header-search-submit').disabled);
   await expireSearchPage();
   await browseWithOutgoingPagination('Restart search');
   assert(await heading.innerText() === 'Posts in r/space' && await page.locator('.thread-item').count() === 14
@@ -266,6 +326,125 @@ async (page) => {
     'successful community fetch did not announce the exhausted listing');
   assert(!(await pagination.isVisible()) && await pagination.innerText() !== 'Restart search',
     'successful community fetch left stale search pagination');
+
+  const underlyingIds = await listingIds();
+  for (const dismiss of ['Clear Search', 'suggestion Escape']) {
+    for (const fail of [false, true]) {
+      await submitWinner();
+      await holdCommunityFetch('soccer');
+      if (dismiss === 'Clear Search') await page.locator('#cache-search-clear').click();
+      else {
+        await page.locator('#cache-search-input').fill('suggestion draft');
+        await page.waitForFunction(() => document.querySelector('#cache-search-list .cache-search-hit'));
+        await page.locator('#cache-search-list .cache-search-hit').first().press('Escape');
+      }
+      assert(await heading.innerText() === 'Posts in r/space' && await listingIds() === underlyingIds
+        && await connection.innerText() === 'Search cleared' && await page.locator('#browse-submit').isDisabled(),
+        `${dismiss} did not reveal the underlying listing while community IPC was held`);
+      await settleCommunityFetch(fail);
+      assert(await heading.innerText() === 'Posts in r/space' && await listingIds() === underlyingIds
+        && await connection.innerText() === 'Search cleared' && await feedback.isHidden(),
+        `late community ${fail ? 'failure' : 'success'} displaced the listing or feedback after ${dismiss}`);
+    }
+  }
+
+  // Use button activation away from the sentinel so only one page appends.
+  const activateListingPage = () => page.evaluate(() => {
+    window.scrollTo(0, 0);
+    document.querySelector('#listing-load-more').click();
+  });
+  const appendListingPage = async (count, exhausted = false) => {
+    await activateListingPage();
+    await page.waitForFunction(({count, exhausted}) => {
+      const button = document.querySelector('#listing-load-more');
+      const status = document.querySelector('#listing-pagination-status');
+      return document.querySelectorAll('.thread-item').length === count
+        && (exhausted ? button.hidden && status.textContent === `End of this listing · ${count} posts loaded.`
+          : !button.hidden && button.textContent === 'Load more posts' && button.getAttribute('aria-disabled') === 'false');
+    }, {count, exhausted});
+  };
+  await page.evaluate(() => {
+    window.__ux.search.exhaustedSpaceListing = false;
+    window.__ux.search.enablePaging = true;
+    window.scrollTo(0, 0);
+  });
+  await page.locator('#subreddit-input').fill('space');
+  await page.locator('#browse-submit').click();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 25 && !document.querySelector('#browse-submit').disabled);
+  await appendListingPage(27);
+  const accumulatedIds = await listingIds();
+  await page.evaluate(() => {
+    window.__ux.savedListingRow = document.querySelector('[data-thread-id="t3_fixture26"]');
+    window.__ux.search.exhaustedSpaceListing = true;
+    window.__ux.search.holdPageReply = true;
+  });
+  // The continuation completes natively before the refresh but replies after it.
+  await activateListingPage();
+  await page.waitForFunction(() => typeof window.__ux.search.releasePageReply === 'function');
+  await armCommunityFetch();
+  await page.locator('#browse-refresh').click();
+  await waitForHeldCommunity();
+  await libraryRoundTrip();
+  const continuationCalls = await page.evaluate(() => window.__ux.search.pageCalls.length);
+  await settleCommunityFetch(false);
+  assert(await listingIds() === accumulatedIds && await page.evaluate(() =>
+    document.querySelector('[data-thread-id="t3_fixture26"]') === window.__ux.savedListingRow), 'stale same-scope refresh remounted or truncated the paged listing');
+  assert(await pagination.isVisible() && await pagination.innerText() === 'Refresh listing'
+    && (await listingStatus.innerText()).includes('27 current posts'), 'stale same-scope refresh did not retire the old cursor');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdPageReply = false;
+    search.releasePageReply();
+  });
+  await page.waitForFunction(() => document.querySelector('#listing-load-more').getAttribute('aria-disabled') === 'false');
+  assert(await listingIds() === accumulatedIds && await pagination.innerText() === 'Refresh listing',
+    'late continuation appended rows or cleared the refresh action');
+  await page.evaluate(() => document.querySelector('#flair-filter').dispatchEvent(new Event('change', {bubbles:true})));
+  assert(await listingIds() === accumulatedIds, 'stale first page replaced the backing listing on redraw');
+  await page.evaluate(() => {
+    window.__ux.search.exhaustedSpaceListing = false;
+    document.querySelector('#listing-load-more').click();
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 25 && !document.querySelector('#browse-submit').disabled);
+  assert(await page.evaluate(before => window.__ux.search.pageCalls.length === before, continuationCalls),
+    'refresh action or sentinel used the invalidated continuation');
+  await appendListingPage(27);
+
+  // An old reply can be delivered after a newer first page for the same scope.
+  await page.evaluate(() => {
+    window.__ux.search.holdCommunityReplyFor = 'space';
+    window.__ux.search.exhaustedSpaceListing = true;
+  });
+  await page.locator('#browse-refresh').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCommunityReply === 'function');
+  await page.evaluate(() => {
+    window.__ux.search.holdCommunityReplyFor = null;
+    window.__ux.search.exhaustedSpaceListing = false;
+    window.__ux.search.freshCursorNext = true;
+  });
+  await page.locator('.subreddit-visit[data-subreddit="space"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 25 && !document.querySelector('#browse-submit').disabled);
+  await appendListingPage(27);
+  await page.evaluate(async () => {
+    window.__ux.search.releaseCommunityReply();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert(await listingIds() === accumulatedIds && await pagination.innerText() === 'Load more posts',
+    'old same-scope reply overwrote the newer listing or retired its cursor');
+
+  // A stale request for another sort does not invalidate this community's hot cursor.
+  await armCommunityFetch();
+  await page.locator('#post-sort').selectOption('top');
+  await waitForHeldCommunity();
+  await libraryRoundTrip();
+  await settleCommunityFetch(false);
+  assert(await listingIds() === accumulatedIds && await pagination.innerText() === 'Load more posts',
+    'stale top refresh replaced or invalidated the hot listing');
+  await appendListingPage(28, true);
+  assert(await page.evaluate(() => {
+    const call = window.__ux.search.pageCalls.at(-1);
+    return call.scope === 'https://www.reddit.com/r/space/hot/' && call.cursor === 'fresh-page-2';
+  }), 'the winning hot continuation did not survive both stale replies');
   return {passed:[
     'native search paging preserves query/spec and cursor',
     'unseen results append and overlapping IDs deduplicate',
@@ -276,5 +455,9 @@ async (page) => {
     'owning community fetch blocks outgoing pagination and restart; failure restores pagination and success opens an exhausted community listing',
     'returning from Library restores pagination while community IPC is held, and late success or failure cannot replace the search or report an error',
     'opening a result and returning or submitting a newer search restores paging before the superseded community settles',
+    'a stale community completion cannot release list controls held by a newer search',
+    'abandoned community progress cannot poll again, publish late diagnostics, or clear newer feedback',
+    'Clear Search and suggestion Escape each preserve the underlying listing and feedback on late community success or failure',
+    'stale first pages keep accumulated rows and retire only the superseded cursor, not a newer listing or another sort',
   ]};
 }
