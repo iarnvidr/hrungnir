@@ -46,8 +46,9 @@ def require_container() -> None:
 
 
 class Cdp:
-    def __init__(self, ws_url: str, browser: "Cdp | None" = None, *, timeout: int = 300) -> None:
+    def __init__(self, ws_url: str, browser: "Cdp | None" = None, *, timeout: int = 300, command_timeout: int | None = None) -> None:
         self.ws = websocket.create_connection(ws_url, timeout=timeout, enable_multithread=True, suppress_origin=True)
+        self.command_timeout = command_timeout
         self.next_id = 0
         self.responses: dict[int, dict] = {}
         self.browser = browser
@@ -62,6 +63,9 @@ class Cdp:
         message = {"id": request_id, "method": method, "params": params or {}}
         if context is not None:
             message["sessionId"] = context
+        deadline = time.monotonic() + self.command_timeout if self.command_timeout is not None else None
+        if self.command_timeout is not None:
+            self.ws.settimeout(self.command_timeout)
         self.ws.send(json.dumps(message))
         while True:
             if request_id in self.responses:
@@ -69,6 +73,11 @@ class Cdp:
                 if "error" in reply:
                     raise RuntimeError(f"CDP {method}: {reply['error'].get('message', reply['error'])}")
                 return reply.get("result", {})
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"CDP {method}: command deadline exceeded")
+                self.ws.settimeout(remaining)
             reply = json.loads(self.ws.recv())
             if reply.get("id") == request_id:
                 if "error" in reply:
@@ -288,7 +297,7 @@ def run_pwa_check(port: int, browser_cdp: Cdp) -> None:
     # and a root-scoped preview worker cannot control the native reader checks.
     print("pwa-shell: starting top-level Chromium preview check", flush=True)
     target = http_json(f"http://127.0.0.1:{port}/json/new?about:blank", method="PUT")
-    pwa = Cdp(target["webSocketDebuggerUrl"], browser_cdp, timeout=25)
+    pwa = Cdp(target["webSocketDebuggerUrl"], browser_cdp, timeout=25, command_timeout=25)
     try:
         with ExitStack() as preview:
             server = PreviewServer()
@@ -300,7 +309,7 @@ def run_pwa_check(port: int, browser_cdp: Cdp) -> None:
                 server.verify_online_requests()
                 preview.close()
 
-            check_pwa_shell(pwa, url, disconnect_preview)
+            check_pwa_shell(pwa, url, disconnect_preview, server.fail_shell)
             pwa.screenshot(ARTIFACTS / "pwa-shell-offline.png")
     except Exception as exc:
         try:

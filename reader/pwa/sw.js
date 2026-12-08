@@ -55,7 +55,9 @@ self.addEventListener('fetch', event => {
   const { request } = event;
   if (request.method !== 'GET' || request.headers.has('Authorization') || request.headers.has('Range')) return;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin || url.search) return;
+  url.hash = '';
+  const shellUrl = new URL(url.pathname, self.location.origin).href;
+  if (url.href !== shellUrl) return;
   if ((url.pathname !== '/' || request.mode !== 'navigate') &&
       (url.pathname !== '/app.js' || request.destination !== 'script')) return;
   event.respondWith((async () => {
@@ -63,7 +65,6 @@ self.addEventListener('fetch', event => {
     try {
       return await fetch(request);
     } catch (error) {
-      const shellUrl = new URL(url.pathname, url.origin).href;
       const response = await caches.match(shellUrl, { cacheName: CACHE });
       if (response) return response;
       throw error;

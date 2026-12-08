@@ -7,7 +7,7 @@ Neither fixture tests Reddit access or playback.
 import json
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from time import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -82,6 +82,7 @@ class PreviewServer(ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), PreviewHandler)
         self.session_redeemed = False
+        self.fail_shell = Event()
         self.session_lock = Lock()
         self.online_requests = set()
         self.items = preview_items()
@@ -115,6 +116,9 @@ class PreviewHandler(BaseHTTPRequestHandler):
         self.reply(json.dumps(value).encode(), "application/json")
 
     def do_GET(self):
+        if self.path == "/" and self.server.fail_shell.is_set():
+            body = b"<!doctype html><title>Preview temporarily unavailable</title>" + b" " * 512
+            return self.reply(body, "text/html; charset=utf-8", 503)
         if self.path == "/api/library":
             with self.server.session_lock:
                 authorized = (

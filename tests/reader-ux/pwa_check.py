@@ -36,7 +36,7 @@ def wait_js(cdp, description, expression):
     return until(cdp, description, lambda: cdp.evaluate(expression))
 
 
-def load(cdp, url, *, reload=False, offline=False):
+def load(cdp, url, *, reload=False, offline=False, status=200):
     def main_frame():
         return cdp.command("Page.getFrameTree")["frameTree"]["frame"]
 
@@ -60,7 +60,7 @@ def load(cdp, url, *, reload=False, offline=False):
     # The app removes the one-time token fragment on startup.
     require(frame["url"].split("#", 1)[0] == url.split("#", 1)[0], "unexpected top-level document URL")
     response = event["response"]
-    require(response["status"] == 200, f"expected successful navigation (HTTP {response['status']})")
+    require(response["status"] == status, f"expected HTTP {status}, got {response['status']}")
     if offline:
         require(response.get("fromServiceWorker") is True, "offline document was not served by the service worker")
     return event["requestId"]
@@ -125,7 +125,7 @@ def verify_caches(cdp, url, expected_shell):
     return name
 
 
-def check_pwa_shell(cdp, url, stop_server):
+def check_pwa_shell(cdp, url, stop_server, fail_shell):
     require((PWA_ROOT / WORKER_URL.lstrip("/")).is_file(), f"missing production reader/pwa{WORKER_URL}")
     expected_shell = {}
     for route, (file, kind) in SHELL_ROUTES.items():
@@ -174,6 +174,18 @@ def check_pwa_shell(cdp, url, stop_server):
     }})"""), "controlled preview could not load fixture media")
     require(verify_caches(cdp, url, expected_shell) == cache_name, "current shell version changed during online use")
     print("pwa-shell: authenticated Library seeded and media fetched; only shell assets cached", flush=True)
+
+    fail_shell.set()
+    try:
+        load(cdp, url, reload=True, status=503)
+        require(cdp.evaluate("document.title === 'Preview temporarily unavailable'"),
+                "the cached shell masked the live error document")
+    finally:
+        fail_shell.clear()
+    load(cdp, url, reload=True)
+    wait_js(cdp, "worker still controls the preview after the live error",
+            f"navigator.serviceWorker.controller?.scriptURL === {worker}")
+    print("pwa-shell: live HTTP 503 passed through instead of the cached shell", flush=True)
 
     cdp.command("Network.emulateNetworkConditions", {
         "offline": True, "latency": 0, "downloadThroughput": 0, "uploadThroughput": 0,
