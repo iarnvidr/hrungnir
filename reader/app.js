@@ -1297,7 +1297,7 @@
     if (search && !search.cached) {
       const loading = Boolean(searchPageFlight);
       ui.listingLoadMore.hidden = !canSearchContinue && !searchRestartable;
-      ui.listingLoadMore.setAttribute('aria-disabled', String(loading || Boolean(activeRedditSearchOperation) || (!canSearchContinue && !searchRestartable)));
+      ui.listingLoadMore.setAttribute('aria-disabled', String(ui.browse.disabled || loading || Boolean(activeRedditSearchOperation) || (!canSearchContinue && !searchRestartable)));
       ui.listingLoadMore.textContent = loading ? 'Loading more posts…' : searchRestartable ? 'Restart search' : search.searchPageError ? 'Retry loading more posts' : 'Load more posts';
       ui.listingPaginationStatus.classList.toggle('error', Boolean(search.searchPageError));
       ui.listingPaginationStatus.textContent = activeRedditSearchOperation?.restartVisit === searchVisitGeneration ? 'Restarting search…' : search.restartError || (search.searchPageError
@@ -3402,7 +3402,8 @@
   }
 
   async function loadMoreSearchResults() {
-    if (activeRedditSearchOperation || !invoke || ui.browsePanel.hidden) return;
+    // The outgoing search remains visible until a community fetch commits.
+    if (ui.browse.disabled || activeRedditSearchOperation || !invoke || ui.browsePanel.hidden) return;
     const search = redditSearch;
     if (!search || search.cached || searchPageFlight) return;
     if (search.searchPageError === 'Search cursor expired; start the search again') {

@@ -22,7 +22,7 @@
   const listeners = new Map();
   const updates = { available: null, failCheck: false, failInstall: false };
   const search = {
-    rows: threads, hits: [], error: false, comments: null, searchPage: null, searchPageCalls: [], holdSearchPage: false, releaseSearchPage: null, completedSearchPages: 0,
+    rows: threads, hits: [], error: false, comments: null, searchPage: null, searchPageCalls: [], holdSearchPage: false, releaseSearchPage: null, completedSearchPages: 0, searchPageExpired: false,
     failCommunity: null, failAllRedirect: false, holdCommunityFor: null, completedCommunities: [],
     cacheError: false, holdCache: false, completedCacheQueries: [],
       enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, pageCalls: [], repeatCursor: false, pageThreads: [],
@@ -89,6 +89,7 @@
         search.searchPageCalls.push({ ...args });
         if (search.holdSearchPage) await new Promise(resolve => { search.releaseSearchPage = resolve; });
         search.completedSearchPages++;
+        if (search.searchPageExpired) throw new Error('Search cursor expired; start the search again');
         return { posts: structuredClone(search.pageRows || []), search_page: { cursor: null, exhausted: true } };
       }
       if (command === 'search_cache') {
@@ -118,7 +119,9 @@
       if (command === 'fetch_subreddit') {
         if (args.subreddit === 'all' && search.failAllRedirect) throw new Error('Request to /r/all redirected to a different feed');
         if (search.failCommunity === args.subreddit) throw new Error('Community source unavailable');
-        if (search.holdCommunity || search.holdCommunityFor === args.subreddit) await new Promise(resolve => { search.releaseCommunity = resolve; });
+        if (search.holdCommunity || search.holdCommunityFor === args.subreddit) await new Promise((resolve, reject) => {
+          search.releaseCommunity = error => error ? reject(new Error(error)) : resolve();
+        });
         search.completedCommunities.push(args.subreddit);
         if (args.subreddit === 'popular') return snap(popularThreads);
         if (search.enablePaging) {
