@@ -22,15 +22,18 @@
   const listeners = new Map();
   const updates = { available: null, failCheck: false, failInstall: false };
   const search = {
-    rows: threads, hits: [], error: false, comments: null, searchPage: null, searchPageCalls: [], holdSearchPage: false, releaseSearchPage: null, completedSearchPages: 0,
-    failCommunity: null, failAllRedirect: false, holdCommunityFor: null, completedCommunities: [],
+    rows: threads, hits: [], error: false, comments: null, searchPage: null, searchPageCalls: [], holdSearchPage: false, releaseSearchPage: null, completedSearchPages: 0, searchPageExpired: false,
+    failCommunity: null, failAllRedirect: false, holdCommunityFor: null, completedCommunities: [], exhaustedSpaceListing: false,
     cacheError: false, holdCache: false, completedCacheQueries: [],
-      enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, pageCalls: [], repeatCursor: false, pageThreads: [],
+    holdDiagnostics: false, diagnosticOperations: [], holdCommunityReplyFor: null,
+      enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, holdPageReply: false, pageCalls: [], repeatCursor: false,
       refreshError: false, refreshNotLoaded: false, refreshHold: false, refreshedComments: null, refreshedMediaUrls: null, provideMedia: false,
       focusedCommentIds: [], commentPage: null, holdCommentPage: false, releaseCommentPage: null, completedCommentPages: 0,
       streamCandidateCalls: [], streamPlayCalls: [], streamPlayRejectOnce: false,
   };
-  const pagedThreads = threads.map(thread => ({ ...thread, subreddit: 'space' }));
+  const listingPages = new Map();
+  const listingScope = ({ subreddit, sort, top_period }) =>
+    `https://www.reddit.com/r/${subreddit}/${sort}/${sort === 'top' ? `?t=${top_period}` : ''}`;
   window.__ux = { mediaHints: hints, calls, completed, posts, articles, threads, popularThreads, updates, search,
     emit: (name, payload) => listeners.get(name)?.({payload}),
     releasePost: id => posts.get(id)?.(), releaseArticle: id => articles.get(id)?.() };
@@ -89,6 +92,7 @@
         search.searchPageCalls.push({ ...args });
         if (search.holdSearchPage) await new Promise(resolve => { search.releaseSearchPage = resolve; });
         search.completedSearchPages++;
+        if (search.searchPageExpired) throw new Error('Search cursor expired; start the search again');
         return { posts: structuredClone(search.pageRows || []), search_page: { cursor: null, exhausted: true } };
       }
       if (command === 'search_cache') {
@@ -113,40 +117,64 @@
         delete snapshot.focused_comment_ids;
         return { snapshot, media: [] };
       }
-      if (command === 'app_diagnostics') return { report: {} };
+      if (command === 'app_diagnostics') {
+        if (search.holdDiagnostics) await new Promise(resolve => { search.releaseDiagnostics = resolve; });
+        return { report: { active_operations: search.diagnosticOperations } };
+      }
       if (command === 'fetch_link_previews') return Object.fromEntries(args.ids.map(id => [id, { kind: id === 't3_video' ? 'video' : 'article', domain: 'example.org', thumbnail: `${location.origin}/${'a'.repeat(64)}/${id}/thumb.png` }]));
       if (command === 'fetch_subreddit') {
         if (args.subreddit === 'all' && search.failAllRedirect) throw new Error('Request to /r/all redirected to a different feed');
         if (search.failCommunity === args.subreddit) throw new Error('Community source unavailable');
-        if (search.holdCommunity || search.holdCommunityFor === args.subreddit) await new Promise(resolve => { search.releaseCommunity = resolve; });
+        if (search.holdCommunity || search.holdCommunityFor === args.subreddit) await new Promise((resolve, reject) => {
+          search.releaseCommunity = error => error ? reject(new Error(error)) : resolve();
+        });
         search.completedCommunities.push(args.subreddit);
-        if (args.subreddit === 'popular') return snap(popularThreads);
-        if (search.enablePaging) {
-          search.pageThreads = pagedThreads.map(thread => ({ ...thread, subreddit: args.subreddit }));
+        const scope = listingScope(args);
+        let result;
+        if (args.subreddit === 'popular') result = snap(popularThreads);
+        else if (args.subreddit === 'space' && search.exhaustedSpaceListing) {
+          listingPages.delete(scope);
+          result = { ...snap(threads.filter(thread => thread.subreddit === 'space')), listing_page: { cursor: null, exhausted: true } };
+        } else if (search.enablePaging) {
+          const rows = threads.map(thread => ({ ...thread, subreddit: args.subreddit }));
           const cursor = search.freshCursorNext ? 'fresh-page-1' : 'page-1';
           search.freshCursorNext = false;
-          return { ...snap(search.pageThreads.slice(0, 25)), listing_page: { cursor, exhausted: false } };
-        }
-        return snap();
+          listingPages.set(scope, { cursor, rows });
+          result = { ...snap(rows.slice(0, 25)), listing_page: { cursor, exhausted: false } };
+        } else result = snap();
+        // Delay IPC delivery, not the native scope's cursor replacement.
+        if (search.holdCommunityReplyFor === args.subreddit) await new Promise(resolve => { search.releaseCommunityReply = resolve; });
+        return result;
       }
       if (command === 'fetch_listing_page') {
         search.pageCalls.push({ ...args });
         if (search.holdPage) await new Promise(resolve => { search.releasePage = resolve; });
-        if (search.pageExpired && args.cursor === 'page-1') throw new Error('Listing cursor expired; refresh the listing.');
+        const state = listingPages.get(args.scope);
+        if (!state || state.cursor !== args.cursor || (search.pageExpired && args.cursor === 'page-1')) {
+          throw new Error('Listing cursor expired; refresh the listing.');
+        }
         if (search.pageError) throw new Error('Continuation source unavailable');
-        if (args.cursor === 'page-1' || args.cursor === 'fresh-page-1') return {
-          posts: [
-            { ...search.pageThreads[0], body: '', comments: [], missing: [], comments_status: 'not_loaded', comment_count: 30 },
-            search.pageThreads[24], search.pageThreads[25], search.pageThreads[26],
-          ],
-          listing_page: { cursor: search.repeatCursor ? args.cursor : (args.cursor === 'fresh-page-1' ? 'fresh-page-2' : 'page-2'), exhausted: false },
-        };
-        if (args.cursor === 'page-2' || args.cursor === 'fresh-page-2') return {
-          posts: [search.pageThreads[26], search.pageThreads[27]],
-          media_hints: { t3_fixture27: { kind: 'video', count: 1 } },
-          listing_page: { cursor: null, exhausted: true },
-        };
-        throw new Error('Unknown fixture cursor');
+        const { rows } = state;
+        let result;
+        if (args.cursor === 'page-1' || args.cursor === 'fresh-page-1') {
+          state.cursor = search.repeatCursor ? args.cursor : (args.cursor === 'fresh-page-1' ? 'fresh-page-2' : 'page-2');
+          result = {
+            posts: [
+              { ...rows[0], body: '', comments: [], missing: [], comments_status: 'not_loaded', comment_count: 30 },
+              rows[24], rows[25], rows[26],
+            ],
+            listing_page: { cursor: state.cursor, exhausted: false },
+          };
+        } else if (args.cursor === 'page-2' || args.cursor === 'fresh-page-2') {
+          listingPages.delete(args.scope);
+          result = {
+            posts: [rows[26], rows[27]],
+            media_hints: { t3_fixture27: { kind: 'video', count: 1 } },
+            listing_page: { cursor: null, exhausted: true },
+          };
+        } else throw new Error('Unknown fixture cursor');
+        if (search.holdPageReply) await new Promise(resolve => { search.releasePageReply = resolve; });
+        return result;
       }
       if (command === 'fetch_comment_page') {
         if (search.holdCommentPage) await new Promise(resolve => { search.releaseCommentPage = resolve; });

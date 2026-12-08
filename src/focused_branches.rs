@@ -313,6 +313,70 @@ mod tests {
     }
 
     #[test]
+    fn bodyless_detail_parent_is_repaired_by_focus_and_survives_partial_refresh() {
+        let db_path = witness_db_path();
+        let store = DesktopStore::new(db_path.clone());
+        let bodyless = r#"<shreddit-comment thingid="t1_parent" postid="t3_a" parentid="t1_owner"></shreddit-comment>"#;
+        let child = r#"<shreddit-comment thingid="t1_child" postid="t3_a" parentid="t1_parent" author="kept"><p slot="comment">Original child</p></shreddit-comment>"#;
+        let detail = format!("{OWNER}{bodyless}{child}");
+        let save_detail = |html: &str| store.capture_native_page(native(DETAIL, html)).unwrap();
+        let preflight = |store: &DesktopStore| {
+            store.focused_comment_target("t3_a", "t1_owner", Instant::now() + Duration::from_secs(3))
+                .unwrap().unwrap()
+        };
+        let parent = bodyless.replace("</shreddit-comment>", "<p slot='comment'>parentneedle</p></shreddit-comment>");
+        let branch = format!("{OWNER}{parent}{}", child.replace("Original child", "Do not overwrite"));
+        let delta = |ticket: &crate::desktop::FocusedCommentTarget| {
+            reddit_html::parse_focused_comment_page(response(ticket.url(), &branch), "t3_a", "t1_owner", ticket.url()).unwrap()
+        };
+
+        save_detail(&detail);
+        let cache = Cache::open(&db_path).unwrap();
+        cache.save_position("t3_a", "t1_child").unwrap();
+        let stale = preflight(&store);
+        let stale_delta = delta(&stale);
+        assert_eq!(stale_delta.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["t1_parent", "t1_child"]);
+        save_detail(&detail); // Same owner and fallback, but a new observation.
+        let before = cache.read("t3_a").unwrap().unwrap();
+        assert_eq!(before.comments.len(), 2);
+        assert_eq!(before.comments[1].parent_id, "t3_a");
+        assert_eq!(before.comments[1].source_parent_id.as_deref(), Some("t1_parent"));
+        assert!(store.merge_native_comment_page(stale, stale_delta).unwrap_err().to_string().contains("observation changed"));
+        assert_eq!(cache.read("t3_a").unwrap().unwrap(), before);
+        assert!(cache.search("parentneedle", None, 10).unwrap().is_empty());
+        assert_eq!(cache.position().unwrap(), Some(("t3_a".into(), "t1_child".into())));
+
+        let ticket = preflight(&store);
+        let page = delta(&ticket);
+        let (merged, added) = store.merge_native_comment_page(ticket, page).unwrap();
+        assert_eq!(added, 1);
+        let mut repaired = before.comments[1].clone();
+        repaired.parent_id = "t1_parent".into();
+        repaired.source_parent_id = None;
+        assert_eq!(merged.comments[1], repaired);
+        assert_eq!(merged.comments[2].id, "t1_parent");
+        assert_eq!(merged.comments[2].parent_id, "t1_owner");
+        assert_eq!(cache.search("parentneedle", None, 10).unwrap()[0].comment_id.as_deref(), Some("t1_parent"));
+        assert_eq!(cache.position().unwrap(), Some(("t3_a".into(), "t1_child".into())));
+
+        save_detail(&detail.replace("Original child", "Refreshed child"));
+        drop(cache);
+        let reopened = DesktopStore::new(db_path.clone());
+        let (snapshot, owners) = reopened.selected_thread_snapshot("t3_a").unwrap();
+        assert_eq!(owners, ["t1_owner"]);
+        let refreshed = &snapshot.threads[0];
+        repaired.body = "Refreshed child".into();
+        assert_eq!(refreshed.comments[1], repaired);
+        assert_eq!(refreshed.comments[2], merged.comments[2]);
+        let ticket = preflight(&reopened);
+        let page = delta(&ticket);
+        let (replay, added) = reopened.merge_native_comment_page(ticket, page).unwrap();
+        assert_eq!(added, 0);
+        assert_eq!(replay.comments, refreshed.comments);
+        std::fs::remove_file(db_path).unwrap();
+    }
+
+    #[test]
     fn preflight_checks_source_permalink_and_expiry_with_witness_intact() {
         let db_path = witness_db_path();
         let store = DesktopStore::new(db_path.clone());

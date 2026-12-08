@@ -640,6 +640,7 @@ fn post_page_keeps_the_comment_prefix_within_the_original_body_budget() {
     for (index, reply) in thread.comments.iter().enumerate() {
         assert_eq!(reply.id, format!("t1_c{index}"));
         assert_eq!(reply.parent_id, "t3_a1");
+        assert_eq!(reply.source_parent_id.as_deref(), (index == 0).then_some("t1_c116"));
         assert_eq!(reply.body.len(), 3000);
     }
 }
@@ -652,7 +653,23 @@ fn comment_with_a_missing_parent_attaches_to_the_post() {
         post("a1", "soccer", "text", "", "")
     );
     let page = reddit_html::parse(response("/r/soccer/comments/a1/story_a1/", &html)).unwrap();
-    assert_eq!(page.threads[0].comments[0].parent_id, "t3_a1");
+    let reply = &page.threads[0].comments[0];
+    assert_eq!(reply.parent_id, "t3_a1");
+    assert_eq!(reply.source_parent_id.as_deref(), Some("t1_gone"));
+}
+
+#[test]
+fn conflicting_bodyless_duplicate_does_not_authorize_a_parent_repair() {
+    let child = comment("c9", Some("t1_gone"), "erin", 3, "Orphan", "");
+    let duplicate = r#"<shreddit-comment thingid="t1_c9" postid="t3_a1" parentid="t1_other"></shreddit-comment>"#;
+    for comments in [format!("{child}{duplicate}"), format!("{duplicate}{child}")] {
+        let post = post("a1", "soccer", "text", "", "");
+        let html = format!("{post}<shreddit-comment-tree>{comments}</shreddit-comment-tree>");
+        let page = reddit_html::parse(response("/r/soccer/comments/a1/story_a1/", &html)).unwrap();
+        let reply = &page.threads[0].comments[0];
+        assert_eq!(reply.parent_id, "t3_a1");
+        assert_eq!(reply.source_parent_id, None);
+    }
 }
 
 #[test]

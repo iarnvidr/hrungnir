@@ -70,6 +70,7 @@
   let pendingId = null;
   let operationSequence = 0;
   let subredditRequestSequence = 0;
+  let pendingCommunityTransition = null;
   let cacheSearchSequence = 0;
   let cacheSearchTimer = 0;
   let cacheSettingsSequence = 0;
@@ -85,6 +86,8 @@
   let trustCommandInFlight = false;
   let progressTimer = 0;
   let activeProgress = null;
+  let feedbackOwner = null;
+  let statusOwner = null;
   let bulkMediaRun = null;
   let lastTabShortcut = { action: '', origin: '', at: 0 };
   const mediaByThread = new Map();
@@ -115,10 +118,11 @@
   const discussionRefreshStates = new Map();
   const discussionRefreshInFlight = new Map();
   const listingBySubreddit = new Map();
+  // Applied source requests describe the rows, not the user's default for a new fetch.
+  const listingSpecBySubreddit = new Map();
   const listingPaginationBySubreddit = new Map();
   const listingPageInFlight = new Map();
   let listingPageRequestSequence = 0;
-  let activePublicHome = false;
   let listingSentinelObserver = null;
   const threadCache = new Map();
   const loadedThreadIds = new Set();
@@ -188,13 +192,15 @@
     catch (_) { toast('Preferences could not be saved in this webview.'); }
   }
 
-  function setStatus(text, kind = '') {
+  function setStatus(text, kind = '', owner = null) {
+    statusOwner = owner;
     ui.connection.textContent = text;
     ui.connection.title = text;
     ui.dot.className = `status-dot${kind ? ` ${kind}` : ''}`;
   }
 
-  function setFeedback(text = '', error = false, retry = null, action = null) {
+  function setFeedback(text = '', error = false, retry = null, action = null, owner = null) {
+    feedbackOwner = owner;
     ui.feedback.replaceChildren();
     ui.feedback.hidden = !text;
     ui.feedback.classList.toggle('error', error);
@@ -576,14 +582,16 @@
     return labels[stage] || 'Working';
   }
 
-  function startOperationProgress(message, transition) {
+  function startOperationProgress(message, transition, community = null) {
     stopOperationProgress();
     const startedAt = performance.now();
-    activeProgress = { message, transition, startedAt, polling: false };
+    const active = { message, transition, startedAt, polling: false, community };
+    activeProgress = active;
+    const ownsProgress = () => activeProgress === active && transition === operationSequence
+      && (!community || communityOwnsView(community));
     progressTimer = window.setInterval(async () => {
-      const active = activeProgress;
-      if (!active || active.transition !== operationSequence || transition !== operationSequence) {
-        stopOperationProgress();
+      if (!ownsProgress()) {
+        stopOperationProgress(transition);
         return;
       }
       const elapsed = performance.now() - active.startedAt;
@@ -604,19 +612,28 @@
         if (running) stage = progressStageLabel(running.stage, active.message);
         if (running && Number.isFinite(Number(running.elapsed_ms))) stageElapsed = Number(running.elapsed_ms);
       } catch (_) { /* Keep a useful elapsed-time fallback if diagnostics are unavailable. */ }
-      if (activeProgress === active && transition === operationSequence) {
-        ui.feedback.textContent = `${stage} · ${formatElapsed(stageElapsed)}`;
-        setStatus(`${active.message} · ${formatElapsed(stageElapsed)}`);
+      if (!ownsProgress()) {
+        stopOperationProgress(transition);
+        return;
       }
+      // A newer notice can replace either channel without starting an operation.
+      if (!community || feedbackOwner === community) {
+        feedbackOwner = community;
+        ui.feedback.textContent = `${stage} · ${formatElapsed(stageElapsed)}`;
+      }
+      if (!community || statusOwner === community) setStatus(`${active.message} · ${formatElapsed(stageElapsed)}`, '', community);
       active.polling = false;
     }, 800);
   }
 
   function stopOperationProgress(transition = null) {
-    if (transition !== null && (!activeProgress || activeProgress.transition !== transition)) return;
+    if (transition !== null && activeProgress?.transition !== transition) return;
+    const community = activeProgress?.community;
     if (progressTimer) window.clearInterval(progressTimer);
     progressTimer = 0;
     activeProgress = null;
+    if (community && feedbackOwner === community) setFeedback('');
+    if (community && statusOwner === community) setStatus('Ready', 'ready');
   }
 
   async function refreshAppDiagnostics() {
@@ -773,6 +790,7 @@
     const changed = scrollView !== nextView;
     if (changed) {
       searchVisitGeneration++;
+      if (pendingCommunityTransition) stopOperationProgress(pendingCommunityTransition.transition);
       retireSearchPageFlight();
       if (activeRedditSearchOperation?.restartVisit !== undefined) cancelRedditSearch();
     }
@@ -1254,9 +1272,10 @@
     renderSubreddits();
   }
 
-  function updateSortNotice() {
-    const sort = redditSearch ? redditSearch.sort : activePublicHome ? 'hot' : preferences.postSort;
-    const period = redditSearch ? redditSearch.period : preferences.topPeriod;
+  function renderSortControls() {
+    const applied = redditSearch || listingSpecBySubreddit.get(activeSubreddit);
+    const sort = applied?.sort ?? preferences.postSort;
+    const period = applied?.period ?? preferences.topPeriod;
     for (const option of ui.postSort.options) {
       const hiddenForContext = redditSearch
         ? option.dataset.sortScope === 'subreddit'
@@ -1264,12 +1283,14 @@
       option.hidden = hiddenForContext;
       option.disabled = hiddenForContext;
     }
+    ui.postSort.value = sort;
+    ui.topPeriod.value = period;
     ui.sortContractNote.hidden = redditSearch ? true : (sort === 'top' || period === 'day');
     $('#top-period-label').textContent = redditSearch ? 'Time period' : 'Top period';
     $('#top-period-wrap').hidden = redditSearch ? false : sort !== 'top';
   }
 
-  function listingScopeUrl(subreddit, sort = preferences.postSort, period = preferences.topPeriod) {
+  function listingScopeUrl(subreddit, sort, period) {
     const base = `https://www.reddit.com/r/${encodeURIComponent(subreddit)}`;
     return sort === 'top'
       ? `${base}/top/?t=${encodeURIComponent(period)}`
@@ -1280,13 +1301,27 @@
     return /(?:listing )?cursor expired|expired listing cursor/i.test(String(message || ''));
   }
 
+  function communityOwnsView(community) {
+    // Returning to the same view key does not restore the initiating visit.
+    return community.transition === operationSequence && community.visit === searchVisitGeneration
+      && community.viewAtStart === scrollView;
+  }
+
+  function searchPaginationBlocked(search) {
+    const community = pendingCommunityTransition;
+    // The form stays disabled until IPC settles, even if navigation supersedes it.
+    return Boolean(searchPageFlight || activeRedditSearchOperation || (community &&
+      communityOwnsView(community) && community.outgoingSearch === search));
+  }
+
   function updateListingPagination() {
     const search = redditSearch;
     const searchPage = search && !search.cached ? search.search_page : null;
     const state = redditSearch ? null : listingPaginationBySubreddit.get(activeSubreddit);
     const canContinue = Boolean(state && typeof state.cursor === 'string' && state.cursor && !state.exhausted);
+    const listingNeedsRefresh = isExpiredListingCursor(state?.error);
     const canSearchContinue = Boolean(searchPage && typeof searchPage.cursor === 'string' && searchPage.cursor && !searchPage.exhausted);
-    const supported = Boolean(searchPage || (state && (canContinue || state.exhausted || state.stopReason)));
+    const supported = Boolean(searchPage || (state && (canContinue || listingNeedsRefresh || state.exhausted || state.stopReason)));
     const searchRestartable = Boolean(search && !search.cached && search.searchPageError === 'Search cursor expired; start the search again');
     const feedLoading = listingPageInFlight.has(activeSubreddit);
     ui.listingPagination.hidden = (!supported && !searchRestartable) || ui.browsePanel.hidden;
@@ -1297,7 +1332,7 @@
     if (search && !search.cached) {
       const loading = Boolean(searchPageFlight);
       ui.listingLoadMore.hidden = !canSearchContinue && !searchRestartable;
-      ui.listingLoadMore.setAttribute('aria-disabled', String(loading || Boolean(activeRedditSearchOperation) || (!canSearchContinue && !searchRestartable)));
+      ui.listingLoadMore.setAttribute('aria-disabled', String(searchPaginationBlocked(search) || (!canSearchContinue && !searchRestartable)));
       ui.listingLoadMore.textContent = loading ? 'Loading more posts…' : searchRestartable ? 'Restart search' : search.searchPageError ? 'Retry loading more posts' : 'Load more posts';
       ui.listingPaginationStatus.classList.toggle('error', Boolean(search.searchPageError));
       ui.listingPaginationStatus.textContent = activeRedditSearchOperation?.restartVisit === searchVisitGeneration ? 'Restarting search…' : search.restartError || (search.searchPageError
@@ -1310,7 +1345,7 @@
     ui.listingLoadMore.hidden = state.exhausted || Boolean(state.stopReason);
     ui.listingLoadMore.setAttribute('aria-disabled', String(state.loading || feedLoading || ui.browse.disabled));
     ui.listingLoadMore.textContent = state.error
-      ? (isExpiredListingCursor(state.error) ? 'Refresh listing' : 'Retry loading more posts')
+      ? (listingNeedsRefresh ? 'Refresh listing' : 'Retry loading more posts')
       : (state.loading || feedLoading ? 'Loading more posts…' : 'Load more posts');
     ui.listingPaginationStatus.classList.toggle('error', Boolean(state.error));
     const loaded = (listingBySubreddit.get(activeSubreddit) || []).length;
@@ -1329,7 +1364,7 @@
   async function loadNextListingPage() {
     const subreddit = activeSubreddit;
     const state = listingPaginationBySubreddit.get(subreddit);
-    if (!state || !state.cursor || state.loading || listingPageInFlight.has(subreddit) || state.exhausted || state.stopReason || ui.browse.disabled || redditSearch || ui.browsePanel.hidden) return;
+    if (!state || !state.cursor || state.loading || listingPageInFlight.has(subreddit) || state.exhausted || state.stopReason || isExpiredListingCursor(state.error) || ui.browse.disabled || redditSearch || ui.browsePanel.hidden) return;
     const flight = {};
     listingPageInFlight.set(subreddit, flight);
     state.loading = true;
@@ -1361,7 +1396,7 @@
       const snapshotThreads = new Map((snapshot && Array.isArray(snapshot.threads) ? snapshot.threads : []).map((thread) => [thread.id, thread]));
       for (const thread of returned) snapshotThreads.set(thread.id, threadCache.get(thread.id));
       snapshot = mergeSnapshot({ diagnostics: snapshot?.diagnostics || {}, media_hints: result.media_hints || {}, link_previews: {} }, { threads: [...snapshotThreads.values()] });
-      persistListingIds();
+      persistListings();
       const nextCursor = typeof result.listing_page.cursor === 'string' && result.listing_page.cursor ? result.listing_page.cursor : null;
       if ((nextCursor && nextCursor === cursor) || added.length === 0) {
         state.cursor = null;
@@ -1430,9 +1465,7 @@
     filter.value = selectedFlair;
     $('#flair-filter-wrap').hidden = flairs.length === 0;
     const threads = selectedFlair ? sourceThreads.filter((thread) => thread.flair === selectedFlair) : sourceThreads;
-    updateSortNotice();
-    ui.postSort.value = redditSearch ? redditSearch.sort : activePublicHome ? 'hot' : preferences.postSort;
-    ui.topPeriod.value = redditSearch ? redditSearch.period : preferences.topPeriod;
+    renderSortControls();
     const current = activeSubreddit || (threads.length ? threads[0].subreddit : '');
     ui.currentSubreddit.textContent = redditSearch ? `${redditSearch.subreddit ? `r/${redditSearch.subreddit}` : 'Reddit'} results for “${redditSearch.query}”` : (current ? `Posts in r/${current}` : 'Choose a subreddit');
     ui.count.textContent = `${threads.length} ${threads.length === 1 ? 'post' : 'posts'}`;
@@ -1838,6 +1871,12 @@
   }
   const focusedRepliesInFlight = new Map();
 
+  function fillCommentParentPeek(peek, thread, parentId) {
+    const parent = findComment(thread, parentId);
+    peek.replaceChildren();
+    appendLinkedText(peek, (parent ? parent.body : thread.body) || '(empty parent text)');
+  }
+
   function renderComment(thread, comment, byParent, depth, flat = false, ancestors = new Set()) {
     const section = element('section', `comment depth-${Math.min(depth, 5)}`);
     section.dataset.commentId = comment.id;
@@ -1889,10 +1928,9 @@
         event.stopPropagation();
         const current = section.querySelector(':scope > .comment-card > .parent-peek');
         if (current) { current.remove(); return; }
-        const parentComment = findComment(thread, comment.parent_id);
-        const previewText = parentComment ? parentComment.body : thread.body;
         const peek = element('div', 'parent-peek');
-        appendLinkedText(peek, previewText || '(empty parent text)');
+        const latest = threadCache.get(thread.id) || thread;
+        fillCommentParentPeek(peek, latest, findComment(latest, comment.id)?.parent_id ?? comment.parent_id);
         peek.setAttribute('aria-label', 'Parent comment preview');
         head.after(peek);
       });
@@ -1985,66 +2023,122 @@
       const { missing, comments_status: commentsStatus } = page.thread;
       if (!Array.isArray(missing) || (commentsStatus != null && typeof commentsStatus !== 'string') || (commentsStatus === 'not_loaded' && page.thread.comments.length)) throw new Error('The reply page contained invalid discussion details.');
       const oldRows = expectedRows || [];
-      const old = new Set(oldRows.map((item) => item.id));
-      const incomingRows = page.thread.comments;
-      if (old.size !== oldRows.length || page.added > incomingRows.length - old.size) throw new Error('The reply page did not match the current discussion.');
       const originals = new Map(oldRows.map((item) => [item.id, item]));
-      const seen = new Set();
+      const incomingRows = page.thread.comments;
+      if (originals.size !== oldRows.length || !originals.has(commentId) ||
+          incomingRows.length > 10000 || page.added > incomingRows.length - originals.size) {
+        throw new Error('The reply page did not match the current discussion.');
+      }
+      const byId = new Map();
+      const repairs = new Map();
       for (const item of incomingRows) {
         if (!item || !validId(item.id) || (item.parent_id !== postId && !validId(item.parent_id)) || typeof item.body !== 'string' ||
-            (item.author != null && typeof item.author !== 'string') || (item.author_flair != null && typeof item.author_flair !== 'string') || seen.has(item.id)) {
+            (item.author != null && typeof item.author !== 'string') || (item.author_flair != null && typeof item.author_flair !== 'string') || byId.has(item.id) ||
+            (item.source_parent_id != null && (item.parent_id !== postId || !validId(item.source_parent_id) || item.source_parent_id === item.id))) {
           throw new Error('The reply page contained invalid comments.');
         }
-        seen.add(item.id);
-        if (old.has(item.id) && originals.get(item.id).parent_id !== item.parent_id) throw new Error('The reply page changed an existing comment.');
+        byId.set(item.id, item);
+        const old = originals.get(item.id);
+        if (!old || (old.parent_id === item.parent_id && (old.source_parent_id ?? null) === (item.source_parent_id ?? null))) continue;
+        // A replay can include a repair already persisted by an earlier call.
+        // Authorize it from the mounted snapshot, never from a bare root edge
+        // or a new provenance claim in the response.
+        if (old.parent_id !== postId || !validId(old.source_parent_id) || originals.has(old.source_parent_id) ||
+            old.source_parent_id !== item.parent_id || item.source_parent_id != null) {
+          throw new Error('The reply page changed an existing comment.');
+        }
+        const repaired = { ...old, parent_id: item.parent_id };
+        delete repaired.source_parent_id;
+        repairs.set(item.id, repaired);
       }
-      if ([...old].some((id) => !seen.has(id))) throw new Error('The reply page omitted existing comments.');
+      if ([...originals.keys()].some((id) => !byId.has(id))) throw new Error('The reply page omitted existing comments.');
       const missingSet = new Set(missing);
-      if (missingSet.size !== missing.length || missing.some((id) => !validId(id) || seen.has(id))) throw new Error('The reply page contained invalid missing comments.');
-      const incoming = incomingRows.filter((item) => !old.has(item.id));
-      const focus = old.has(commentId) && findComment(thread, commentId);
-      if (!focus) throw new Error('The reply page did not match the requested comment.');
-      const byId = new Map(incomingRows.map((item) => [item.id, item]));
+      if (missingSet.size !== missing.length || missing.some((id) => !validId(id) || byId.has(id))) throw new Error('The reply page contained invalid missing comments.');
       // Native appends the rows from this transaction after all persisted rows.
       // Previously persisted rows can belong to a different requested branch.
       const fresh = page.added ? incomingRows.slice(-page.added) : [];
       function reaches(id, ancestor) {
         const visited = new Set();
-        while (id !== ancestor && byId.has(id) && !visited.has(id)) {
+        while (id !== ancestor && byId.has(id) && visited.size < 128 && !visited.has(id)) {
           visited.add(id);
           id = byId.get(id).parent_id;
         }
         return id === ancestor;
       }
-      if (fresh.some((item) => old.has(item.id) || !reaches(item.parent_id, commentId))) {
+      if (fresh.some((item) => originals.has(item.id) || item.source_parent_id != null || !reaches(item.parent_id, commentId)) ||
+          incomingRows.some((item) => byId.has(item.source_parent_id) || !reaches(item.id, postId))) {
         throw new Error('The reply page contained an invalid comment branch.');
       }
-      const accepted = incoming;
-      if (accepted.some((item) => !reaches(item.id, postId))) throw new Error('The reply page contained an invalid comment branch.');
-      const roots = accepted.filter((item) => item.parent_id === postId || old.has(item.parent_id));
-      const plans = roots.map((item) => {
-        const node = item.parent_id === postId ? discussion.querySelector('.comment-list') :
-          discussion.querySelector(`[data-comment-id="${CSS.escape(item.parent_id)}"] > .children`);
-        if (!node?.isConnected) throw new Error('A reply parent is no longer mounted.');
+      const accepted = incomingRows.filter((item) => !originals.has(item.id));
+      const rows = [...oldRows.map((item) => repairs.get(item.id) || item), ...accepted];
+      const byParent = makeCommentTree({ ...thread, comments: rows });
+      const nodes = new Map([...discussion.querySelectorAll('.comment')].map((node) => [node.dataset.commentId, node]));
+      const rootList = discussion.querySelector('.comment-list');
+      const childrenOf = (id) => id === postId ? rootList : nodes.get(id)?.querySelector(':scope > .children');
+      const depthOf = (item) => {
         let depth = 0;
-        for (let parent = node.closest('.comment'); parent; parent = parent.parentElement.closest('.comment')) depth++;
-        return { node, item, depth };
+        for (let id = item.parent_id; id !== postId; id = byId.get(id).parent_id) depth++;
+        return depth;
+      };
+      const movedDepths = new Map();
+      for (const id of repairs.keys()) {
+        const root = nodes.get(id);
+        if (!root || root.parentElement !== rootList) throw new Error('A comment to repair is no longer mounted at the post.');
+        for (const node of [root, ...root.querySelectorAll('.comment')]) {
+          movedDepths.set(node, Math.min(depthOf(byId.get(node.dataset.commentId)), 5));
+        }
+      }
+      // Render each unseen row off-DOM. Existing subtrees (including ones
+      // being moved beneath an unseen parent) must never be rendered again.
+      const emptyTree = new Map();
+      for (const item of accepted) nodes.set(item.id, renderComment(thread, item, emptyTree, depthOf(item)));
+      const affected = new Set([...accepted, ...repairs.values()].map((item) => item.parent_id));
+      const staged = [...affected].map((id) => {
+        const list = childrenOf(id);
+        const siblings = byParent.get(id).map((item) => ({
+          node: nodes.get(item.id), insert: !originals.has(item.id) || repairs.has(item.id),
+        }));
+        if (!list || siblings.some(({ node, insert }) => !node || (!insert && node.parentElement !== list))) {
+          throw new Error('A reply parent or sibling is no longer mounted.');
+        }
+        return { list, siblings };
       });
-      const byParent = makeCommentTree({ ...thread, comments: [...oldRows, ...accepted] });
-      const staged = plans.map(({ node, item, depth }) => ({ node, rendered: renderComment(thread, item, byParent, depth) }));
+      let active = document.activeElement;
+      const scrollPosition = window.scrollY;
       advanceOwnerGeneration(postId);
       expectedOwners = ownerGeneration(postId);
-      thread.comments = [...oldRows, ...accepted];
+      thread.comments = rows;
       expectedRows = thread.comments;
       thread.missing = missing;
       thread.comments_status = commentsStatus;
       if (snapshot?.threads) snapshot = { ...snapshot, threads: snapshot.threads.map((item) => item.id === postId ? thread : item) };
       updateDiscussionSummary(discussion, thread);
       updateThreadRowCommentCount(postId, thread);
-      for (const { node, rendered } of staged) node.append(rendered);
-      for (const parentId of new Set(accepted.map((item) => item.parent_id))) {
-        const parentChildren = mountedView.querySelector(`[data-comment-id="${CSS.escape(parentId)}"] > .children`);
-        const collapse = mountedView.querySelector(`[data-testid="collapse-${CSS.escape(parentId)}"]`);
+      for (const { list, siblings } of staged) {
+        let next = null;
+        for (const { node, insert } of siblings.reverse()) {
+          if (insert) list.insertBefore(node, next);
+          next = node;
+        }
+      }
+      for (const [id, item] of repairs) {
+        const node = nodes.get(id);
+        const peek = node.querySelector(':scope > .comment-card > .parent-peek');
+        if (peek) {
+          if (peek.contains(active)) active = node.querySelector(':scope > .comment-card [data-testid^="parent-"]') || node;
+          fillCommentParentPeek(peek, thread, item.parent_id);
+        }
+      }
+      for (const [node, depth] of movedDepths) {
+        if (!node.classList.contains(`depth-${depth}`)) {
+          for (let i = 0; i <= 5; i++) node.classList.remove(`depth-${i}`);
+          node.classList.add(`depth-${depth}`);
+        }
+      }
+      for (const parentId of affected) {
+        if (parentId === postId) continue;
+        const parentChildren = childrenOf(parentId);
+        const collapse = nodes.get(parentId)?.querySelector(':scope > .comment-card .comment-actions > [data-testid^="collapse-"]');
         if (!parentChildren || !collapse) continue;
         const count = parentChildren.children.length;
         collapse.disabled = count === 0;
@@ -2053,6 +2147,16 @@
         collapse.textContent = `${collapsed ? '+' : '−'} ${collapsed ? 'show' : 'hide'} ${count} ${count === 1 ? 'reply' : 'replies'}`;
         collapse.setAttribute('aria-expanded', String(!collapsed));
         parentChildren.hidden = collapsed;
+      }
+      if (repairs.size) {
+        if (discussion.contains(active)) {
+          let target = active;
+          for (let hidden = target.closest('.children[hidden]'); hidden; hidden = target.closest('.children[hidden]')) {
+            target = hidden.parentElement.querySelector(':scope > .comment-card .comment-actions > [data-testid^="collapse-"]') || hidden.parentElement;
+          }
+          if (document.activeElement !== target) target.focus({ preventScroll: true });
+        }
+        window.scrollTo(0, scrollPosition);
       }
       showReplyStatus(accepted.length ? `Loaded ${accepted.length} ${accepted.length === 1 ? 'reply' : 'replies'}.` : 'No new replies were returned.');
     } catch (error) {
@@ -2734,20 +2838,21 @@
     };
   }
 
-  function persistListingIds() {
+  function persistListings() {
     preferences.listings = Object.fromEntries([...listingBySubreddit.entries()].map(([subreddit, threads]) => [subreddit, threads.map((thread) => thread.id)]));
+    preferences.listingSpecs = Object.fromEntries(listingSpecBySubreddit);
     savePreferences();
   }
 
-  function installSourceListing(subreddit, threads) {
+  function installSourceListing(subreddit, threads, spec) {
     const sourceListing = threads.filter(isSubredditListingThread).map((thread) => {
       unavailableThreadIds.delete(thread.id);
       if (!threadCache.has(thread.id)) threadCache.set(thread.id, thread);
       return thread;
     });
     listingBySubreddit.set(subreddit, sourceListing);
-    if (subreddit !== 'popular') preferences.lastSubreddit = subreddit;
-    persistListingIds();
+    listingSpecBySubreddit.set(subreddit, spec);
+    persistListings();
   }
 
   function mergeImportedListings(threads) {
@@ -2767,7 +2872,7 @@
       preferences.lastSubreddit = activeSubreddit;
       ui.input.value = `/r/${activeSubreddit}`;
     }
-    persistListingIds();
+    persistListings();
   }
 
   function hydrateListings(result) {
@@ -2783,7 +2888,15 @@
         droppedLinkedIds = true;
       }
       const listing = ids.map((id) => threadCache.get(id)).filter(isSubredditListingThread);
-      if (listing.length === ids.length && listing.length) listingBySubreddit.set(subreddit, listing);
+      if (listing.length === ids.length && listing.length) {
+        listingBySubreddit.set(subreddit, listing);
+        const spec = preferences.listingSpecs?.[subreddit];
+        if (['hot', 'new', 'top', 'rising'].includes(spec?.sort)
+          && ['hour', 'day', 'week', 'month', 'year', 'all'].includes(spec.period)) {
+          const { sort, period } = spec;
+          listingSpecBySubreddit.set(subreddit, { sort, period, publicHome: subreddit === 'popular' && sort === 'hot' && spec.publicHome === true });
+        }
+      }
     }
     if (!listingBySubreddit.has(activeSubreddit)) {
       const browseableThreads = result.threads.filter(isSubredditListingThread);
@@ -2799,6 +2912,13 @@
           preferences.lastSubreddit = activeSubreddit;
           ui.input.value = `/r/${activeSubreddit}`;
         }
+      }
+    }
+    // A legacy cached listing has no recorded request. Preserve its initial
+    // fallback label until a source fetch replaces those rows.
+    for (const subreddit of listingBySubreddit.keys()) {
+      if (!listingSpecBySubreddit.has(subreddit)) {
+        listingSpecBySubreddit.set(subreddit, { sort: preferences.postSort, period: preferences.topPeriod, publicHome: false });
       }
     }
     if (droppedLinkedIds) savePreferences();
@@ -3142,17 +3262,18 @@
     return name.toLowerCase();
   }
 
-  async function browseSubreddit(rawValue = ui.input.value, { authoritative = false, publicHome = false } = {}) {
+  async function browseSubreddit(rawValue = ui.input.value, {
+    publicHome = false, sort = publicHome ? 'hot' : preferences.postSort, period = preferences.topPeriod,
+  } = {}) {
     let subreddit;
     try { subreddit = normalizeSubreddit(rawValue); }
     catch (error) { setFeedback(explainError(error), true); ui.input.focus(); return; }
     const listingScroll = scrollView === `browse:${subreddit}` ? window.scrollY : (viewScrollPositions.get(`browse:${subreddit}`) || 0);
-    const viewAtStart = scrollView;
     const searchDraftAtStart = ui.cacheSearch.value;
     const restoreInputFocus = [ui.input, ui.browse, ui.browseRefresh].includes(document.activeElement);
-    const requestedSort = publicHome ? 'hot' : preferences.postSort;
-    activePublicHome = publicHome;
-    const requestedPeriod = preferences.topPeriod;
+    const spec = { sort, period, publicHome };
+    const scope = listingScopeUrl(subreddit, sort, period);
+    const previousPage = listingPaginationBySubreddit.get(subreddit);
     ui.input.value = `/r/${subreddit}`;
     cancelRedditSearch();
     window.clearTimeout(cacheSearchTimer);
@@ -3160,6 +3281,8 @@
     resetCacheSearchPopover();
     const transition = ++operationSequence;
     const request = ++subredditRequestSequence;
+    const community = { transition, visit: searchVisitGeneration, viewAtStart: scrollView, outgoingSearch: redditSearch };
+    pendingCommunityTransition = community;
     const startedAt = performance.now();
     ui.list.setAttribute('aria-busy', 'true');
     if (bulkMediaRun) bulkMediaRun.cancelled = true;
@@ -3169,35 +3292,45 @@
     ui.input.disabled = true;
     ui.postSort.disabled = true;
     ui.topPeriod.disabled = true;
+    renderSortControls();
     updateListingPagination();
-    setFeedback(`Fetching posts from /r/${subreddit}…`);
-    setStatus(`Fetching /r/${subreddit}…`);
-    startOperationProgress('Fetching subreddit posts', transition);
+    setFeedback(`Fetching posts from /r/${subreddit}…`, false, null, null, community);
+    setStatus(`Fetching /r/${subreddit}…`, '', community);
+    startOperationProgress('Fetching subreddit posts', transition, community);
     let failedRequest = false;
     try {
-      const result = await invoke('fetch_subreddit', { subreddit, sort: requestedSort, top_period: requestedPeriod });
-      if (request !== subredditRequestSequence) return;
+      const result = await invoke('fetch_subreddit', { subreddit, sort, top_period: period });
       if (!result || !Array.isArray(result.threads) || !result.diagnostics) throw new Error('Native command returned an invalid Snapshot.');
-      if (transition !== operationSequence || scrollView !== viewAtStart) {
-        // Keep the late response useful in cache, but don't let it change the
-        // selected community or pull the user away from a newer view.
-        snapshot = mergeSnapshot(result);
-        rememberSnapshotThreads(result);
-        listingBySubreddit.set(subreddit, result.threads.filter(isSubredditListingThread));
+      const pageInfo = result.listing_page;
+      if (request !== subredditRequestSequence || !communityOwnsView(community)) {
+        // Native already cached these rows. Its successful first page replaces
+        // the cursor generation for this exact scope, even when exhausted.
+        // Keep the accumulated rows and don't retire a subsequently installed page.
+        if (typeof pageInfo?.exhausted === 'boolean' && previousPage?.scope === scope
+          && listingPaginationBySubreddit.get(subreddit) === previousPage && previousPage.cursor) {
+          previousPage.cursor = null;
+          previousPage.request++;
+          previousPage.loading = false;
+          previousPage.restoreLoadMoreFocus = false;
+          previousPage.error = 'Listing cursor expired; refresh the listing.';
+          updateListingPagination();
+        }
         return;
       }
+      // setTab can clear owned progress when installing the new view.
+      const announceFeedback = feedbackOwner === community;
+      const announceStatus = statusOwner === community;
       snapshot = mergeSnapshot(result);
       rememberSnapshotThreads(result);
       redditSearch = null;
       pendingId = null;
       activeSubreddit = subreddit;
       if (!publicHome) preferences.lastSubreddit = subreddit;
-      installSourceListing(subreddit, result.threads);
-      const pageInfo = result.listing_page;
+      installSourceListing(subreddit, result.threads, spec);
       if (pageInfo && typeof pageInfo.exhausted === 'boolean') {
         listingPaginationBySubreddit.set(subreddit, {
-          scope: listingScopeUrl(subreddit, requestedSort, requestedPeriod),
-          publicHome,
+          scope,
+          spec,
           cursor: typeof pageInfo.cursor === 'string' && pageInfo.cursor ? pageInfo.cursor : null,
           exhausted: pageInfo.exhausted,
           stopReason: '', error: '', loading: false, request: 0, unrenderedIds: new Set(),
@@ -3205,29 +3338,27 @@
       } else listingPaginationBySubreddit.delete(subreddit);
       if (!publicHome) recordRecent(subreddit);
       else renderSubreddits();
-      const shouldShowListing = scrollView === viewAtStart;
       const targetScroll = scrollView === `browse:${subreddit}` ? window.scrollY : listingScroll;
-      if (shouldShowListing) setTab('browse');
+      setTab('browse');
       if (ui.cacheSearch.value === searchDraftAtStart) {
         ui.cacheSearch.value = '';
         ui.cacheSearchClear.disabled = true;
         ui.cacheSearchClear.hidden = true;
       }
-      updateSortNotice();
       refreshDiagnostics(snapshot);
       renderList();
-      if (shouldShowListing) window.scrollTo(0, targetScroll);
+      window.scrollTo(0, targetScroll);
       renderPostTabs();
       requestLinkPreviews(result.threads);
       if (ui.cacheSearch.value.trim()) scheduleCacheSearch(0);
       const elapsed = performance.now() - startedAt;
       recordClientEvent('source_fetch', elapsed, result.threads.length);
       if (transition === operationSequence) {
-        setFeedback('');
-        setStatus(`/r/${subreddit} · ${result.threads.length} posts`, 'ready');
+        if (announceFeedback) setFeedback('');
+        if (announceStatus) setStatus(`/r/${subreddit} · ${result.threads.length} posts`, 'ready');
       }
     } catch (error) {
-      if (request === subredditRequestSequence && transition === operationSequence) {
+      if (request === subredditRequestSequence && communityOwnsView(community)) {
         failedRequest = true;
         recordClientEvent('source_fetch', performance.now() - startedAt, 0);
         const details = explainError(error);
@@ -3243,37 +3374,33 @@
             ui.cacheSearch.focus();
           },
         } : null;
-        setFeedback(message, true, unsupportedAllRedirect ? null : () => void browseSubreddit(`/r/${subreddit}`, { publicHome }), useSearch);
-        setStatus(unsupportedAllRedirect ? 'r/all listing unavailable' : `Fetch failed · /r/${subreddit}`, 'error');
+        if (feedbackOwner === community) setFeedback(message, true, unsupportedAllRedirect ? null : () => void browseSubreddit(`/r/${subreddit}`, spec), useSearch);
+        if (statusOwner === community) setStatus(unsupportedAllRedirect ? 'r/all listing unavailable' : `Fetch failed · /r/${subreddit}`, 'error');
       }
     } finally {
       stopOperationProgress(transition);
       if (request === subredditRequestSequence) {
+        // The latest fetch releases its form even after losing its view.
+        pendingCommunityTransition = null;
         ui.browse.disabled = false;
         ui.browseRefresh.disabled = false;
         ui.input.disabled = false;
-        if (transition === operationSequence) {
+        // A newer search can own the list independently of the community form.
+        if (!activeRedditSearchOperation) {
           ui.postSort.disabled = !invoke || Boolean(redditSearch?.cached);
           ui.topPeriod.disabled = !invoke || Boolean(redditSearch?.cached);
           ui.list.inert = false;
           ui.list.removeAttribute('aria-busy');
-          updateListingPagination();
           updateFetchAllMediaControl();
-        } else if (!activeRedditSearchOperation && ui.list.getAttribute('aria-busy') === 'true') {
-          // A newer navigation (for example opening Library) can supersede this
-          // fetch without starting another list request. Release only this stale
-          // busy state; an in-flight Reddit search owns the list independently.
-          ui.list.inert = false;
-          ui.list.removeAttribute('aria-busy');
         }
         updateListingPagination();
-        if (failedRequest && transition === operationSequence && restoreInputFocus
+        if (failedRequest && communityOwnsView(community) && restoreInputFocus
           && [document.body, ui.input, ui.browse, ui.browseRefresh].includes(document.activeElement)) ui.input.focus();
       }
     }
   }
 
-  async function searchReddit(query = ui.cacheSearch.value.trim(), sort = ui.postSort.value, period = ui.topPeriod.value, smart = $('#search-smart').checked, original = null) {
+  async function searchReddit(query, sort, period, smart = $('#search-smart').checked, original = null) {
     const normalizedQuery = String(query || '').trim();
     if (!normalizedQuery) {
       setFeedback('Enter a search term to search Reddit.', true);
@@ -3304,6 +3431,7 @@
     ui.topPeriod.disabled = true;
     ui.list.inert = true;
     ui.list.setAttribute('aria-busy', 'true');
+    renderSortControls();
     updateListingPagination();
     updateFetchAllMediaControl();
     if (restartVisit === undefined) {
@@ -3334,7 +3462,6 @@
       pendingId = null;
       operation.restartVisit = undefined;
       setTab('browse');
-      updateSortNotice();
       refreshDiagnostics(snapshot);
       renderList();
       if (focusResults) $('#current-subreddit').focus({ preventScroll: true });
@@ -3402,9 +3529,8 @@
   }
 
   async function loadMoreSearchResults() {
-    if (activeRedditSearchOperation || !invoke || ui.browsePanel.hidden) return;
     const search = redditSearch;
-    if (!search || search.cached || searchPageFlight) return;
+    if (!search || search.cached || !invoke || ui.browsePanel.hidden || searchPaginationBlocked(search)) return;
     if (search.searchPageError === 'Search cursor expired; start the search again') {
       search.restartError = '';
       void searchReddit(search.query, search.sort, search.period, search.smart, { ...search, restartVisit: searchVisitGeneration });
@@ -3582,7 +3708,10 @@
     ui.cacheSearchClear.disabled = true;
     ui.cacheSearchClear.hidden = true;
     cancelRedditSearch();
+    const displayedSearch = redditSearch && !ui.browsePanel.hidden;
     redditSearch = null;
+    // Dismissing displayed results changes the Browse visit, even with no search IPC.
+    if (displayedSearch) setTab('browse', false);
     setFeedback('');
     renderList();
     setStatus('Search cleared', 'ready');
@@ -3996,13 +4125,9 @@
     if (link.kind === 'subreddit') {
       preferences.postSort = link.sort;
       preferences.topPeriod = link.top_period;
-      ui.postSort.value = link.sort;
-      ui.topPeriod.value = link.top_period;
-      updateSortNotice();
       savePreferences();
       setTab('browse');
-      ui.input.value = `/r/${link.subreddit}`;
-      await browseSubreddit(`/r/${link.subreddit}`, { authoritative: true });
+      await browseSubreddit(`/r/${link.subreddit}`);
       return;
     }
 
@@ -4372,9 +4497,9 @@
     }
     ui.listingLoadMore.addEventListener('click', () => {
       if (redditSearch && !redditSearch.cached) { void loadMoreSearchResults(); return; }
-      if (ui.browse.disabled || listingPageInFlight.has(activeSubreddit)) return;
+      if (redditSearch || ui.browsePanel.hidden || ui.browse.disabled || listingPageInFlight.has(activeSubreddit)) return;
       const state = listingPaginationBySubreddit.get(activeSubreddit);
-      if (state?.error && isExpiredListingCursor(state.error)) void browseSubreddit(`/r/${activeSubreddit}`, { publicHome: Boolean(state.publicHome) });
+      if (isExpiredListingCursor(state?.error)) void browseSubreddit(`/r/${activeSubreddit}`, state.spec);
       else void loadNextListingPage();
     });
     document.addEventListener('keydown', (event) => {
@@ -4555,9 +4680,11 @@
     });
     ui.postCacheApply.addEventListener('click', () => void applyPostCacheSettings());
     ui.browseRefresh.addEventListener('click', () => {
-      let publicHome = false;
-      try { publicHome = activePublicHome && normalizeSubreddit(ui.input.value) === 'popular'; } catch (_) { /* ordinary fetch reports validation */ }
-      void browseSubreddit(ui.input.value, { publicHome });
+      let spec;
+      try {
+        if (normalizeSubreddit(ui.input.value) === activeSubreddit) spec = listingSpecBySubreddit.get(activeSubreddit);
+      } catch (_) { /* browseSubreddit reports validation */ }
+      void browseSubreddit(ui.input.value, spec);
     });
     ui.favoriteCurrent.addEventListener('click', () => {
       try { toggleFavorite(normalizeSubreddit(ui.input.value)); } catch (_) { /* disabled until valid */ }
@@ -4587,24 +4714,27 @@
     ui.groupSave.addEventListener('click', () => void saveGroup());
     ui.groupDelete.addEventListener('click', () => void deleteGroup());
     ui.postSort.addEventListener('change', () => {
+      const sort = ui.postSort.value;
       if (redditSearch) {
-        void searchReddit(redditSearch.query, ui.postSort.value, redditSearch.period);
+        void searchReddit(redditSearch.query, sort, redditSearch.period, redditSearch.smart, redditSearch);
         return;
       }
-      preferences.postSort = ui.postSort.value;
+      preferences.postSort = sort;
       savePreferences();
-      updateSortNotice();
       if (listingBySubreddit.has(activeSubreddit)) void browseSubreddit(`/r/${activeSubreddit}`);
+      else renderSortControls();
     });
     ui.topPeriod.addEventListener('change', () => {
+      const period = ui.topPeriod.value;
       if (redditSearch) {
-        void searchReddit(redditSearch.query, redditSearch.sort, ui.topPeriod.value);
+        void searchReddit(redditSearch.query, redditSearch.sort, period, redditSearch.smart, redditSearch);
         return;
       }
-      preferences.topPeriod = ui.topPeriod.value;
+      preferences.topPeriod = period;
       savePreferences();
-      updateSortNotice();
-      if (preferences.postSort === 'top' && listingBySubreddit.has(activeSubreddit)) void browseSubreddit(`/r/${activeSubreddit}`);
+      const sort = listingSpecBySubreddit.get(activeSubreddit)?.sort ?? preferences.postSort;
+      if (sort === 'top' && listingBySubreddit.has(activeSubreddit)) void browseSubreddit(`/r/${activeSubreddit}`, { sort, period });
+      else renderSortControls();
     });
     ui.mediaPresentation.addEventListener('change', () => {
       preferences.mediaPresentation = ui.mediaPresentation.value;
@@ -4667,7 +4797,7 @@
       document.documentElement.style.setProperty('--masthead-height', `${$('.masthead').offsetHeight}px`);
     }).observe($('.masthead'));
     setTab(preferences.tab, false);
-    updateSortNotice();
+    renderSortControls();
     renderSubreddits();
     renderLibrary();
 

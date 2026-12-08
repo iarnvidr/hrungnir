@@ -1,6 +1,10 @@
-use reddit_offline::{library_bundle, Cache, Thread};
-use std::{fs, io::Write, path::PathBuf};
-use zip::{write::SimpleFileOptions, ZipWriter};
+use reddit_offline::{library_bundle, Cache, Comment, Thread};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
@@ -66,15 +70,105 @@ fn saved_library_roundtrip_preserves_metadata_media_and_source() {
         b"existing modified content"
     );
 }
-fn bad_archive(entries: &[(&str, &[u8])]) {
+#[test]
+fn schema_one_export_omits_source_parent_id_only_from_archive() {
     let temp = Temp::new();
-    let archive = temp.0.join("bad.zip");
-    let mut zip = ZipWriter::new(fs::File::create(&archive).unwrap());
+    let cache_path = temp.0.join("cache.sqlite");
+    let mut cache = Cache::open(&cache_path).unwrap();
+    let mut t = fixture();
+    let fallback_index = t.comments.len();
+    t.comments.push(Comment {
+        id: "t1_fallback".into(),
+        parent_id: t.id.clone(),
+        source_parent_id: Some("t1_uncached".into()),
+        body: "A reply whose source parent is not cached.".into(),
+        author: Some("example".into()),
+        author_flair: Some("Example flair".into()),
+    });
+    cache.import(&t, 1024 * 1024).unwrap();
+    cache.save_item(&t.id, "post", "Library", true).unwrap();
+    drop(cache);
+
+    let archive_path = temp.0.join("library.zip");
+    library_bundle::export(&temp.0, &archive_path).unwrap();
+    let mut zip = ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(manifest["schema"], serde_json::json!(1));
+
+    // Compare the raw JSON so a missing field is distinguished from null.
+    let mut expected = serde_json::to_value(&t).unwrap();
+    assert_eq!(
+        expected["comments"][fallback_index]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_parent_id"),
+        Some(serde_json::json!("t1_uncached"))
+    );
+    assert_eq!(manifest["threads"], serde_json::json!([expected]));
+
+    let cached = Cache::open(&cache_path).unwrap().read(&t.id).unwrap();
+    assert_eq!(cached.as_ref(), Some(&t));
+}
+
+#[test]
+fn schema_one_import_rejects_source_parent_id_before_staging() {
+    let temp = Temp::new();
+    let archive = temp.0.join("library.zip");
+    let mut t = fixture();
+    t.comments[0].body = "Comment text may mention source_parent_id.".into();
+    t.comments[0].author = Some("example".into());
+    let mut manifest = serde_json::json!({
+        "schema": 1,
+        "groups": [],
+        "items": [{"id": t.id, "kind": "post", "collection": "Library",
+                   "keep_forever": true, "saved_at": 100}],
+        "threads": [t],
+        "media": {},
+    });
+    let write_manifest = |manifest: &serde_json::Value| {
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        write_archive(&archive, &[("manifest.json", &bytes)]);
+    };
+
+    // Without the cache-only key, the same archive is valid. Other optional
+    // comment fields may still be explicitly null.
+    manifest["threads"][0]["comments"][0]["author_flair"] = serde_json::Value::Null;
+    write_manifest(&manifest);
+    let valid_target = temp.0.join("valid");
+    library_bundle::import(&valid_target, &archive).unwrap();
+    let restored = Cache::open(valid_target.join("cache.sqlite"))
+        .unwrap()
+        .read(&t.id)
+        .unwrap();
+    assert_eq!(restored.as_ref(), Some(&t));
+
+    let target = temp.0.join("rejected");
+    for value in [serde_json::json!("t1_uncached"), serde_json::Value::Null] {
+        manifest["threads"][0]["comments"][0]["source_parent_id"] = value;
+        write_manifest(&manifest);
+        let error = library_bundle::import(&target, &archive).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `source_parent_id`"),
+            "{error}"
+        );
+        assert!(!target.exists());
+    }
+}
+
+fn write_archive(archive: &Path, entries: &[(&str, &[u8])]) {
+    let mut zip = ZipWriter::new(fs::File::create(archive).unwrap());
     for (name, bytes) in entries {
         zip.start_file(*name, SimpleFileOptions::default()).unwrap();
         zip.write_all(bytes).unwrap();
     }
     zip.finish().unwrap();
+}
+
+fn bad_archive(entries: &[(&str, &[u8])]) {
+    let temp = Temp::new();
+    let archive = temp.0.join("bad.zip");
+    write_archive(&archive, entries);
     let target = temp.0.join("target");
     assert!(library_bundle::import(&target, &archive).is_err());
     assert!(!target.join("cache.sqlite").exists());

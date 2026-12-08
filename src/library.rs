@@ -58,7 +58,7 @@ mod tests {
             id: "t3_fixture".into(), subreddit: "test".into(), title: "fixture title".into(),
             body: "fixture body".into(), captured_at: 1, comments: vec![crate::Comment {
                 id: "t1_anchor".into(), parent_id: "t3_fixture".into(), body: "anchor phrase".into(),
-                author: None, author_flair: None,
+                source_parent_id: None, author: None, author_flair: None,
             }], missing: vec![], permalink: None, link_url: None, thumbnail_url: None,
             flair: None, source: None, comments_status: None, comment_count: None, media_urls: vec![],
         };
