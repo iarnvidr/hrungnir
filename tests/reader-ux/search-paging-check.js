@@ -131,9 +131,7 @@ async (page) => {
   const pagination = page.locator('#listing-load-more');
   const listingStatus = page.locator('#listing-pagination-status');
   const outgoingCount = await page.locator('.thread-item').count();
-  const browseWithOutgoingPagination = async (label, { fail = false, supersede } = {}) => {
-    assert(await pagination.isVisible() && await pagination.innerText() === label && await pagination.getAttribute('aria-disabled') === 'false',
-      `${label} was not usable before fetching the community`);
+  const holdCommunityFetch = async () => {
     await page.evaluate(() => {
       const search = window.__ux.search;
       search.releaseCommunity = null;
@@ -143,6 +141,19 @@ async (page) => {
     await page.locator('#browse-submit').click();
     await page.waitForFunction(() => typeof window.__ux.search.releaseCommunity === 'function'
       && document.querySelector('#browse-submit').disabled);
+  };
+  const settleCommunityFetch = async fail => {
+    await page.evaluate(fail => {
+      const search = window.__ux.search;
+      search.holdCommunityFor = null;
+      search.releaseCommunity(fail ? 'Community source unavailable' : null);
+    }, fail);
+    await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled);
+  };
+  const browseWithOutgoingPagination = async (label, { fail = false, supersede } = {}) => {
+    assert(await pagination.isVisible() && await pagination.innerText() === label && await pagination.getAttribute('aria-disabled') === 'false',
+      `${label} was not usable before fetching the community`);
+    await holdCommunityFetch();
     assert(await pagination.isVisible() && await pagination.innerText() === label && await pagination.getAttribute('aria-disabled') === 'true',
       `${label} was not disabled during the community fetch`);
     const requestedSearch = await pagination.evaluate(button => {
@@ -158,12 +169,7 @@ async (page) => {
       await supersede();
       assert(await page.locator('#browse-submit').isDisabled(), 'community settled before testing superseding pagination');
     }
-    await page.evaluate(fail => {
-      const search = window.__ux.search;
-      search.holdCommunityFor = null;
-      search.releaseCommunity(fail ? 'Community source unavailable' : null);
-    }, fail);
-    await page.waitForFunction(() => !document.querySelector('#browse-submit').disabled);
+    await settleCommunityFetch(fail);
     if (fail) {
       assert((await page.locator('#reader-feedback').innerText()).includes('Could not fetch /r/space'), 'held community fetch did not report failure');
       assert(await heading.innerText() === searchHeading && await page.locator('.thread-item').count() === outgoingCount,
@@ -179,6 +185,34 @@ async (page) => {
     await pagination.click();
     await page.waitForFunction(() => document.querySelector('#listing-load-more').textContent === 'Restart search');
   };
+  // Tab switches alone invalidate the visit: do not page or start a new search.
+  for (const fail of [false, true]) {
+    const outcome = fail ? 'failure' : 'success';
+    await holdCommunityFetch();
+    assert(await pagination.getAttribute('aria-disabled') === 'true', 'the initiating search could page while its community fetch was held');
+    await page.locator('#tab-library').click();
+    await page.waitForFunction(() => !document.querySelector('#library-panel').hidden);
+    await page.locator('#tab-browse').click();
+    await page.waitForFunction(() => !document.querySelector('#browse-panel').hidden);
+    assert(await page.locator('#browse-submit').isDisabled(), `community fetch settled before the Library round trip (${outcome})`);
+    assert(await heading.innerText() === searchHeading && await pagination.isVisible()
+      && await pagination.innerText() === 'Load more posts' && await pagination.getAttribute('aria-disabled') === 'false',
+      `returning from Library did not re-enable pagination before the held community ${outcome}`);
+    await settleCommunityFetch(fail);
+    assert(await heading.innerText() === searchHeading && await page.locator('.thread-item').count() === outgoingCount
+      && await pagination.isVisible() && await pagination.getAttribute('aria-disabled') === 'false',
+      `late community ${outcome} displaced the search after a Library round trip`);
+    assert(await page.evaluate(() => !document.querySelector('#thread-list').hasAttribute('aria-busy')
+      && !document.querySelector('#subreddit-input').disabled && !document.querySelector('#browse-refresh').disabled),
+      `late community ${outcome} did not release its form and busy state`);
+    if (fail) {
+      assert(await page.evaluate(() => !document.querySelector('#reader-feedback').classList.contains('error')
+        && !document.querySelector('#reader-feedback .retry-action')
+        && !document.querySelector('#connection-status').textContent.startsWith('Fetch failed')),
+        'late community failure published error feedback after a Library round trip');
+    }
+  }
+
   await browseWithOutgoingPagination('Load more posts', { fail: true });
   await expireSearchPage();
   await browseWithOutgoingPagination('Restart search', { fail: true });
@@ -240,6 +274,7 @@ async (page) => {
     'malformed continuations leave results unchanged',
     'offline results do not request native paging',
     'owning community fetch blocks outgoing pagination and restart; failure restores pagination and success opens an exhausted community listing',
+    'returning from Library restores pagination while community IPC is held, and late success or failure cannot replace the search or report an error',
     'opening a result and returning or submitting a newer search restores paging before the superseded community settles',
   ]};
 }

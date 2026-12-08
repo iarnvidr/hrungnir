@@ -1281,11 +1281,17 @@
     return /(?:listing )?cursor expired|expired listing cursor/i.test(String(message || ''));
   }
 
+  function communityOwnsView(community) {
+    // Returning to the same view key does not restore the initiating visit.
+    return community.transition === operationSequence && community.visit === searchVisitGeneration
+      && community.viewAtStart === scrollView;
+  }
+
   function searchPaginationBlocked(search) {
     const community = pendingCommunityTransition;
     // The form stays disabled until IPC settles, even if navigation supersedes it.
     return Boolean(searchPageFlight || activeRedditSearchOperation || (community &&
-      community.transition === operationSequence && community.viewAtStart === scrollView && community.outgoingSearch === search));
+      communityOwnsView(community) && community.outgoingSearch === search));
   }
 
   function updateListingPagination() {
@@ -3226,7 +3232,6 @@
     try { subreddit = normalizeSubreddit(rawValue); }
     catch (error) { setFeedback(explainError(error), true); ui.input.focus(); return; }
     const listingScroll = scrollView === `browse:${subreddit}` ? window.scrollY : (viewScrollPositions.get(`browse:${subreddit}`) || 0);
-    const viewAtStart = scrollView;
     const searchDraftAtStart = ui.cacheSearch.value;
     const restoreInputFocus = [ui.input, ui.browse, ui.browseRefresh].includes(document.activeElement);
     const requestedSort = publicHome ? 'hot' : preferences.postSort;
@@ -3239,7 +3244,8 @@
     resetCacheSearchPopover();
     const transition = ++operationSequence;
     const request = ++subredditRequestSequence;
-    pendingCommunityTransition = { transition, viewAtStart, outgoingSearch: redditSearch };
+    const community = { transition, visit: searchVisitGeneration, viewAtStart: scrollView, outgoingSearch: redditSearch };
+    pendingCommunityTransition = community;
     const startedAt = performance.now();
     ui.list.setAttribute('aria-busy', 'true');
     if (bulkMediaRun) bulkMediaRun.cancelled = true;
@@ -3258,7 +3264,7 @@
       const result = await invoke('fetch_subreddit', { subreddit, sort: requestedSort, top_period: requestedPeriod });
       if (request !== subredditRequestSequence) return;
       if (!result || !Array.isArray(result.threads) || !result.diagnostics) throw new Error('Native command returned an invalid Snapshot.');
-      if (transition !== operationSequence || scrollView !== viewAtStart) {
+      if (!communityOwnsView(community)) {
         // Keep the late response useful in cache, but don't let it change the
         // selected community or pull the user away from a newer view.
         snapshot = mergeSnapshot(result);
@@ -3285,9 +3291,8 @@
       } else listingPaginationBySubreddit.delete(subreddit);
       if (!publicHome) recordRecent(subreddit);
       else renderSubreddits();
-      const shouldShowListing = scrollView === viewAtStart;
       const targetScroll = scrollView === `browse:${subreddit}` ? window.scrollY : listingScroll;
-      if (shouldShowListing) setTab('browse');
+      setTab('browse');
       if (ui.cacheSearch.value === searchDraftAtStart) {
         ui.cacheSearch.value = '';
         ui.cacheSearchClear.disabled = true;
@@ -3296,7 +3301,7 @@
       updateSortNotice();
       refreshDiagnostics(snapshot);
       renderList();
-      if (shouldShowListing) window.scrollTo(0, targetScroll);
+      window.scrollTo(0, targetScroll);
       renderPostTabs();
       requestLinkPreviews(result.threads);
       if (ui.cacheSearch.value.trim()) scheduleCacheSearch(0);
@@ -3307,7 +3312,7 @@
         setStatus(`/r/${subreddit} · ${result.threads.length} posts`, 'ready');
       }
     } catch (error) {
-      if (request === subredditRequestSequence && transition === operationSequence) {
+      if (request === subredditRequestSequence && communityOwnsView(community)) {
         failedRequest = true;
         recordClientEvent('source_fetch', performance.now() - startedAt, 0);
         const details = explainError(error);
@@ -3329,6 +3334,7 @@
     } finally {
       stopOperationProgress(transition);
       if (request === subredditRequestSequence) {
+        // The latest fetch releases its form even after losing its view.
         pendingCommunityTransition = null;
         ui.browse.disabled = false;
         ui.browseRefresh.disabled = false;
@@ -3341,14 +3347,14 @@
           updateListingPagination();
           updateFetchAllMediaControl();
         } else if (!activeRedditSearchOperation && ui.list.getAttribute('aria-busy') === 'true') {
-          // A newer navigation (for example opening Library) can supersede this
+          // A newer navigation (for example opening a post) can supersede this
           // fetch without starting another list request. Release only this stale
           // busy state; an in-flight Reddit search owns the list independently.
           ui.list.inert = false;
           ui.list.removeAttribute('aria-busy');
         }
         updateListingPagination();
-        if (failedRequest && transition === operationSequence && restoreInputFocus
+        if (failedRequest && communityOwnsView(community) && restoreInputFocus
           && [document.body, ui.input, ui.browse, ui.browseRefresh].includes(document.activeElement)) ui.input.focus();
       }
     }
