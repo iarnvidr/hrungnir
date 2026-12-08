@@ -21,6 +21,7 @@ const LIST_LIMIT: usize = 500;
 const LIST_ARRAY_BUDGET: usize = 64 * 1024 - (b"{\"v\":1,\"ok\":true,\"data\":[]}\n".len() - 2);
 const PAGE: &str = include_str!("../../reader/pwa/index.html");
 const SCRIPT: &str = include_str!("../../reader/pwa/app.js");
+const WORKER: &[u8] = include_bytes!("../../reader/pwa/sw.js");
 const BAD_REQUEST: &str = "400 Bad Request";
 const UNAUTHORIZED: &str = "401 Unauthorized";
 const FORBIDDEN: &str = "403 Forbidden";
@@ -281,7 +282,7 @@ fn read_session_request(
 
 enum Response {
     Page,
-    Script,
+    Script(&'static [u8]),
     Json(Vec<u8>),
 }
 
@@ -341,7 +342,8 @@ impl Preview {
         }
         match request.target {
             "/" => Ok(Response::Page),
-            "/app.js" => Ok(Response::Script),
+            "/app.js" => Ok(Response::Script(SCRIPT.as_bytes())),
+            "/sw.js" => Ok(Response::Script(WORKER)),
             "/api/library" => {
                 let bearer = request.bearer().ok_or(UNAUTHORIZED)?;
                 {
@@ -383,10 +385,10 @@ fn serve(mut stream: TcpStream, preview: &Preview, deadline: Instant) -> io::Res
             "Content-Type: text/html; charset=utf-8\r\n",
             PAGE.as_bytes(),
         ),
-        Ok(Response::Script) => (
+        Ok(Response::Script(body)) => (
             "200 OK",
             "Content-Type: text/javascript; charset=utf-8\r\n",
-            SCRIPT.as_bytes(),
+            body,
         ),
         Ok(Response::Json(body)) => (
             "200 OK",
@@ -402,7 +404,7 @@ fn serve(mut stream: TcpStream, preview: &Preview, deadline: Instant) -> io::Res
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
          Referrer-Policy: no-referrer\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
          {extra}\r\n",
@@ -634,6 +636,39 @@ mod tests {
             "POST /api/session HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len(),
         )
+    }
+
+    #[test]
+    fn browser_preview_serves_only_the_fixed_worker_route() {
+        let dir = TestDir::new();
+        let store = DesktopStore::new(dir.0.join("cache.sqlite"));
+        let (_server, port) = Server::launch(store, Secret::generate().unwrap()).unwrap();
+        let host = format!("127.0.0.1:{port}");
+        let request = |method: &str, target: &str, headers: &str| {
+            exchange(
+                port,
+                &format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n"),
+            )
+        };
+        let reply = request("GET", "/sw.js", "");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.as_slice(), WORKER);
+        assert_eq!(
+            reply.header("Content-Type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(reply.header("Cache-Control"), Some("no-store"));
+        assert!(request("GET", "/", "")
+            .header("Content-Security-Policy")
+            .unwrap()
+            .split("; ")
+            .any(|directive| directive == "worker-src 'self'"));
+        assert_eq!(request("GET", "/sw.js?v=1", "").status, 404);
+        assert_eq!(request("POST", "/sw.js", "").status, 405);
+        assert_eq!(
+            request("GET", "/sw.js", "Origin: https://example.invalid\r\n").status,
+            403
+        );
     }
 
     #[test]
