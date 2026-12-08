@@ -10,48 +10,25 @@ pub fn merge_page(thread: &mut Thread, requested_parent: &str, page: Vec<Comment
     if requested_parent != thread.id && !thread.comments.iter().any(|c| c.id == requested_parent) {
         return Err("comment page parent is not in the cached discussion".into());
     }
-    let mut fresh_parents = HashMap::new();
-    for comment in &page {
-        if comment.id == requested_parent || !valid_id(&comment.id)
-            || (comment.parent_id != thread.id && !valid_id(&comment.parent_id))
-            || comment.body.chars().count() > 3000 {
-            return Err("comment page contains an invalid comment identity".into());
-        }
-        if fresh_parents
-            .insert(comment.id.as_str(), comment.parent_id.as_str())
-            .is_some()
-        {
-            return Err("comment page contains duplicate comment IDs".into());
-        }
-    }
     let cached_parents: HashMap<_, _> = thread
         .comments
         .iter()
-        .map(|c| (c.id.as_str(), c.parent_id.as_str()))
+        .map(|c| (c.id.as_str(), c.source_parent()))
         .collect();
-    for (&id, &parent) in &fresh_parents {
-        if cached_parents.get(id).is_some_and(|&cached| cached != parent) {
+    let mut page_ids = HashSet::new();
+    for comment in &page {
+        if comment.id == requested_parent || !valid_id(&comment.id)
+            || (comment.parent_id != thread.id && !valid_id(&comment.parent_id))
+            || comment.source_parent_id.is_some()
+            || comment.body.chars().count() > 3000 {
+            return Err("comment page contains an invalid comment identity".into());
+        }
+        if !page_ids.insert(comment.id.clone()) {
+            return Err("comment page contains duplicate comment IDs".into());
+        }
+        if cached_parents.get(comment.id.as_str()).is_some_and(|&cached| cached != comment.parent_id.as_str()) {
             return Err("comment page changes a cached comment parent".into());
         }
-    }
-    for &parent in fresh_parents.values() {
-        let mut ancestor = parent;
-        let mut seen = HashSet::new();
-        let mut branch = ancestor == requested_parent;
-        while ancestor != thread.id {
-            if !seen.insert(ancestor) {
-                return Err("comment page contains unresolved or cyclic ancestry".into());
-            }
-            if ancestor == requested_parent { branch = true; }
-            ancestor = match cached_parents.get(ancestor) {
-                Some(&parent) => parent,
-                None => *fresh_parents
-                    .get(ancestor)
-                    .ok_or("comment page contains unresolved or cyclic ancestry")?,
-            };
-        }
-        if ancestor == requested_parent { branch = true; }
-        if !branch { return Err("comment page returned a comment outside requested branch".into()); }
     }
     // Build and validate a candidate first: errors never partially modify the cache.
     let mut candidate = Thread {
@@ -69,8 +46,31 @@ pub fn merge_page(thread: &mut Thread, requested_parent: &str, page: Vec<Comment
     );
     let added = candidate.comments.len() - thread.comments.len();
     if candidate.comments.len() > 10_000 { return Err("merged discussion exceeds 10000 cached comments".into()); }
-    let loaded: HashSet<&str> = candidate.comments.iter().map(|c| c.id.as_str()).collect();
-    candidate.missing.retain(|id| !loaded.contains(id.as_str()));
+    candidate.resolve_parent_fallbacks()?;
+    let parents: HashMap<_, _> = candidate.comments.iter()
+        .map(|c| (c.id.as_str(), c.parent_id.as_str())).collect();
+    for id in &page_ids {
+        // A repeated source edge must actually be present in the candidate;
+        // a still-unresolved display edge cannot stand in for it.
+        let mut ancestor = parents[id.as_str()];
+        if cached_parents.get(id.as_str()).is_some_and(|&source| source != ancestor) {
+            return Err("comment page contains unresolved or cyclic ancestry".into());
+        }
+        let mut seen = HashSet::new();
+        let mut branch = requested_parent == thread.id;
+        while ancestor != thread.id {
+            if !seen.insert(ancestor) {
+                return Err("comment page contains unresolved or cyclic ancestry".into());
+            }
+            if seen.len() >= 128 {
+                return Err("comment nesting exceeds 128 levels".into());
+            }
+            if ancestor == requested_parent { branch = true; }
+            ancestor = parents.get(ancestor).ok_or("comment page contains unresolved or cyclic ancestry")?;
+        }
+        if !branch { return Err("comment page returned a comment outside requested branch".into()); }
+    }
+    candidate.missing.retain(|id| !parents.contains_key(id.as_str()));
     if added > 0
         && matches!(candidate.comments_status.as_deref(), None | Some("not_loaded") | Some("empty_confirmed"))
     {

@@ -661,10 +661,20 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
         };
         if post_id.as_deref() == Some(id.as_str()) {
             let mut budget = 0;
-            for comment in document
+            let markers: Vec<_> = document
                 .select(&selector(".thing.comment[data-fullname]"))
                 .take(300)
-            {
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut duplicates = std::collections::HashSet::new();
+            for marker in &markers {
+                if let Some(fullname) = marker.value().attr("data-fullname") {
+                    if !seen.insert(fullname) {
+                        duplicates.insert(fullname);
+                    }
+                }
+            }
+            for comment in markers.iter().copied() {
                 let Some(comment_id) = comment
                     .value()
                     .attr("data-fullname")
@@ -708,6 +718,7 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
                     thread.comments.push(Comment {
                         id: comment_id.into(),
                         parent_id,
+                        source_parent_id: None,
                         body,
                         author: comment.select(&selector(".author")).find(|node| {
                             node.ancestors().filter_map(ElementRef::wrap)
@@ -732,7 +743,7 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
                 .collect();
             for comment in &mut thread.comments {
                 if comment.parent_id != id && !ids.contains(&comment.parent_id) {
-                    comment.parent_id = id.clone();
+                    comment.display_at_root(&id, !duplicates.contains(comment.id.as_str()));
                 }
             }
             if !thread.comments.is_empty() {

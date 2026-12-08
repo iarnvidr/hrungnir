@@ -35,11 +35,39 @@ pub mod trust_policy;
 pub struct Comment {
     pub id: String,
     pub parent_id: String,
+    /// Explicit source parent omitted from this snapshot. Only set while
+    /// `parent_id` is the synthetic display edge to the post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_parent_id: Option<String>,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_flair: Option<String>,
+}
+impl Comment {
+    pub(crate) fn source_parent(&self) -> &str {
+        self.source_parent_id.as_deref().unwrap_or(&self.parent_id)
+    }
+
+    fn fallback_parent(&self, post: &str) -> Result<Option<&str>> {
+        let parent = self.source_parent_id.as_deref();
+        if parent.is_some_and(|parent| {
+            self.parent_id != post
+                || parent == self.id
+                || focused_branches::short_id(parent, "t1_").is_none()
+        }) {
+            return Err("invalid comment display fallback".into());
+        }
+        Ok(parent)
+    }
+
+    pub(crate) fn display_at_root(&mut self, post: &str, unambiguous: bool) {
+        let parent = std::mem::replace(&mut self.parent_id, post.to_owned());
+        if unambiguous && focused_branches::short_id(&parent, "t1_").is_some() {
+            self.source_parent_id = Some(parent);
+        }
+    }
 }
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +98,21 @@ pub struct Thread {
     pub media_urls: Vec<String>,
 }
 impl Thread {
+    // Call on a candidate containing both the retained and newly acquired
+    // rows. The caller must validate the resulting graph before publishing it.
+    pub(crate) fn resolve_parent_fallbacks(&mut self) -> Result<()> {
+        if self.comments.iter().all(|c| c.source_parent_id.is_none()) {
+            return Ok(());
+        }
+        let ids: HashSet<_> = self.comments.iter().map(|c| c.id.clone()).collect();
+        for comment in &mut self.comments {
+            if comment.fallback_parent(&self.id)?.is_some_and(|parent| ids.contains(parent)) {
+                comment.parent_id = comment.source_parent_id.take().unwrap();
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.comments.len() > 10_000 {
             return Err("snapshot exceeds 10000 cached comments".into());
@@ -92,6 +135,9 @@ impl Thread {
             }
         }
         for c in &self.comments {
+            if c.fallback_parent(&self.id)?.is_some_and(|parent| parents.contains_key(parent)) {
+                return Err("comment display fallback has a retained source parent".into());
+            }
             let mut seen = HashSet::new();
             let mut cursor = c.id.as_str();
             while cursor != self.id {

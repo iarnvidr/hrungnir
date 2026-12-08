@@ -1,7 +1,7 @@
 use reddit_offline::{comment_pages::merge_page, Comment, Thread};
 
 fn c(id: &str, parent: &str) -> Comment {
-    Comment { id: id.into(), parent_id: parent.into(), body: String::new(), author: None, author_flair: None }
+    Comment { id: id.into(), parent_id: parent.into(), ..Comment::default() }
 }
 fn thread() -> Thread {
     Thread { id: "t3_post".into(), subreddit: "test".into(), title: "title".into(), body: String::new(), captured_at: 1,
@@ -81,6 +81,55 @@ fn rejects_reparenting_cached_descendant_within_requested_branch() {
     .unwrap_err();
     assert!(error.to_string().contains("changes a cached comment parent"));
     assert_eq!(serde_json::to_string(&t).unwrap(), before);
+}
+
+#[test]
+fn rejects_legacy_roots_and_conflicting_source_parents_without_appending() {
+    for source_parent in [None, Some("t1_elsewhere"), Some("t1_p")] {
+        let mut t = thread();
+        let mut child = c("t1_child", "t3_post");
+        child.source_parent_id = source_parent.map(str::to_owned);
+        t.comments.push(child);
+        let before = serde_json::to_string(&t).unwrap();
+        let new_parent = if source_parent == Some("t1_p") { "t1_elsewhere" } else { "t1_p" };
+        let error = merge_page(
+            &mut t, "t1_parent", vec![c(new_parent, "t1_parent"), c("t1_child", new_parent)],
+        ).unwrap_err();
+        assert!(error.to_string().contains("changes a cached comment parent"));
+        assert_eq!(serde_json::to_string(&t).unwrap(), before);
+    }
+}
+
+#[test]
+fn repeating_a_fallback_does_not_supply_its_missing_ancestor() {
+    let mut t = thread();
+    let mut child = c("t1_child", "t3_post");
+    child.source_parent_id = Some("t1_p".into());
+    t.comments.push(child);
+    let before = serde_json::to_string(&t).unwrap();
+    let error = merge_page(&mut t, "t3_post", vec![c("t1_child", "t1_p")]).unwrap_err();
+    assert!(error.to_string().contains("unresolved"));
+    assert_eq!(serde_json::to_string(&t).unwrap(), before);
+}
+
+#[test]
+fn resolving_a_fallback_cannot_introduce_a_cycle_or_bypass_branch_scope() {
+    let mut t = thread();
+    let mut child = c("t1_child", "t3_post");
+    child.source_parent_id = Some("t1_p".into());
+    t.comments.push(child);
+    let before = serde_json::to_string(&t).unwrap();
+    for (p_parent, error) in [
+        ("t1_child", "cyclic ancestry"),
+        ("t3_post", "outside requested branch"),
+    ] {
+        // Merely adding P proposes the repair; C need not be repeated in the delta.
+        assert!(merge_page(&mut t, "t1_parent", vec![c("t1_p", p_parent)])
+            .unwrap_err().to_string().contains(error));
+        assert_eq!(serde_json::to_string(&t).unwrap(), before);
+    }
+    assert_eq!(merge_page(&mut t, "t1_parent", vec![c("t1_p", "t1_parent")]).unwrap(), 1);
+    assert_eq!(t.comments[1], c("t1_child", "t1_p"));
 }
 
 #[test]

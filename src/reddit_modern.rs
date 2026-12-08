@@ -654,6 +654,7 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
                 .filter(|parent| parent.starts_with("t1_"))
                 .unwrap_or(if detail_page { &post_id } else { "" })
                 .to_owned(),
+            source_parent_id: None,
             body,
             author: comment
                 .value()
@@ -665,9 +666,19 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
     }
     if detail_page {
         let ids: HashSet<_> = thread.comments.iter().map(|comment| comment.id.clone()).collect();
+        // Only record source evidence for an explicit, unambiguous parent
+        // link. Bodyless and duplicate markers still count as evidence here.
+        let markers: Vec<_> = document
+            .select(&selector("shreddit-comment[thingid]"))
+            .take(MAX_COMMENTS)
+            .collect();
+        let parents = raw_comment_parents(&markers);
         for comment in &mut thread.comments {
             if comment.parent_id != post_id && !ids.contains(&comment.parent_id) {
-                comment.parent_id = post_id.clone();
+                let unambiguous = parents[comment.id.as_str()]
+                    .iter()
+                    .all(|&parent| parent == Some(comment.parent_id.as_str()));
+                comment.display_at_root(&post_id, unambiguous);
             }
         }
     }

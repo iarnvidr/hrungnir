@@ -1838,6 +1838,12 @@
   }
   const focusedRepliesInFlight = new Map();
 
+  function fillCommentParentPeek(peek, thread, parentId) {
+    const parent = findComment(thread, parentId);
+    peek.replaceChildren();
+    appendLinkedText(peek, (parent ? parent.body : thread.body) || '(empty parent text)');
+  }
+
   function renderComment(thread, comment, byParent, depth, flat = false, ancestors = new Set()) {
     const section = element('section', `comment depth-${Math.min(depth, 5)}`);
     section.dataset.commentId = comment.id;
@@ -1889,10 +1895,9 @@
         event.stopPropagation();
         const current = section.querySelector(':scope > .comment-card > .parent-peek');
         if (current) { current.remove(); return; }
-        const parentComment = findComment(thread, comment.parent_id);
-        const previewText = parentComment ? parentComment.body : thread.body;
         const peek = element('div', 'parent-peek');
-        appendLinkedText(peek, previewText || '(empty parent text)');
+        const latest = threadCache.get(thread.id) || thread;
+        fillCommentParentPeek(peek, latest, findComment(latest, comment.id)?.parent_id ?? comment.parent_id);
         peek.setAttribute('aria-label', 'Parent comment preview');
         head.after(peek);
       });
@@ -1985,66 +1990,122 @@
       const { missing, comments_status: commentsStatus } = page.thread;
       if (!Array.isArray(missing) || (commentsStatus != null && typeof commentsStatus !== 'string') || (commentsStatus === 'not_loaded' && page.thread.comments.length)) throw new Error('The reply page contained invalid discussion details.');
       const oldRows = expectedRows || [];
-      const old = new Set(oldRows.map((item) => item.id));
-      const incomingRows = page.thread.comments;
-      if (old.size !== oldRows.length || page.added > incomingRows.length - old.size) throw new Error('The reply page did not match the current discussion.');
       const originals = new Map(oldRows.map((item) => [item.id, item]));
-      const seen = new Set();
+      const incomingRows = page.thread.comments;
+      if (originals.size !== oldRows.length || !originals.has(commentId) ||
+          incomingRows.length > 10000 || page.added > incomingRows.length - originals.size) {
+        throw new Error('The reply page did not match the current discussion.');
+      }
+      const byId = new Map();
+      const repairs = new Map();
       for (const item of incomingRows) {
         if (!item || !validId(item.id) || (item.parent_id !== postId && !validId(item.parent_id)) || typeof item.body !== 'string' ||
-            (item.author != null && typeof item.author !== 'string') || (item.author_flair != null && typeof item.author_flair !== 'string') || seen.has(item.id)) {
+            (item.author != null && typeof item.author !== 'string') || (item.author_flair != null && typeof item.author_flair !== 'string') || byId.has(item.id) ||
+            (item.source_parent_id != null && (item.parent_id !== postId || !validId(item.source_parent_id) || item.source_parent_id === item.id))) {
           throw new Error('The reply page contained invalid comments.');
         }
-        seen.add(item.id);
-        if (old.has(item.id) && originals.get(item.id).parent_id !== item.parent_id) throw new Error('The reply page changed an existing comment.');
+        byId.set(item.id, item);
+        const old = originals.get(item.id);
+        if (!old || (old.parent_id === item.parent_id && (old.source_parent_id ?? null) === (item.source_parent_id ?? null))) continue;
+        // A replay can include a repair already persisted by an earlier call.
+        // Authorize it from the mounted snapshot, never from a bare root edge
+        // or a new provenance claim in the response.
+        if (old.parent_id !== postId || !validId(old.source_parent_id) || originals.has(old.source_parent_id) ||
+            old.source_parent_id !== item.parent_id || item.source_parent_id != null) {
+          throw new Error('The reply page changed an existing comment.');
+        }
+        const repaired = { ...old, parent_id: item.parent_id };
+        delete repaired.source_parent_id;
+        repairs.set(item.id, repaired);
       }
-      if ([...old].some((id) => !seen.has(id))) throw new Error('The reply page omitted existing comments.');
+      if ([...originals.keys()].some((id) => !byId.has(id))) throw new Error('The reply page omitted existing comments.');
       const missingSet = new Set(missing);
-      if (missingSet.size !== missing.length || missing.some((id) => !validId(id) || seen.has(id))) throw new Error('The reply page contained invalid missing comments.');
-      const incoming = incomingRows.filter((item) => !old.has(item.id));
-      const focus = old.has(commentId) && findComment(thread, commentId);
-      if (!focus) throw new Error('The reply page did not match the requested comment.');
-      const byId = new Map(incomingRows.map((item) => [item.id, item]));
+      if (missingSet.size !== missing.length || missing.some((id) => !validId(id) || byId.has(id))) throw new Error('The reply page contained invalid missing comments.');
       // Native appends the rows from this transaction after all persisted rows.
       // Previously persisted rows can belong to a different requested branch.
       const fresh = page.added ? incomingRows.slice(-page.added) : [];
       function reaches(id, ancestor) {
         const visited = new Set();
-        while (id !== ancestor && byId.has(id) && !visited.has(id)) {
+        while (id !== ancestor && byId.has(id) && visited.size < 128 && !visited.has(id)) {
           visited.add(id);
           id = byId.get(id).parent_id;
         }
         return id === ancestor;
       }
-      if (fresh.some((item) => old.has(item.id) || !reaches(item.parent_id, commentId))) {
+      if (fresh.some((item) => originals.has(item.id) || item.source_parent_id != null || !reaches(item.parent_id, commentId)) ||
+          incomingRows.some((item) => byId.has(item.source_parent_id) || !reaches(item.id, postId))) {
         throw new Error('The reply page contained an invalid comment branch.');
       }
-      const accepted = incoming;
-      if (accepted.some((item) => !reaches(item.id, postId))) throw new Error('The reply page contained an invalid comment branch.');
-      const roots = accepted.filter((item) => item.parent_id === postId || old.has(item.parent_id));
-      const plans = roots.map((item) => {
-        const node = item.parent_id === postId ? discussion.querySelector('.comment-list') :
-          discussion.querySelector(`[data-comment-id="${CSS.escape(item.parent_id)}"] > .children`);
-        if (!node?.isConnected) throw new Error('A reply parent is no longer mounted.');
+      const accepted = incomingRows.filter((item) => !originals.has(item.id));
+      const rows = [...oldRows.map((item) => repairs.get(item.id) || item), ...accepted];
+      const byParent = makeCommentTree({ ...thread, comments: rows });
+      const nodes = new Map([...discussion.querySelectorAll('.comment')].map((node) => [node.dataset.commentId, node]));
+      const rootList = discussion.querySelector('.comment-list');
+      const childrenOf = (id) => id === postId ? rootList : nodes.get(id)?.querySelector(':scope > .children');
+      const depthOf = (item) => {
         let depth = 0;
-        for (let parent = node.closest('.comment'); parent; parent = parent.parentElement.closest('.comment')) depth++;
-        return { node, item, depth };
+        for (let id = item.parent_id; id !== postId; id = byId.get(id).parent_id) depth++;
+        return depth;
+      };
+      const movedDepths = new Map();
+      for (const id of repairs.keys()) {
+        const root = nodes.get(id);
+        if (!root || root.parentElement !== rootList) throw new Error('A comment to repair is no longer mounted at the post.');
+        for (const node of [root, ...root.querySelectorAll('.comment')]) {
+          movedDepths.set(node, Math.min(depthOf(byId.get(node.dataset.commentId)), 5));
+        }
+      }
+      // Render each unseen row off-DOM. Existing subtrees (including ones
+      // being moved beneath an unseen parent) must never be rendered again.
+      const emptyTree = new Map();
+      for (const item of accepted) nodes.set(item.id, renderComment(thread, item, emptyTree, depthOf(item)));
+      const affected = new Set([...accepted, ...repairs.values()].map((item) => item.parent_id));
+      const staged = [...affected].map((id) => {
+        const list = childrenOf(id);
+        const siblings = byParent.get(id).map((item) => ({
+          node: nodes.get(item.id), insert: !originals.has(item.id) || repairs.has(item.id),
+        }));
+        if (!list || siblings.some(({ node, insert }) => !node || (!insert && node.parentElement !== list))) {
+          throw new Error('A reply parent or sibling is no longer mounted.');
+        }
+        return { list, siblings };
       });
-      const byParent = makeCommentTree({ ...thread, comments: [...oldRows, ...accepted] });
-      const staged = plans.map(({ node, item, depth }) => ({ node, rendered: renderComment(thread, item, byParent, depth) }));
+      let active = document.activeElement;
+      const scrollPosition = window.scrollY;
       advanceOwnerGeneration(postId);
       expectedOwners = ownerGeneration(postId);
-      thread.comments = [...oldRows, ...accepted];
+      thread.comments = rows;
       expectedRows = thread.comments;
       thread.missing = missing;
       thread.comments_status = commentsStatus;
       if (snapshot?.threads) snapshot = { ...snapshot, threads: snapshot.threads.map((item) => item.id === postId ? thread : item) };
       updateDiscussionSummary(discussion, thread);
       updateThreadRowCommentCount(postId, thread);
-      for (const { node, rendered } of staged) node.append(rendered);
-      for (const parentId of new Set(accepted.map((item) => item.parent_id))) {
-        const parentChildren = mountedView.querySelector(`[data-comment-id="${CSS.escape(parentId)}"] > .children`);
-        const collapse = mountedView.querySelector(`[data-testid="collapse-${CSS.escape(parentId)}"]`);
+      for (const { list, siblings } of staged) {
+        let next = null;
+        for (const { node, insert } of siblings.reverse()) {
+          if (insert) list.insertBefore(node, next);
+          next = node;
+        }
+      }
+      for (const [id, item] of repairs) {
+        const node = nodes.get(id);
+        const peek = node.querySelector(':scope > .comment-card > .parent-peek');
+        if (peek) {
+          if (peek.contains(active)) active = node.querySelector(':scope > .comment-card [data-testid^="parent-"]') || node;
+          fillCommentParentPeek(peek, thread, item.parent_id);
+        }
+      }
+      for (const [node, depth] of movedDepths) {
+        if (!node.classList.contains(`depth-${depth}`)) {
+          for (let i = 0; i <= 5; i++) node.classList.remove(`depth-${i}`);
+          node.classList.add(`depth-${depth}`);
+        }
+      }
+      for (const parentId of affected) {
+        if (parentId === postId) continue;
+        const parentChildren = childrenOf(parentId);
+        const collapse = nodes.get(parentId)?.querySelector(':scope > .comment-card .comment-actions > [data-testid^="collapse-"]');
         if (!parentChildren || !collapse) continue;
         const count = parentChildren.children.length;
         collapse.disabled = count === 0;
@@ -2053,6 +2114,16 @@
         collapse.textContent = `${collapsed ? '+' : '−'} ${collapsed ? 'show' : 'hide'} ${count} ${count === 1 ? 'reply' : 'replies'}`;
         collapse.setAttribute('aria-expanded', String(!collapsed));
         parentChildren.hidden = collapsed;
+      }
+      if (repairs.size) {
+        if (discussion.contains(active)) {
+          let target = active;
+          for (let hidden = target.closest('.children[hidden]'); hidden; hidden = target.closest('.children[hidden]')) {
+            target = hidden.parentElement.querySelector(':scope > .comment-card .comment-actions > [data-testid^="collapse-"]') || hidden.parentElement;
+          }
+          if (document.activeElement !== target) target.focus({ preventScroll: true });
+        }
+        window.scrollTo(0, scrollPosition);
       }
       showReplyStatus(accepted.length ? `Loaded ${accepted.length} ${accepted.length === 1 ? 'reply' : 'replies'}.` : 'No new replies were returned.');
     } catch (error) {

@@ -34,6 +34,17 @@ fn response_parser_excludes_ads_preserves_links_and_nested_comments() {
 }
 
 #[test]
+fn classic_reply_retains_the_identity_of_its_bodyless_parent() {
+    let html = HTML.replace("<div class=\"md\">Parent</div>", "<div class=\"md\"></div>");
+    let page = reddit_html::parse(response("/r/soccer/comments/post/title/", &html)).unwrap();
+    let comments = &page.threads[0].comments;
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].id, "t1_reply");
+    assert_eq!(comments[0].parent_id, "t3_post");
+    assert_eq!(comments[0].source_parent_id.as_deref(), Some("t1_parent"));
+}
+
+#[test]
 fn listing_does_not_claim_comments_and_gzip_is_decoded() {
     let listing = reddit_html::parse(response("/r/soccer/top/?t=week", HTML)).unwrap();
     assert_eq!(listing.threads[0].comments.len(), 0);
@@ -75,6 +86,8 @@ fn comment_authors_and_club_flair_belong_to_their_own_comment() {
         r#"{"id":"t1_old","parent_id":"t3_post","body":"Saved before author metadata"}"#,
     ).unwrap();
     assert_eq!(legacy.author, None);
+    assert_eq!(legacy.source_parent_id, None);
+    assert!(serde_json::to_value(&legacy).unwrap().get("source_parent_id").is_none());
 }
 
 #[test]

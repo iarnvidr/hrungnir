@@ -579,6 +579,9 @@ impl DesktopStore {
                             return Err("merged discussion exceeds 10000 cached comments".into());
                         }
                         thread.comments = merged;
+                        // The fresh detail alone may not carry a parent's body.
+                        // Resolve only source-backed fallbacks against the union.
+                        thread.resolve_parent_fallbacks()?;
 
                         // A refreshed comment can resolve an ID previously recorded
                         // as missing; preserve other known missing identities.

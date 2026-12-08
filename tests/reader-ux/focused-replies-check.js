@@ -298,5 +298,98 @@ async (page) => {
   await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened saved post'));
   assert(await page.locator('[data-comment-id="t1_library_refresh"]').count() === 1, 'coalesced Library restore discarded the refreshed discussion');
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'refresh restored owners revoked by Keep forever');
-  return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero']};
+  // C was visible at the post only because detail omitted its bodyless parent P.
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_focus'];
+    const focus = { id:'t1_focus', parent_id:'t3_article', body:'Focus' };
+    const child = { id:'t1_child', parent_id:'t3_article', source_parent_id:'t1_p', body:'Cached child' };
+    const grand = { id:'t1_grand', parent_id:'t1_child', body:'Cached grandchild' };
+    const root = { id:'t1_root', parent_id:'t3_article', body:'Unmarked root' };
+    const parent = { id:'t1_p', parent_id:'t1_focus', body:'New parent text' };
+    const repaired = { id:'t1_child', parent_id:'t1_p', body:'Do not overwrite' };
+    search.comments = [focus, child, grand, root];
+    search.refreshedComments = [focus, { ...repaired, body:'Refreshed child' }, grand, root, parent];
+    search.commentPage = { thread: { id:'t3_article', missing:[], comments_status:'partial_proxy', comments:[
+      focus, repaired, grand, { ...root, parent_id:'t1_p' }, parent,
+    ] }, added:1 };
+  });
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
+  const loadAncestry = () => page.evaluate(() => document.querySelector('[data-testid="focused-replies-t1_focus"]').click());
+  const waitAncestry = (message) => page.waitForFunction(text => {
+    const button = document.querySelector('[data-testid="focused-replies-t1_focus"]');
+    return button && !button.hasAttribute('aria-disabled') && button.nextElementSibling?.textContent.includes(text);
+  }, message);
+  await loadAncestry();
+  await waitAncestry('changed an existing comment');
+  assert(await page.locator('.comment-list > [data-comment-id="t1_child"]').count() === 1 &&
+    await page.locator('.comment-list > [data-comment-id="t1_root"]').count() === 1 &&
+    await page.locator('[data-comment-id="t1_p"]').count() === 0, 'genuine conflict partially applied a valid repair');
+  // Retrying with added:1 also checks that the failed response did not put P
+  // in the reader cache or otherwise overwrite the cached source edges.
+
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.commentPage.thread.comments[3] = search.comments[3];
+    const child = document.querySelector('[data-comment-id="t1_child"]');
+    const grand = document.querySelector('[data-comment-id="t1_grand"]');
+    const root = document.querySelector('[data-comment-id="t1_root"]');
+    const parentButton = child.querySelector('[data-testid="parent-t1_child"]');
+    const heading = document.querySelector('#thread-view h1');
+    const slot = document.querySelector('.reader-media-slot');
+    child.querySelector('[data-testid="collapse-t1_child"]').click();
+    parentButton.click();
+    const peek = child.querySelector('.parent-peek');
+    child.focus({ preventScroll: true });
+    parentButton.focus({ preventScroll: true });
+    window.__ancestryBefore = { child, grand, root, parentButton, peek, heading, slot };
+  });
+  await loadAncestry();
+  await waitAncestry('Loaded 1 reply');
+  const repairedSelector = '[data-comment-id="t1_p"] > .children > [data-comment-id="t1_child"]';
+  assert(await page.locator(repairedSelector).count() === 1, 'cached child was not attached to its proven parent');
+  assert(await page.evaluate(() => {
+    const { child, grand, root, parentButton, peek, heading, slot } = window.__ancestryBefore;
+    const children = child.querySelector(':scope > .children');
+    const parent = child.parentElement.parentElement;
+    return parent.dataset.commentId === 't1_p' && child.isConnected &&
+      child.classList.contains('depth-2') && grand.classList.contains('depth-3') &&
+      child.querySelector(':scope > .comment-card .comment-body').textContent === 'Cached child' &&
+      children.firstElementChild === grand && children.hidden &&
+      parent.querySelector('[data-testid="collapse-t1_p"]').dataset.childCount === '1' &&
+      child.querySelector('.parent-peek') === peek && peek.textContent === 'New parent text' &&
+      child.classList.contains('anchor-target') && document.activeElement === parentButton &&
+      root.parentElement === document.querySelector('.comment-list') && heading.isConnected && slot.isConnected;
+  }), 'repair replaced nodes or lost depth, collapse state, focus, anchor, or parent preview');
+  await page.evaluate(() => { window.__ux.search.commentPage.added = 0; });
+  await loadAncestry();
+  await waitAncestry('No new replies');
+  assert(await page.locator('#discussion-comments .comment').count() === 5 &&
+    await page.locator(repairedSelector).count() === 1, 'repair replay duplicated or flattened a row');
+
+  // Native refresh returns a fresh child joined to the parent retained in SQLite.
+  await page.locator('.discussion-refresh').press('Enter');
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  assert(await page.locator(`${repairedSelector} > .comment-card .comment-body`).innerText() === 'Refreshed child', 'partial refresh flattened or dropped the child');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.comments = search.refreshedComments;
+    search.commentPage.thread.comments = search.comments;
+    window.__ux.posts.delete('t3_article');
+  });
+  await page.locator('.post-tab-open[aria-selected="true"]').evaluate(node => node.click());
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
+  await loadAncestry();
+  await waitAncestry('No new replies');
+  assert(await page.locator(`${repairedSelector} > .comment-card .comment-body`).innerText() === 'Refreshed child' &&
+    await page.locator('#discussion-comments .comment').count() === 5, 'reopen/replay failed to retain the repaired graph and refreshed text');
+  return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }
