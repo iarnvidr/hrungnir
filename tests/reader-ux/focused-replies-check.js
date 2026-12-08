@@ -1,0 +1,302 @@
+async (page) => {
+  const assert = (value, message) => { if (!value) throw new Error(message); };
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    window.__ux.mediaHints.t3_article = {kind:'video', count:1};
+    search.provideMedia = true;
+    search.holdMedia = true;
+    search.mediaFocusedCommentIds = []; // An older native snapshot must not revoke the live reply owner.
+    search.comments = [{id:'t1_parent', parent_id:'t3_article', body:'Existing parent'}, {id:'t1_child', parent_id:'t1_parent', body:'Existing child'}];
+  });
+  await page.evaluate(() => { window.__ux.search.holdCommunityFor = 'space'; });
+  await page.locator('#subreddit-input').fill('space');
+  await page.locator('#browse-submit').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCommunity === 'function');
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.calls.some(call => call.command === 'fetch_thread' && call.args.id === 't3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('[data-testid="focused-replies-t1_parent"]'));
+  await page.waitForFunction(() => typeof window.__ux.search.releaseMedia === 'function');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_other'];
+    search.commentPage = {thread:{id:'t3_article', missing:[], comments_status:'partial_proxy', comments:[...search.comments, {id:'t1_unrelated', parent_id:'t3_article', body:'Unrelated branch'}]}, added:1};
+  });
+  const before = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_comment_page').length);
+  await page.evaluate(() => document.querySelector('[data-testid="focused-replies-t1_parent"]').click());
+  await page.waitForFunction(count => window.__ux.calls.filter(call => call.command === 'fetch_comment_page').length === count + 1, before);
+  await page.waitForFunction(() => document.querySelector('[data-testid="focused-replies-status-t1_parent"]')?.textContent.includes('invalid comment branch'));
+  assert(await page.locator('[data-comment-id="t1_child"]').count() === 1, 'wrong-branch page mutated the discussion');
+  assert(await page.locator('[data-comment-id="t1_unrelated"]').count() === 0, 'unrelated comment was appended');
+  const wrongCall = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_comment_page').at(-1));
+  assert(wrongCall.args.post_id === 't3_article' && wrongCall.args.comment_id === 't1_parent', 'native action used the wrong post/comment scope');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.commentPage = {thread:{id:'t3_article', missing:[], comments_status:'partial_proxy', comments:[
+      {id:'t1_parent', parent_id:'t3_article', body:'Existing parent'},
+      {id:'t1_child', parent_id:'t1_parent', body:'Existing child'},
+      {id:'t1_nested', parent_id:'t1_child', body:'Nested new reply'},
+    ]}, added:1};
+  });
+  await page.evaluate(() => { window.__ux.search.holdCommentPage = true; });
+  await page.evaluate(() => document.querySelector('[data-testid="focused-replies-t1_parent"]').click());
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCommentPage === 'function');
+  await page.evaluate(() => window.__ux.search.releaseCommunity());
+  await page.waitForFunction(() => window.__ux.search.completedCommunities.includes('space'));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdCommentPage = false;
+    search.releaseCommentPage();
+    search.releaseCommentPage = null;
+  });
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_nested"]'));
+  assert(await page.locator('[data-comment-id="t1_nested"].depth-2').count() === 1, 'appended grandchild did not match its mounted depth');
+  const summary = await page.locator('#discussion-comments .comments-header').evaluate(node => node.textContent);
+  assert(summary.includes('3 downloaded'), `downloaded reply count was not updated: ${summary}`);
+  assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Load replies', 'reply action label changed');
+  assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
+  assert((await page.locator('[data-testid="collapse-t1_parent"]').innerText()).includes('hide 1 reply'), 'existing collapse state/count was not preserved');
+  assert(await page.locator('#thread-view h1').count() === 1 && await page.locator('[data-comment-id="t1_child"]').count() === 1, 'existing reader nodes were replaced');
+  // The held native download captured the original two rows before the reply commit.
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdMedia = false;
+    search.releaseMedia();
+  });
+  await page.waitForFunction(() => document.querySelector('.reader-media-slot video'));
+  await page.evaluate(() => {
+    window.__ux.search.commentPage.added = 0;
+    document.querySelector('[data-testid="focused-replies-t1_parent"]').click();
+  });
+  await page.waitForFunction(() => document.querySelector('[data-testid="focused-replies-status-t1_parent"]')?.textContent.includes('No new replies'));
+  assert(await page.locator('[data-comment-id="t1_nested"]').count() === 1, 'late media download rolled back the cached discussion');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    search.holdCommentPage = true;
+    search.commentPage = {thread:{id:'t3_article', missing:[], comments_status:'partial_proxy', comments:[
+      {id:'t1_parent', parent_id:'t3_article', body:'Existing parent'},
+      {id:'t1_child', parent_id:'t1_parent', body:'Existing child'},
+      {id:'t1_nested', parent_id:'t1_child', body:'Nested new reply'},
+      {id:'t1_stale', parent_id:'t1_child', body:'Previously unseen stale reply'},
+     ]}, added:1};
+  });
+  await page.locator('[data-testid="focused-replies-t1_parent"]').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCommentPage === 'function');
+  await page.locator('#tab-library').click();
+  await page.waitForFunction(() => !document.querySelector('#library-panel').hidden);
+  const opens = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.include_media === false).length);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.comments = search.commentPage.thread.comments.slice(0, 3);
+  });
+  await page.locator('.post-tab-open').first().click();
+  await page.waitForFunction(count => window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.include_media === false).length === count + 1, opens);
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden && document.querySelector('[data-comment-id="t1_nested"]'));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert(await page.locator('#thread-view .comment').count() === 3, 'post tab did not restore reader comments');
+  await page.locator('[data-testid="collapse-t1_parent"]').click();
+  await page.evaluate(() => {
+    window.__focusedBefore = document.querySelector('[data-comment-id="t1_parent"]');
+  });
+  const count = await page.locator('#thread-view .comment').count();
+  const completedBefore = await page.evaluate(() => window.__ux.search.completedCommentPages);
+  await page.evaluate(() => { const search = window.__ux.search; search.releaseCommentPage(); });
+  await page.waitForFunction(value => window.__ux.search.completedCommentPages === value + 1, completedBefore);
+  assert(await page.locator('#thread-view .comment').count() === count, 'stale reply completion mutated same reader after round trip');
+  assert(await page.evaluate(() => {
+    const parent = document.querySelector('[data-comment-id="t1_parent"]');
+    const nested = document.querySelector('[data-comment-id="t1_nested"]');
+    return parent === window.__focusedBefore && nested?.parentElement?.parentElement?.dataset.commentId === 't1_child' && parent.querySelector('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false';
+  }), 'reader DOM parentage, node identity, or collapsed state changed');
+  assert(await page.locator('#thread-view [data-comment-id="t1_stale"]').count() === 0, 'stale completion appended an unseen reply');
+  // Native persisted the reply, but the reopened reader snapshot predates that commit.
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdCommentPage = false;
+    search.commentPage.added = 0;
+    search.commentPage.thread.comments.push({id:'t1_sibling', parent_id:'t3_article', body:'Another previously persisted branch'});
+  });
+  await page.locator('[data-testid="focused-replies-t1_parent"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_stale"]'));
+  assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false', 'cached reply replay expanded the comment');
+  assert(await page.locator('.comment-list > [data-comment-id="t1_sibling"]').count() === 1, 'persisted sibling branch was not reconciled');
+  // The actual shared-link response omits owner IDs, rather than clearing them.
+  await page.evaluate(() => {
+    const thread = window.__ux.threads.find(thread => thread.id === 't3_article');
+    window.__ux.search.appLinks = [{kind:'post', id:thread.id, subreddit:thread.subreddit, url:thread.permalink, sort:'hot', top_period:'all', anchor:null}];
+    window.__ux.emit('hrungnir-app-links');
+  });
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.startsWith('Opened shared post'));
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 1, 'shared link erased an omitted owner list');
+  // Capture owners before saving; the late refresh may update discussion but
+  // must not reinstall the revoked action.
+  await page.evaluate(() => {
+    window.__ux.search.refreshHold = true;
+    document.querySelector('#save-post-forever').checked = true;
+  });
+  await page.locator('.discussion-refresh').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
+  await page.locator('#save-post-button').click();
+  await page.waitForFunction(() => document.querySelector('#save-post-status')?.textContent === 'Saved for offline reading.');
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'Keep forever did not remove the reply control');
+  await page.evaluate(() => window.__ux.search.releaseRefresh());
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'late refresh restored a revoked reply control');
+  // Same media identity, but the newer native owner list is empty. A held reply
+  // must not commit into this mounted discussion after the owner is revoked.
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    search.mediaFocusedCommentIds = [];
+    search.comments = [{id:'t1_parent', parent_id:'t3_article', body:'Existing parent'}];
+    search.provideMedia = true;
+    search.holdMedia = true;
+    search.holdCommentPage = true;
+    search.commentPage = { thread: { id:'t3_article', missing:[], comments_status:'partial_proxy', comments:[...search.comments, {id:'t1_late', parent_id:'t1_parent', body:'Late reply'}] }, added:1 };
+    window.__ux.mediaHints.t3_article = {kind:'video', count:1};
+  });
+  await page.locator('#tab-browse').click();
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => typeof window.__ux.search.releaseMedia === 'function');
+  await page.locator('[data-testid="focused-replies-t1_parent"]').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCommentPage === 'function');
+  await page.evaluate(() => {
+    window.__focusedBefore = document.querySelector('[data-comment-id="t1_parent"]');
+    window.__ux.search.releaseMedia();
+  });
+  await page.waitForFunction(() => document.querySelector('.reader-media-slot video'));
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'same-source media did not revoke the reply owner');
+  await page.evaluate(() => window.__ux.search.releaseCommentPage());
+  await page.waitForFunction(() => window.__ux.search.completedCommentPages === 1);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert(await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]') === window.__focusedBefore && !document.querySelector('[data-comment-id="t1_late"]')), 'revocation remounted the discussion or let the held reply append');
+  for (const refreshFirst of [false, true]) {
+    // Reselect a downloaded post while native refresh is held. The cached read
+    // returns the same old owners and must not supersede the refresh's explicit [].
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+    await page.evaluate(() => {
+      const search = window.__ux.search;
+      search.hits = [{ id:'t3_article', title:'Cached discussion', subreddit:'space', comment_id:'t1_parent' }];
+      search.focusedCommentIds = ['t1_parent'];
+    });
+    await page.locator('#cache-search-input').fill('cached discussion');
+    await page.locator('#search-scope').selectOption('cache');
+    await page.locator('#header-search-submit').click();
+    await page.waitForFunction(() => document.querySelector('#thread-list .cache-search-hit'));
+    await page.locator('#thread-list .cache-search-hit').click();
+    await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened cached post') && document.querySelector('[data-testid="focused-replies-t1_parent"]'));
+    await page.evaluate(() => {
+      const search = window.__ux.search;
+      search.focusedCommentIds = [];
+      search.refreshHold = true;
+    });
+    await page.locator('.discussion-refresh').press('Enter');
+    await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
+    await page.evaluate(refreshFirst => {
+      window.__ux.search.focusedCommentIds = ['t1_parent'];
+      window.__ux.search.holdCachedThread = refreshFirst;
+    }, refreshFirst);
+    await page.locator('.post-tab-open[aria-selected="true"]').evaluate(node => node.click());
+    const waitForRestore = () => page.waitForFunction(() => window.__ux.calls.filter(call => call.command === 'open_cached_thread').length === 2 && document.querySelector('#connection-status')?.textContent === 'Ready');
+    if (refreshFirst) await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
+    else await waitForRestore();
+    await page.evaluate(() => window.__ux.search.releaseRefresh());
+    await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+    if (refreshFirst) {
+      await page.evaluate(() => window.__ux.search.releaseCachedThread());
+      await waitForRestore();
+    }
+    assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'cached restore superseded the refresh owner list');
+    assert(await page.locator('[data-comment-id="t1_reply"]').count() === 1, 'cached restore reverted refreshed discussion');
+  }
+  // Ordinary restores go through fetch_thread, rather than open_cached_thread.
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    search.comments = [{ id:'t1_parent', parent_id:'t3_article', body:'Cached parent' }];
+  });
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = [];
+    search.refreshHold = true;
+  });
+  await page.locator('.discussion-refresh').press('Enter');
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.capturePostBeforeRelease = true;
+    search.focusedCommentIds = ['t1_parent'];
+    window.__ux.posts.delete('t3_article');
+  });
+  await page.locator('.post-tab-open[aria-selected="true"]').evaluate(node => node.click());
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.search.releaseRefresh());
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
+  assert(await page.locator('[data-comment-id="t1_reply"]').count() === 1, 'ordinary restore reverted refreshed discussion');
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'ordinary restore restored a stale reply owner');
+  // Freeze then unfreeze during refresh. Both Library clicks must share the
+  // old cached read without letting the stripped summary replace new replies.
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_parent'];
+    search.refreshedComments = [
+      { id:'t1_parent', parent_id:'t3_article', body:'Newest parent' },
+      { id:'t1_library_refresh', parent_id:'t1_parent', body:'Newest reply' },
+    ];
+    search.releaseRefresh = null;
+    document.querySelector('#save-post-forever').checked = true;
+  });
+  await page.locator('.discussion-refresh').press('Enter');
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
+  await page.locator('#save-post-button').press('Enter');
+  await page.waitForFunction(() => document.querySelector('#save-post-status')?.textContent === 'Saved for offline reading.');
+  await page.locator('#save-post-button').press('Enter');
+  await page.evaluate(() => { document.querySelector('#save-post-forever').checked = false; });
+  await page.locator('.reader-save-fields button.secondary').press('Enter');
+  await page.waitForFunction(() => window.__ux.calls.filter(call => call.command === 'save_library_post').length === 2 && document.querySelector('#save-post-status')?.textContent === 'Saved for offline reading.');
+  await page.locator('#tab-library').press('Enter');
+  await page.evaluate(() => { window.__ux.search.holdCachedThread = true; });
+  const libraryOpen = page.locator('[data-library-id="t3_article"] .library-item-actions button.secondary');
+  await libraryOpen.evaluate(node => node.click());
+  await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
+  await page.evaluate(() => {
+    window.__ux.tabBeforeLibraryRefresh = document.querySelector('.post-tab-open');
+    window.__ux.search.releaseRefresh();
+  });
+  // Even with Reader hidden, accepting the refresh rebuilds the post tabs.
+  await page.waitForFunction(() => window.__ux.tabBeforeLibraryRefresh && !window.__ux.tabBeforeLibraryRefresh.isConnected);
+  await libraryOpen.evaluate(node => {
+    window.__ux.tabBeforeSecondLibraryOpen = document.querySelector('.post-tab-open');
+    node.click();
+  });
+  await page.waitForFunction(() => window.__ux.tabBeforeSecondLibraryOpen && !window.__ux.tabBeforeSecondLibraryOpen.isConnected);
+  assert(await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'open_cached_thread').length === 1), 'Library opens did not coalesce');
+  await page.evaluate(() => window.__ux.search.releaseCachedThread());
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened saved post'));
+  assert(await page.locator('[data-comment-id="t1_library_refresh"]').count() === 1, 'coalesced Library restore discarded the refreshed discussion');
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'refresh restored owners revoked by Keep forever');
+  return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero']};
+}

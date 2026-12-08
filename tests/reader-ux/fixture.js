@@ -17,20 +17,21 @@
   const prefs = { tab: 'browse', theme: 'classified', lastSubreddit: 'popular', listings: { popular: threads.map(t => t.id) } };
   if (!localStorage.getItem('offline-reader.preferences.v1')) localStorage.setItem('offline-reader.preferences.v1', JSON.stringify(prefs));
   const hints = { t3_video: { kind: 'video', count: 1 } };
-  const snap = (rows = threads) => ({ threads: structuredClone(rows), diagnostics: {}, position: null, media_hints: hints, link_previews: {} });
+  const snap = (rows = threads) => ({ threads: structuredClone(rows), diagnostics: {}, position: null, media_hints: hints, link_previews: {}, focused_comment_ids: [...search.focusedCommentIds] });
   const wait = (map, id) => new Promise(resolve => map.set(id, resolve));
   const listeners = new Map();
   const updates = { available: null, failCheck: false, failInstall: false };
   const search = {
-    rows: threads, hits: [], error: false, comments: null,
+    rows: threads, hits: [], error: false, comments: null, searchPage: null, searchPageCalls: [], holdSearchPage: false, releaseSearchPage: null, completedSearchPages: 0,
     failCommunity: null, failAllRedirect: false, holdCommunityFor: null, completedCommunities: [],
     cacheError: false, holdCache: false, completedCacheQueries: [],
       enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, pageCalls: [], repeatCursor: false, pageThreads: [],
       refreshError: false, refreshNotLoaded: false, refreshHold: false, refreshedComments: null, refreshedMediaUrls: null, provideMedia: false,
+      focusedCommentIds: [], commentPage: null, holdCommentPage: false, releaseCommentPage: null, completedCommentPages: 0,
       streamCandidateCalls: [], streamPlayCalls: [], streamPlayRejectOnce: false,
   };
   const pagedThreads = threads.map(thread => ({ ...thread, subreddit: 'space' }));
-  window.__ux = { calls, completed, posts, articles, threads, popularThreads, updates, search,
+  window.__ux = { mediaHints: hints, calls, completed, posts, articles, threads, popularThreads, updates, search,
     emit: (name, payload) => listeners.get(name)?.({payload}),
     releasePost: id => posts.get(id)?.(), releaseArticle: id => articles.get(id)?.() };
   const nativeCanPlayType = HTMLMediaElement.prototype.canPlayType;
@@ -81,7 +82,14 @@
       if (command === 'search_reddit') {
         if (search.hold) await new Promise(resolve => { search.release = resolve; });
         if (search.error) throw new Error('Search source unavailable');
-        return snap(args.subreddit ? search.rows.filter(thread => thread.subreddit === args.subreddit) : search.rows);
+        const snapshot = snap(args.subreddit ? search.rows.filter(thread => thread.subreddit === args.subreddit) : search.rows);
+        return search.searchPage ? { ...snapshot, search_page: search.searchPage } : snapshot;
+      }
+      if (command === 'fetch_search_page') {
+        search.searchPageCalls.push({ ...args });
+        if (search.holdSearchPage) await new Promise(resolve => { search.releaseSearchPage = resolve; });
+        search.completedSearchPages++;
+        return { posts: structuredClone(search.pageRows || []), search_page: { cursor: null, exhausted: true } };
       }
       if (command === 'search_cache') {
         const rows = structuredClone(search.hits);
@@ -92,11 +100,19 @@
       }
       if (command === 'open_cached_thread') {
         const thread = { ...threads.find(thread => thread.id === args.id), comments_status: 'partial_proxy', comments: [{id: 't1_parent', parent_id: args.id, body: 'A cached comment match.'}] };
-        return {snapshot: snap([thread]), media: [], cache: {comments_hit: true, media_hit: true}};
+        const snapshot = snap([thread]);
+        if (search.holdCachedThread) await new Promise(resolve => { search.releaseCachedThread = resolve; });
+        return {snapshot, media: [], cache: {comments_hit: true, media_hit: true}};
       }
       if (command === 'library_state') return library;
       if (command === 'get_cache_settings') return { post_cache_hours: 48 };
-      if (command === 'take_app_links') return [];
+      if (command === 'take_app_links') return search.appLinks?.splice(0) || [];
+      if (command === 'open_link_post') {
+        const thread = { ...threads.find(thread => thread.permalink === args.url), comments_status: 'partial_proxy', comments: search.comments || [] };
+        const snapshot = snap([thread]);
+        delete snapshot.focused_comment_ids;
+        return { snapshot, media: [] };
+      }
       if (command === 'app_diagnostics') return { report: {} };
       if (command === 'fetch_link_previews') return Object.fromEntries(args.ids.map(id => [id, { kind: id === 't3_video' ? 'video' : 'article', domain: 'example.org', thumbnail: `${location.origin}/${'a'.repeat(64)}/${id}/thumb.png` }]));
       if (command === 'fetch_subreddit') {
@@ -132,13 +148,22 @@
         };
         throw new Error('Unknown fixture cursor');
       }
+      if (command === 'fetch_comment_page') {
+        if (search.holdCommentPage) await new Promise(resolve => { search.releaseCommentPage = resolve; });
+        search.completedCommentPages++;
+        return structuredClone(search.commentPage);
+      }
       if (command === 'fetch_thread') {
         if (args.include_media !== false) {
           if (!search.provideMedia) return new Promise(() => {}); // Simulate a stalled media download.
           const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [] };
-          return { snapshot: snap([thread]), media: [{ kind: 'video', name: 'Fixture clip', url: `https://asset.localhost/${'a'.repeat(64)}/${args.id}/clip.mp4` }], cache: { comments_hit: true, media_hit: true } };
+          const mediaSnapshot = snap([thread]);
+          if (search.mediaFocusedCommentIds) mediaSnapshot.focused_comment_ids = [...search.mediaFocusedCommentIds];
+          if (search.holdMedia) await new Promise(resolve => { search.releaseMedia = resolve; });
+          return { snapshot: mediaSnapshot, media: [{ kind: 'video', name: 'Fixture clip', url: `https://asset.localhost/${'a'.repeat(64)}/${args.id}/clip.mp4` }], cache: { comments_hit: true, media_hit: true } };
         }
         if (args.refresh) {
+          const focusedOwners = [...search.focusedCommentIds];
           if (search.refreshHold) await new Promise(resolve => { search.releaseRefresh = resolve; });
           if (search.refreshNotLoaded) {
             const thread = { ...threads.find(t => t.id === args.id), comments_status: 'not_loaded', comments: [], missing: [] };
@@ -149,19 +174,22 @@
             { id: 't1_parent', parent_id: args.id, body: 'Updated parent comment.' },
             { id: 't1_reply', parent_id: 't1_parent', body: 'A newly downloaded reply.' },
           ] };
-          return { snapshot: snap([thread]), media: [], cache: { comments_hit: false, media_hit: true } };
+          return { snapshot: { ...snap([thread]), focused_comment_ids: focusedOwners }, media: [], cache: { comments_hit: false, media_hit: true } };
         }
+        // Opt in to capturing the ordinary restore before its IPC completion.
+        const heldSnapshot = search.capturePostBeforeRelease ? snap([{ ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [] }]) : null;
         await wait(posts, args.id);
         completed.push(args.id);
         const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [{ id: 't1_parent', parent_id: args.id, body: 'A useful discussion, available before the video finishes.' }] };
-        return { snapshot: snap([thread]), media: [], cache: { comments_hit: false, media_hit: false } };
+        return { snapshot: heldSnapshot || snap([thread]), media: [], cache: { comments_hit: Boolean(heldSnapshot), media_hit: false } };
       }
       if (command === 'fetch_link_article') {
         await wait(articles, args.id);
         return { title: 'The next space mission', body: Array.from({length: 16}, (_, i) => `Paragraph ${i + 1}. A synthetic article used to check stable expansion, readable line length and shared article rendering. This content belongs in both the listing and the opened post.`).join('\n\n'), url: 'https://example.org/story', cached: false };
       }
       if (command === 'save_library_post') {
-        const thread = threads.find(t => t.id === args.id);
+        if (args.keep_forever) search.focusedCommentIds = [];
+        const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: [], missing: [] };
         library = { ...library, items: [{ id: args.id, kind: 'post', collection: args.collection, keep_forever: args.keep_forever, thread, media: [] }] };
         return library;
       }
