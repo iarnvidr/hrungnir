@@ -247,6 +247,13 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
     }
     let entries = validate(&m)?;
     validate_media(root, &m)?;
+    // Older schema-1 importers reject unknown comment fields. Keep the display
+    // parent and omit source ancestry only from this archive's thread copies.
+    for thread in &mut m.threads {
+        for comment in &mut thread.comments {
+            comment.source_parent_id = None;
+        }
+    }
     let manifest = serde_json::to_vec(&m)?;
     if manifest.len() as u64 > MAX_FILE {
         return Err("library manifest too large".into());

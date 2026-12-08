@@ -1,6 +1,6 @@
-use reddit_offline::{library_bundle, Cache, Thread};
+use reddit_offline::{library_bundle, Cache, Comment, Thread};
 use std::{fs, io::Write, path::PathBuf};
-use zip::{write::SimpleFileOptions, ZipWriter};
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
@@ -66,6 +66,47 @@ fn saved_library_roundtrip_preserves_metadata_media_and_source() {
         b"existing modified content"
     );
 }
+#[test]
+fn schema_one_export_omits_source_parent_id_only_from_archive() {
+    let temp = Temp::new();
+    let cache_path = temp.0.join("cache.sqlite");
+    let mut cache = Cache::open(&cache_path).unwrap();
+    let mut t = fixture();
+    let fallback_index = t.comments.len();
+    t.comments.push(Comment {
+        id: "t1_fallback".into(),
+        parent_id: t.id.clone(),
+        source_parent_id: Some("t1_uncached".into()),
+        body: "A reply whose source parent is not cached.".into(),
+        author: Some("example".into()),
+        author_flair: Some("Example flair".into()),
+    });
+    cache.import(&t, 1024 * 1024).unwrap();
+    cache.save_item(&t.id, "post", "Library", true).unwrap();
+    drop(cache);
+
+    let archive_path = temp.0.join("library.zip");
+    library_bundle::export(&temp.0, &archive_path).unwrap();
+    let mut zip = ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(manifest["schema"], serde_json::json!(1));
+
+    // Compare the raw JSON so a missing field is distinguished from null.
+    let mut expected = serde_json::to_value(&t).unwrap();
+    assert_eq!(
+        expected["comments"][fallback_index]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_parent_id"),
+        Some(serde_json::json!("t1_uncached"))
+    );
+    assert_eq!(manifest["threads"], serde_json::json!([expected]));
+
+    let cached = Cache::open(&cache_path).unwrap().read(&t.id).unwrap();
+    assert_eq!(cached.as_ref(), Some(&t));
+}
+
 fn bad_archive(entries: &[(&str, &[u8])]) {
     let temp = Temp::new();
     let archive = temp.0.join("bad.zip");

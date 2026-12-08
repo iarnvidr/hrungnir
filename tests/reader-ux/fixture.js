@@ -23,7 +23,7 @@
   const updates = { available: null, failCheck: false, failInstall: false };
   const search = {
     rows: threads, hits: [], error: false, comments: null, searchPage: null, searchPageCalls: [], holdSearchPage: false, releaseSearchPage: null, completedSearchPages: 0, searchPageExpired: false,
-    failCommunity: null, failAllRedirect: false, holdCommunityFor: null, completedCommunities: [],
+    failCommunity: null, failAllRedirect: false, holdCommunityFor: null, completedCommunities: [], exhaustedSpaceListing: false,
     cacheError: false, holdCache: false, completedCacheQueries: [],
       enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, pageCalls: [], repeatCursor: false, pageThreads: [],
       refreshError: false, refreshNotLoaded: false, refreshHold: false, refreshedComments: null, refreshedMediaUrls: null, provideMedia: false,
@@ -124,6 +124,9 @@
         });
         search.completedCommunities.push(args.subreddit);
         if (args.subreddit === 'popular') return snap(popularThreads);
+        if (args.subreddit === 'space' && search.exhaustedSpaceListing) {
+          return { ...snap(threads.filter(thread => thread.subreddit === 'space')), listing_page: { cursor: null, exhausted: true } };
+        }
         if (search.enablePaging) {
           search.pageThreads = pagedThreads.map(thread => ({ ...thread, subreddit: args.subreddit }));
           const cursor = search.freshCursorNext ? 'fresh-page-1' : 'page-1';

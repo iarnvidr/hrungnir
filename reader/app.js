@@ -70,6 +70,7 @@
   let pendingId = null;
   let operationSequence = 0;
   let subredditRequestSequence = 0;
+  let pendingCommunityTransition = null;
   let cacheSearchSequence = 0;
   let cacheSearchTimer = 0;
   let cacheSettingsSequence = 0;
@@ -1280,6 +1281,13 @@
     return /(?:listing )?cursor expired|expired listing cursor/i.test(String(message || ''));
   }
 
+  function searchPaginationBlocked(search) {
+    const community = pendingCommunityTransition;
+    // The form stays disabled until IPC settles, even if navigation supersedes it.
+    return Boolean(searchPageFlight || activeRedditSearchOperation || (community &&
+      community.transition === operationSequence && community.viewAtStart === scrollView && community.outgoingSearch === search));
+  }
+
   function updateListingPagination() {
     const search = redditSearch;
     const searchPage = search && !search.cached ? search.search_page : null;
@@ -1297,7 +1305,7 @@
     if (search && !search.cached) {
       const loading = Boolean(searchPageFlight);
       ui.listingLoadMore.hidden = !canSearchContinue && !searchRestartable;
-      ui.listingLoadMore.setAttribute('aria-disabled', String(ui.browse.disabled || loading || Boolean(activeRedditSearchOperation) || (!canSearchContinue && !searchRestartable)));
+      ui.listingLoadMore.setAttribute('aria-disabled', String(searchPaginationBlocked(search) || (!canSearchContinue && !searchRestartable)));
       ui.listingLoadMore.textContent = loading ? 'Loading more posts…' : searchRestartable ? 'Restart search' : search.searchPageError ? 'Retry loading more posts' : 'Load more posts';
       ui.listingPaginationStatus.classList.toggle('error', Boolean(search.searchPageError));
       ui.listingPaginationStatus.textContent = activeRedditSearchOperation?.restartVisit === searchVisitGeneration ? 'Restarting search…' : search.restartError || (search.searchPageError
@@ -3231,6 +3239,7 @@
     resetCacheSearchPopover();
     const transition = ++operationSequence;
     const request = ++subredditRequestSequence;
+    pendingCommunityTransition = { transition, viewAtStart, outgoingSearch: redditSearch };
     const startedAt = performance.now();
     ui.list.setAttribute('aria-busy', 'true');
     if (bulkMediaRun) bulkMediaRun.cancelled = true;
@@ -3320,6 +3329,7 @@
     } finally {
       stopOperationProgress(transition);
       if (request === subredditRequestSequence) {
+        pendingCommunityTransition = null;
         ui.browse.disabled = false;
         ui.browseRefresh.disabled = false;
         ui.input.disabled = false;
@@ -3473,10 +3483,8 @@
   }
 
   async function loadMoreSearchResults() {
-    // The outgoing search remains visible until a community fetch commits.
-    if (ui.browse.disabled || activeRedditSearchOperation || !invoke || ui.browsePanel.hidden) return;
     const search = redditSearch;
-    if (!search || search.cached || searchPageFlight) return;
+    if (!search || search.cached || !invoke || ui.browsePanel.hidden || searchPaginationBlocked(search)) return;
     if (search.searchPageError === 'Search cursor expired; start the search again') {
       search.restartError = '';
       void searchReddit(search.query, search.sort, search.period, search.smart, { ...search, restartVisit: searchVisitGeneration });

@@ -117,7 +117,10 @@ async (page) => {
 
   // An outgoing native search stays visible until the community fetch succeeds.
   await page.evaluate(() => {
-    window.__ux.search.searchPage = {cursor:'abcdef0123456789abcdef0123456789', exhausted:false};
+    const search = window.__ux.search;
+    search.searchPage = {cursor:'abcdef0123456789abcdef0123456789', exhausted:false};
+    search.pageRows = search.pageRows.filter(row => row.id !== 'invalid');
+    search.exhaustedSpaceListing = true;
   });
   await page.locator('#cache-search-input').fill('outgoing native search');
   await page.locator('#search-scope').selectOption('all');
@@ -126,8 +129,9 @@ async (page) => {
   await page.waitForFunction(text => document.querySelector('#current-subreddit').textContent === text
     && !document.querySelector('#header-search-submit').disabled, searchHeading);
   const pagination = page.locator('#listing-load-more');
+  const listingStatus = page.locator('#listing-pagination-status');
   const outgoingCount = await page.locator('.thread-item').count();
-  const browseWithOutgoingPagination = async (label, fail) => {
+  const browseWithOutgoingPagination = async (label, { fail = false, supersede } = {}) => {
     assert(await pagination.isVisible() && await pagination.innerText() === label && await pagination.getAttribute('aria-disabled') === 'false',
       `${label} was not usable before fetching the community`);
     await page.evaluate(() => {
@@ -150,6 +154,10 @@ async (page) => {
       return calls.slice(before).some(call => ['search_reddit', 'fetch_search_page'].includes(call.command));
     });
     assert(!requestedSearch, `${label} issued search IPC during the community fetch`);
+    if (supersede) {
+      await supersede();
+      assert(await page.locator('#browse-submit').isDisabled(), 'community settled before testing superseding pagination');
+    }
     await page.evaluate(fail => {
       const search = window.__ux.search;
       search.holdCommunityFor = null;
@@ -165,16 +173,65 @@ async (page) => {
       assert(await pagination.evaluate(button => document.activeElement === button), 'failed community fetch moved focus from pagination');
     }
   };
-  await browseWithOutgoingPagination('Load more posts', true);
-  // Expire a valid continuation through native IPC so Restart is genuinely actionable.
-  await page.evaluate(() => { window.__ux.search.searchPageExpired = true; });
-  await pagination.click();
-  await page.waitForFunction(() => document.querySelector('#listing-load-more').textContent === 'Restart search');
-  await browseWithOutgoingPagination('Restart search', true);
-  await browseWithOutgoingPagination('Restart search', false);
-  assert(await heading.innerText() === 'Posts in r/space' && await page.locator('.thread-item').count() === 28,
-    'held community fetch did not replace the search after success');
-  assert(!(await pagination.isVisible()), 'successful community fetch left stale search pagination visible');
+  const expireSearchPage = async () => {
+    // Expire a valid continuation through native IPC so Restart is actionable.
+    await page.evaluate(() => { window.__ux.search.searchPageExpired = true; });
+    await pagination.click();
+    await page.waitForFunction(() => document.querySelector('#listing-load-more').textContent === 'Restart search');
+  };
+  await browseWithOutgoingPagination('Load more posts', { fail: true });
+  await expireSearchPage();
+  await browseWithOutgoingPagination('Restart search', { fail: true });
+
+  await browseWithOutgoingPagination('Restart search', { supersede: async () => {
+    await page.evaluate(() => {
+      window.__ux.posts.delete('t3_article');
+      window.__ux.search.searchPageExpired = false;
+    });
+    await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+    await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden && window.__ux.posts.has('t3_article'));
+    await page.evaluate(() => window.__ux.releasePost('t3_article'));
+    await page.waitForFunction(() => document.querySelector('#connection-status').textContent === 'Ready');
+    await page.locator('#tab-browse').click();
+    assert(await heading.innerText() === searchHeading && await pagination.getAttribute('aria-disabled') === 'false',
+      'returning from a result did not re-enable Restart while the community was held');
+    await pagination.click();
+    await page.waitForFunction(() => document.querySelector('#listing-load-more').textContent === 'Load more posts' && !document.querySelector('#header-search-submit').disabled);
+  } });
+  assert(await heading.innerText() === searchHeading && await page.locator('.thread-item').count() === outgoingCount
+    && await pagination.getAttribute('aria-disabled') === 'false' && await pagination.innerText() === 'Load more posts',
+    'late community success displaced the restarted search after returning from a result');
+
+  const winnerQuery = 'newer native search';
+  const winnerHeading = `Reddit results for “${winnerQuery}”`;
+  const submitWinner = async () => {
+    await page.locator('#cache-search-input').fill(winnerQuery);
+    await page.locator('#header-search-submit').click();
+    await page.waitForFunction(text => document.querySelector('#current-subreddit').textContent === text
+      && !document.querySelector('#header-search-submit').disabled, winnerHeading);
+  };
+  await browseWithOutgoingPagination('Load more posts', { supersede: async () => {
+    await submitWinner();
+    assert(await pagination.getAttribute('aria-disabled') === 'false', 'newer search could not page while the community was held');
+    await pagination.click();
+    await page.waitForFunction(() => document.querySelector('#listing-pagination-status').textContent === 'End of search results.');
+    assert(await page.evaluate(query => window.__ux.search.searchPageCalls.at(-1)?.query === query, winnerQuery),
+      'pagination did not request the winning search');
+  } });
+  assert(await heading.innerText() === winnerHeading && await page.locator('.thread-item').count() === outgoingCount + 1
+    && await page.locator('[data-thread-id="t3_discussion"]').isVisible() && await listingStatus.innerText() === 'End of search results.',
+    'late community success displaced the newer search or its appended page');
+
+  await submitWinner();
+  await expireSearchPage();
+  await browseWithOutgoingPagination('Restart search');
+  assert(await heading.innerText() === 'Posts in r/space' && await page.locator('.thread-item').count() === 14
+    && await page.locator('.thread-item .thread-subreddit:not([href="https://www.reddit.com/r/space/"])').count() === 0,
+    'held community success did not replace the search with r/space posts');
+  assert(await listingStatus.isVisible() && await listingStatus.innerText() === 'End of this listing · 14 posts loaded.',
+    'successful community fetch did not announce the exhausted listing');
+  assert(!(await pagination.isVisible()) && await pagination.innerText() !== 'Restart search',
+    'successful community fetch left stale search pagination');
   return {passed:[
     'native search paging preserves query/spec and cursor',
     'unseen results append and overlapping IDs deduplicate',
@@ -182,6 +239,7 @@ async (page) => {
     'replacement search excludes old paging and restarts the original spec',
     'malformed continuations leave results unchanged',
     'offline results do not request native paging',
-    'pending community fetch blocks outgoing pagination and restart; failure restores pagination and success opens the community',
+    'owning community fetch blocks outgoing pagination and restart; failure restores pagination and success opens an exhausted community listing',
+    'opening a result and returning or submitting a newer search restores paging before the superseded community settles',
   ]};
 }
