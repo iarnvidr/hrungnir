@@ -155,17 +155,24 @@ async (page) => {
   await finishArticle();
   assert(await body.count() === 0 && await fetchArticle.isVisible(), 'late old-source article replaced the new source’s cache miss');
 
-  // An unchanged URL can also stop qualifying for the article slot.
+  // An unchanged URL can become ineligible from a hint alone, before any media is downloaded.
   await fetchArticle.click();
   await page.waitForFunction(() => window.__ux.articles.has('t3_article'));
+  const loadImage = page.locator('.reader-media-slot').getByRole('button', {name: 'Load image', exact: true});
   await page.evaluate(() => {
     window.__ux.mediaHints.t3_article = { kind: 'image', count: 1 };
-    window.__ux.search.refreshedMedia = [{ kind: 'image', name: 'Previous image' }];
+    window.__ux.search.refreshedMedia = [];
   });
   await refreshDiscussion();
+  assert(await page.locator('.reader-article-slot').count() === 0 && await loadImage.isVisible() && await loadImage.isEnabled(),
+    'hint-only refresh did not replace the article slot with a Load image control');
   await finishArticle();
   assert(await page.locator('.reader-article-slot').count() === 0 && (await articleCalls()).length === beforeRefresh + 3,
     'ineligible refresh kept the article slot or fetched another article');
+  await page.evaluate(() => { window.__ux.search.refreshedMedia = [{ kind: 'image', name: 'Previous image' }]; });
+  await refreshDiscussion();
+  assert(await page.locator('.reader-media-slot .media-section').isVisible() && await loadImage.count() === 0,
+    'downloaded media did not replace the pending Load image control');
   await page.evaluate(() => { delete window.__ux.mediaHints.t3_article; });
   await refreshDiscussion();
   assert(await page.locator('.reader-article-slot').count() === 0 && (await articleCalls()).length === beforeRefresh + 3,
@@ -190,6 +197,7 @@ async (page) => {
     'Downloaded local error and disk hit',
     'same-source refresh does not retry misses or errors',
     'source refresh fences a pending article and keeps the visit mode',
+    'hint-only refresh drops the article and offers Load image',
     'refresh removes and restores the article slot as eligibility changes',
   ]};
 }

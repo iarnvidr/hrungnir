@@ -2820,6 +2820,9 @@
       const scrollPosition = window.scrollY;
       currentSection.replaceWith(renderDiscussion(thread));
       reconcileArticleSlot(thread);
+      // Adopt new media hints/assets without interrupting an already mounted player.
+      const mediaContent = ui.view.querySelector('.reader-media-slot')?.firstElementChild;
+      if (!mediaContent || mediaContent.classList.contains('reader-media-pending')) refreshReaderMedia(id);
       if (focusedComment) {
         const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
         if (target) target.focus({ preventScroll: true });
