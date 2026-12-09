@@ -10,7 +10,7 @@ async (page) => {
     .map(row => row.dataset.libraryId).join(' '));
   let callStart = 0;
   const libraryCalls = () => page.evaluate(start => window.__ux.calls.slice(start)
-    .map(call => call.command).filter(command => ['import_library_bundle', 'library_state'].includes(command)).join(' '), callStart);
+    .map(call => call.command).filter(command => ['import_library_bundle', 'library_state', 'remove_library_item'].includes(command)).join(' '), callStart);
   const startImport = async (mode, id, failRead, holdRead = false) => {
     callStart = await page.evaluate(options => {
       Object.assign(window.__ux.libraryImport, options);
@@ -99,8 +99,35 @@ async (page) => {
     await shownItems() === 't3_video' && await libraryCalls() === 'import_library_bundle library_state library_state',
     'newer read success lost the restore confirmation or was overwritten by the stale failure');
 
+  // Restore the currently visible item so it can be removed while the
+  // fallback holds a snapshot that still contains it.
+  await startImport('committed', 't3_video', false, true);
+  await waitForHeldRead();
+  assert(await libraryStatus.innerText() === 'Library bundle imported. Refreshing the library view…',
+    'pending fallback did not confirm the restore');
+  await page.locator('#library-items [data-library-id="t3_video"]').getByRole('button', { name: 'Remove', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#library-count').textContent === '0 of 0 saved items');
+  const statusAfterRemoval = await libraryStatus.innerText();
+  await finishFallback();
+  const removalCalls = 'import_library_bundle library_state remove_library_item';
+  assert(await shownItems() === '' && await libraryCalls() === removalCalls,
+    'the stale fallback resurrected the removed item or triggered extra IPC');
+  assert(statusAfterRemoval === 'Library bundle imported. Saved item removed; cached post text and media are no longer protected by the library.' &&
+    await libraryStatus.innerText() === statusAfterRemoval,
+    'the removal or stale reply lost the committed restore confirmation or removal status');
+
+  await reopenLibrary();
+  assert(await shownItems() === '' && await libraryStatus.innerText() === statusAfterRemoval && await libraryCalls() === removalCalls,
+    'reopening Library refreshed an already repaired view');
+  await page.keyboard.press('Control+,'); // Settings explicitly refreshes the Library view.
+  await waitForStatus('0 saved items.');
+  await page.locator('#settings-close').click();
+  assert(await shownItems() === '' && await libraryCalls() === `${removalCalls} library_state`,
+    'the next explicit refresh did not run normally with the restore refresh cleared');
+
   return { passed: [
     'normal view', 'cancel', 'core error', 'committed refresh recovery', 'committed refresh failure', 'reopen repair',
     'newer refresh failure after commit', 'reopen repair after overlap', 'newer refresh success after commit',
+    'removal supersedes stale restore fallback', 'post-mutation refresh cleared',
   ] };
 }

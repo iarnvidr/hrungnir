@@ -3,6 +3,7 @@
 
   const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
   const PREFERENCES_KEY = 'offline-reader.preferences.v1';
+  const LIBRARY_LOADING = 'Loading saved library…';
   const LIBRARY_RESTORE_REFRESHING = 'Library bundle imported. Refreshing the library view…';
   const $ = (selector) => document.querySelector(selector);
   const ui = {
@@ -59,7 +60,7 @@
   let libraryItemOpenSequence = 0;
   let libraryLoaded = false;
   let libraryLoadSequence = 0;
-  // A committed restore stays confirmed until a sequenced refresh succeeds.
+  // A committed restore stays confirmed until a fresh Library view is installed.
   let libraryRestoreRefresh = null; // 'pending' until a failure has been reported, then 'failed'
   let librarySearchSequence = 0;
   let librarySearchTimer = 0;
@@ -887,12 +888,27 @@
     if (ui.librarySearch.value.trim()) scheduleLibrarySearch(0);
   }
 
+  function libraryItemCountStatus() {
+    return `${libraryState.items.length} saved ${libraryState.items.length === 1 ? 'item' : 'items'}.`;
+  }
+
   function acceptLibraryRefresh(state) {
     const confirmRestore = libraryRestoreRefresh === 'pending';
     acceptLibraryState(state);
     libraryRestoreRefresh = null;
-    ui.libraryStatus.textContent = confirmRestore ? 'Library bundle imported.'
-      : `${libraryState.items.length} saved ${libraryState.items.length === 1 ? 'item' : 'items'}.`;
+    ui.libraryStatus.textContent = confirmRestore ? 'Library bundle imported.' : libraryItemCountStatus();
+  }
+
+  function acceptLibraryMutation(state, success = '') {
+    acceptLibraryState(state);
+    // The full mutation view supersedes outstanding reads, including a restore fallback.
+    ++libraryLoadSequence;
+    if (libraryRestoreRefresh) {
+      libraryRestoreRefresh = null;
+      ui.libraryStatus.textContent = success ? `Library bundle imported. ${success}` : 'Library bundle imported.';
+    } else if (success || ui.libraryStatus.textContent === LIBRARY_LOADING) {
+      ui.libraryStatus.textContent = success || libraryItemCountStatus();
+    }
   }
 
   function reportLibraryRefreshError(error) {
@@ -907,7 +923,7 @@
 
   async function loadLibraryState({ quiet = false } = {}) {
     const request = ++libraryLoadSequence;
-    if (!quiet) ui.libraryStatus.textContent = libraryRestoreRefresh ? LIBRARY_RESTORE_REFRESHING : 'Loading saved library…';
+    if (!quiet) ui.libraryStatus.textContent = libraryRestoreRefresh ? LIBRARY_RESTORE_REFRESHING : LIBRARY_LOADING;
     try {
       const state = await invoke('library_state');
       if (request !== libraryLoadSequence) return;
@@ -1081,8 +1097,7 @@
     try {
       const state = await invoke(command, args);
       if (command === 'save_library_post' && args.keep_forever) setFocusedOwners(args.id, [], true);
-      acceptLibraryState(state);
-      ui.libraryStatus.textContent = success;
+      acceptLibraryMutation(state, success);
       return state;
     } catch (error) {
       ui.libraryStatus.textContent = `Library action failed. ${explainError(error)}`;
@@ -1160,7 +1175,7 @@
       const state = await invoke('put_subreddit_group', { group });
       groupSaved = true;
       groupEditDirty = false;
-      acceptLibraryState(state);
+      acceptLibraryMutation(state);
       await refreshCacheMembership();
       ui.groupStatus.textContent = 'Group saved.';
     } catch (error) {
@@ -1181,7 +1196,7 @@
       const state = await invoke('delete_subreddit_group', { id: group.id });
       groupDeleted = true;
       groupEditDirty = false;
-      acceptLibraryState(state);
+      acceptLibraryMutation(state);
       await refreshCacheMembership();
       ui.groupSelect.value = '';
       renderGroupEditor();
@@ -1230,7 +1245,7 @@
     ui.saveLinkButton.disabled = true;
     try {
       const state = await invoke('save_linked_content', { url, kind, collection, keep_forever: keepForever });
-      acceptLibraryState(state);
+      acceptLibraryMutation(state);
       status.textContent = 'Linked content saved locally.';
     } catch (error) { status.textContent = `Could not save linked content. ${explainError(error)}`; }
     finally { libraryBusy = false; ui.saveLinkButton.disabled = false; }
