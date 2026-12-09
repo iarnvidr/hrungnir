@@ -3,6 +3,7 @@
 
   const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
   const PREFERENCES_KEY = 'offline-reader.preferences.v1';
+  const LIBRARY_RESTORE_REFRESHING = 'Library bundle imported. Refreshing the library view…';
   const $ = (selector) => document.querySelector(selector);
   const ui = {
     connection: $('#connection-status'), dot: $('.status-dot'), form: $('#browse-form'), input: $('#subreddit-input'),
@@ -58,6 +59,8 @@
   let libraryItemOpenSequence = 0;
   let libraryLoaded = false;
   let libraryLoadSequence = 0;
+  // A committed restore stays confirmed until a sequenced refresh succeeds.
+  let libraryRestoreRefresh = null; // 'pending' until a failure has been reported, then 'failed'
   let librarySearchSequence = 0;
   let librarySearchTimer = 0;
   let librarySearchHits = [];
@@ -884,16 +887,33 @@
     if (ui.librarySearch.value.trim()) scheduleLibrarySearch(0);
   }
 
+  function acceptLibraryRefresh(state) {
+    const confirmRestore = libraryRestoreRefresh === 'pending';
+    acceptLibraryState(state);
+    libraryRestoreRefresh = null;
+    ui.libraryStatus.textContent = confirmRestore ? 'Library bundle imported.'
+      : `${libraryState.items.length} saved ${libraryState.items.length === 1 ? 'item' : 'items'}.`;
+  }
+
+  function reportLibraryRefreshError(error) {
+    if (libraryRestoreRefresh) {
+      libraryRestoreRefresh = 'failed';
+      libraryLoaded = false;
+      ui.libraryStatus.textContent = `Library bundle imported, but the library view could not be refreshed. ${explainError(error)} Reopen the Library to try again.`;
+    } else {
+      ui.libraryStatus.textContent = `Could not load the saved library. ${explainError(error)}`;
+    }
+  }
+
   async function loadLibraryState({ quiet = false } = {}) {
     const request = ++libraryLoadSequence;
-    if (!quiet) ui.libraryStatus.textContent = 'Loading saved library…';
+    if (!quiet) ui.libraryStatus.textContent = libraryRestoreRefresh ? LIBRARY_RESTORE_REFRESHING : 'Loading saved library…';
     try {
       const state = await invoke('library_state');
       if (request !== libraryLoadSequence) return;
-      acceptLibraryState(state);
-      ui.libraryStatus.textContent = `${libraryState.items.length} saved ${libraryState.items.length === 1 ? 'item' : 'items'}.`;
+      acceptLibraryRefresh(state);
     } catch (error) {
-      if (request === libraryLoadSequence) ui.libraryStatus.textContent = `Could not load the saved library. ${explainError(error)}`;
+      if (request === libraryLoadSequence) reportLibraryRefreshError(error);
     }
   }
 
@@ -1257,21 +1277,21 @@
         return;
       }
       // Any non-cancelled reply confirms the restore. Supersede older view loads.
+      libraryRestoreRefresh = 'pending';
       refreshRequest = ++libraryLoadSequence;
       let state = result;
       if (typeof result?.committed_refresh_error === 'string') {
         libraryLoaded = false;
+        ui.libraryStatus.textContent = LIBRARY_RESTORE_REFRESHING;
         state = await invoke('library_state');
       }
       if (refreshRequest !== libraryLoadSequence) return;
-      acceptLibraryState(state);
-      ui.libraryStatus.textContent = 'Library bundle imported.';
+      acceptLibraryRefresh(state);
     } catch (error) {
       if (refreshRequest === undefined) {
         ui.libraryStatus.textContent = `Could not import the library. ${explainError(error)}`;
       } else if (refreshRequest === libraryLoadSequence) {
-        libraryLoaded = false;
-        ui.libraryStatus.textContent = `Library bundle imported, but the library view could not be refreshed. ${explainError(error)} Reopen the Library to try again.`;
+        reportLibraryRefreshError(error);
       }
     } finally { ui.libraryImport.disabled = false; }
   }

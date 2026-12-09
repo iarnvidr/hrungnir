@@ -150,6 +150,12 @@ fn regular_size_if_present(path: &Path) -> Result<Option<u64>> {
 fn regular(path: &Path) -> Result<u64> {
     regular_size_if_present(path)?.ok_or_else(|| media_error(path, "required file is missing"))
 }
+fn require_nonempty_media(path: &Path, size: u64) -> Result<()> {
+    if size == 0 {
+        return Err(media_error(path, "empty file"));
+    }
+    Ok(())
+}
 fn read_complete(path: &Path, size: u64) -> Result<(Vec<u8>, Complete)> {
     let mut bytes = Vec::new();
     File::open(path)
@@ -401,9 +407,7 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
             // that playback can skip.
             let path = root.join(format!("media/{id}/{name}"));
             let size = regular(&path)?;
-            if size == 0 {
-                return Err(media_error(&path, "empty file"));
-            }
+            require_nonempty_media(&path, size)?;
             media.push((id, name, size));
         }
     }
@@ -628,6 +632,10 @@ pub fn import(root: &Path, input: &Path) -> Result<Value> {
             &mut file.by_ref().take(MAX_FILE + 1),
             &mut File::create_new(path)?,
         )?;
+        // After the manifest match, every other entry is declared media.
+        if name != "manifest.json" {
+            require_nonempty_media(Path::new(name), count)?;
+        }
         actual_total += count;
         if count != expected || count > MAX_FILE || actual_total > MAX_TOTAL {
             return Err("invalid expanded library size".into());

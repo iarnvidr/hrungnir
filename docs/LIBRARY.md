@@ -22,10 +22,14 @@ The Library has collections, type filters and ranked full-text search over saved
 
 ## Import and export
 
-**Library → Export library…** (CLI: `library export`) writes a portable ZIP containing saved post/comment text, linked-article text, collection/forever metadata, subreddit groups and completed saved media. It excludes raw databases, CA keys, browser data, logs, UI preferences and watch-progress history. It is a library backup rather than a full application backup. Choose a new filename; existing files and managed application paths are never overwritten.
-Export fails if an existing media completion declaration (`complete.json`) is invalid, unreadable or lists a missing media file. Exporting text-only entries does not require downloading media.
+Before running either CLI ZIP command (`library export` or `library import`), quit the desktop app and make sure no other process writes to the same data directory until the command finishes. Neither command takes a cross-process lock on the data directory.
 
-**Import library…** (CLI: `library import`) validates and stages the archive before applying it. Reimport restores missing bundle media alongside byte-identical originals. A conflict at a bundle path causes import to fail rather than overwrite existing bytes. Unrelated files are left untouched.
+**Library → Export library…** (CLI: `library export`) writes a portable ZIP containing saved post/comment text, linked-article text, collection/forever metadata, subreddit groups and completed saved media. It excludes raw databases, CA keys, browser data, logs, UI preferences and watch-progress history. It is a library backup rather than a full application backup. Choose a new filename; existing files and managed application paths are never overwritten.
+Export fails if an existing media completion declaration (`complete.json`) is invalid or unreadable, or if any file it lists is missing or zero bytes long. Exporting text-only entries does not require downloading media.
+
+**Import library…** (CLI: `library import`) validates and stages the archive before applying it. Import rejects listed media files that are zero bytes long, even in legacy schema-1 ZIPs. Linked articles with no images and metadata-only entries with no bundled media are still valid for both export and import.
+
+Reimport restores missing bundle media alongside byte-identical originals. A conflict at a bundle path causes import to fail rather than overwrite existing bytes. Unrelated files are left untouched.
 Imports preserve existing forever protection. A failed restore rolls back the library merge and attempts to remove only media added by that restore; media cleanup failures are reported. Database initialization or an upgrade, if needed, can remain even when the merge fails. The archive limit is 2 GiB expanded, 10,000 entries and 128 MiB per file. Large libraries currently need smaller separately managed libraries/backups; there is no split-archive exporter yet.
 
 The CLI also imports JSON URL lists and Netscape browser-bookmark HTML. Those imports create searchable, protected **bookmarks only**, with an explicit not-downloaded message. They never start bulk downloads. Use Add link/save-url to download a selected item afterward. ZIP backups preserve actual downloaded content; URL-list exports do not.

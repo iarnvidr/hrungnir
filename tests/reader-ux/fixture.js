@@ -15,7 +15,7 @@
   const calls = [], completed = [], posts = new Map(), articles = new Map();
   const articleDisk = new Map(), articleErrors = new Set(), articleCompleted = [];
   let library = { items: [], groups: [] };
-  const libraryImport = { mode: 'cancel', failRead: false };
+  const libraryImport = { mode: 'cancel', failRead: false, holdRead: false, releaseRead: null };
   const prefs = { tab: 'browse', theme: 'classified', lastSubreddit: 'popular', listings: { popular: threads.map(t => t.id) } };
   if (!localStorage.getItem('offline-reader.preferences.v1')) localStorage.setItem('offline-reader.preferences.v1', JSON.stringify(prefs));
   const hints = { t3_video: { kind: 'video', count: 1 } };
@@ -111,8 +111,16 @@
         return {snapshot, media: [], cache: {comments_hit: true, media_hit: true}};
       }
       if (command === 'library_state') {
-        if (libraryImport.failRead) throw 'Library view unavailable';
-        return library;
+        const { failRead } = libraryImport;
+        const state = library;
+        // Hold only the next reply, so a newer read can finish before it.
+        if (libraryImport.holdRead) {
+          libraryImport.holdRead = false;
+          await new Promise(resolve => { libraryImport.releaseRead = resolve; });
+          libraryImport.releaseRead = null;
+        }
+        if (failRead) throw 'Library view unavailable';
+        return state;
       }
       if (command === 'import_library_bundle') {
         const { mode, id } = libraryImport;

@@ -707,6 +707,92 @@ fn explicit_linked_image_from_arbitrary_host_roundtrips() {
         b"explicitly saved image"
     );
 }
+fn assert_import_rejects_empty_last_asset(
+    thread: &Thread,
+    kind: &str,
+    sources: &[String],
+    assets: &[(&str, &[u8])],
+) {
+    let temp = Temp::new();
+    let mut files: Vec<_> = assets.iter().map(|(name, _)| *name).collect();
+    let marker = serde_json::to_vec(&serde_json::json!({"sources":sources,"files":files})).unwrap();
+    files.push("complete.json");
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schema": 1,
+        "groups": [],
+        "items": [{
+            "id": thread.id, "kind": kind, "collection": "Library",
+            "keep_forever": true, "saved_at": 100,
+        }],
+        "threads": [thread],
+        "media": {(thread.id.clone()):files},
+    }))
+    .unwrap();
+    let media = format!("media/{}", thread.id);
+    let marker_name = format!("{media}/complete.json");
+    let paths: Vec<_> = assets
+        .iter()
+        .map(|(name, _)| format!("{media}/{name}"))
+        .collect();
+    let mut entries = vec![
+        ("manifest.json", manifest.as_slice()),
+        (marker_name.as_str(), marker.as_slice()),
+    ];
+    entries.extend(paths.iter().zip(assets).map(|(p, (_, b))| (p.as_str(), *b)));
+
+    // Leave all other entries intact, including the video in the poster case.
+    let (empty_name, valid_bytes) = *assets.last().unwrap();
+    entries.last_mut().unwrap().1 = b"";
+    let archive = temp.0.join(format!("{kind}.zip"));
+    write_archive(&archive, &entries);
+    let target = temp.0.join(kind);
+    fs::create_dir(&target).unwrap();
+    let error = library_bundle::import(&target, &archive)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&thread.id) && error.contains(empty_name) && error.contains("empty file"),
+        "{error}"
+    );
+    assert!(!target.join("media").exists());
+    assert!(!target.join("cache.sqlite").exists());
+    assert_no_stage(&target);
+
+    entries.last_mut().unwrap().1 = valid_bytes;
+    write_archive(&archive, &entries);
+    library_bundle::import(&target, &archive).unwrap();
+    for (name, bytes) in assets {
+        assert_eq!(fs::read(target.join(&media).join(name)).unwrap(), *bytes);
+    }
+    assert_eq!(fs::read(target.join(marker_name)).unwrap(), marker);
+    assert_no_stage(&target);
+}
+
+#[test]
+fn import_rejects_empty_linked_image_before_publication() {
+    let mut linked = gallery("t3_linkedimage");
+    linked.source = Some("linked".into());
+    linked.media_urls.clear();
+    let url = "https://example.invalid/picture.png".to_owned();
+    linked.link_url = Some(url.clone());
+    assert_import_rejects_empty_last_asset(&linked, "image", &[url], &[("linked.png", b"image")]);
+}
+
+#[test]
+fn import_rejects_empty_poster_even_with_valid_video_before_publication() {
+    let mut video = gallery("t3_video");
+    video.media_urls = vec!["https://v.redd.it/example/DASHPlaylist.mpd".into()];
+    assert_import_rejects_empty_last_asset(
+        &video,
+        "video",
+        &video.media_urls,
+        &[
+            ("video.mp4", b"video bytes"),
+            ("video.mp4.poster.jpg", b"poster bytes"),
+        ],
+    );
+}
+
 #[test]
 fn importing_library_does_not_evict_existing_protected_content() {
     let temp = Temp::new();
