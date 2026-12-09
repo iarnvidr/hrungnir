@@ -22,9 +22,11 @@ The Library has collections, type filters and ranked full-text search over saved
 
 ## Import and export
 
-**Library → Export library…** writes a portable ZIP containing saved post/comment text, linked-article text, collection/forever metadata, subreddit groups and completed saved media. It excludes raw databases, CA keys, browser data, logs, UI preferences and watch-progress history. It is a library backup rather than a full application backup. Choose a new filename; existing files and managed application paths are never overwritten.
+**Library → Export library…** (CLI: `library export`) writes a portable ZIP containing saved post/comment text, linked-article text, collection/forever metadata, subreddit groups and completed saved media. It excludes raw databases, CA keys, browser data, logs, UI preferences and watch-progress history. It is a library backup rather than a full application backup. Choose a new filename; existing files and managed application paths are never overwritten.
+Export fails if an existing media completion declaration (`complete.json`) is invalid, unreadable or lists a missing media file. Exporting text-only entries does not require downloading media.
 
-**Import library…** validates and stages the archive before committing. Identical existing media can be reused; conflicting media is rejected. Imports preserve existing forever protection. The archive limit is 2 GiB expanded, 10,000 entries and 128 MiB per file. Large libraries currently need smaller separately managed libraries/backups; there is no split-archive exporter yet.
+**Import library…** (CLI: `library import`) validates and stages the archive before applying it. Reimport restores missing bundle media alongside byte-identical originals. A conflict at a bundle path causes import to fail rather than overwrite existing bytes. Unrelated files are left untouched.
+Imports preserve existing forever protection. The archive limit is 2 GiB expanded, 10,000 entries and 128 MiB per file. Large libraries currently need smaller separately managed libraries/backups; there is no split-archive exporter yet.
 
 The CLI also imports JSON URL lists and Netscape browser-bookmark HTML. Those imports create searchable, protected **bookmarks only**, with an explicit not-downloaded message. They never start bulk downloads. Use Add link/save-url to download a selected item afterward. ZIP backups preserve actual downloaded content; URL-list exports do not.
 

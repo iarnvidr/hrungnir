@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -119,19 +119,36 @@ pub fn no_symlinks(path: &Path) -> Result<()> {
                 return Err("library path contains a symlink".into())
             }
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
 }
-fn regular(path: &Path) -> Result<u64> {
-    no_symlinks(path)?;
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return Err("invalid or oversized library file".into());
+fn media_error(path: &Path, error: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+    format!("Library media {}: {error}", path.display()).into()
+}
+fn existing_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(media_error(path, e)),
     }
-    Ok(meta.len())
+}
+fn regular_size_if_present(path: &Path) -> Result<Option<u64>> {
+    no_symlinks(path).map_err(|e| media_error(path, e))?;
+    match existing_metadata(path)? {
+        Some(meta) if meta.is_file() && meta.len() <= MAX_FILE => Ok(Some(meta.len())),
+        Some(_) => Err(media_error(path, "not a regular file or exceeds size limit")),
+        None => Ok(None),
+    }
+}
+fn regular(path: &Path) -> Result<u64> {
+    regular_size_if_present(path)?.ok_or_else(|| media_error(path, "required file is missing"))
+}
+fn read_complete(path: &Path) -> Result<Complete> {
+    let bytes = fs::read(path).map_err(|e| media_error(path, e))?;
+    serde_json::from_slice(&bytes).map_err(|e| media_error(path, e))
 }
 struct Stage(PathBuf);
 impl Stage {
@@ -207,7 +224,7 @@ fn validate(m: &Manifest) -> Result<HashSet<String>> {
 fn validate_media(base: &Path, m: &Manifest) -> Result<()> {
     for (id, files) in &m.media {
         let dir = base.join("media").join(id);
-        let complete: Complete = serde_json::from_slice(&fs::read(dir.join("complete.json"))?)?;
+        let complete = read_complete(&dir.join("complete.json"))?;
         let expected: HashSet<_> = files
             .iter()
             .filter(|f| f.as_str() != "complete.json")
@@ -216,7 +233,7 @@ fn validate_media(base: &Path, m: &Manifest) -> Result<()> {
         if complete.files.len() != expected.len()
             || complete.files.iter().cloned().collect::<HashSet<_>>() != expected
         {
-            return Err("inconsistent completed media manifest".into());
+            return Err(media_error(&dir, "inconsistent completed media manifest"));
         }
         let thread = m
             .threads
@@ -230,21 +247,21 @@ fn validate_media(base: &Path, m: &Manifest) -> Result<()> {
             {
                 continue;
             }
-            return Err("inconsistent completed media manifest".into());
+            return Err(media_error(&dir, "inconsistent completed media manifest"));
         }
         if complete.sources.is_empty() {
-            return Err("inconsistent completed media manifest".into());
+            return Err(media_error(&dir, "inconsistent completed media manifest"));
         }
         let matches = if thread.source.as_deref() == Some("linked") {
             thread
                 .link_url
                 .as_ref()
-                .is_some_and(|url| complete.sources == vec![url.clone()])
+                .is_some_and(|url| complete.sources.as_slice() == std::slice::from_ref(url))
         } else {
-            crate::media::cached_assets(&base.join("media"), thread).is_some()
+            crate::media::cached_assets_no_touch(&base.join("media"), thread).is_some()
         };
         if !matches {
-            return Err("completed media does not match saved thread".into());
+            return Err(media_error(&dir, "completed media does not match saved thread"));
         }
     }
     Ok(())
@@ -307,16 +324,27 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
             return Err("invalid saved thread id".into());
         }
         let complete_path = root.join("media").join(&t.id).join("complete.json");
-        if complete_path.exists() {
-            regular(&complete_path)?;
-            let complete: Complete = serde_json::from_slice(&fs::read(&complete_path)?)?;
-            let mut files = complete.files;
+        // Only a local completion marker declares bundled media. Remote URLs
+        // and source labels can survive a metadata-only save or legacy import.
+        if regular_size_if_present(&complete_path)?.is_some() {
+            let mut files = read_complete(&complete_path)?.files;
             files.push("complete.json".into());
             m.media.insert(t.id.clone(), files);
         }
         m.threads.push(t);
     }
     let entries = validate(&m)?;
+    let mut media = Vec::new();
+    for entry in entries.into_iter().filter(|name| name != "manifest.json") {
+        // Unlike playback, a backup must include every file listed in the
+        // completion marker, including any already-generated posters.
+        let path = root.join(&entry);
+        let size = regular(&path)?;
+        if size == 0 {
+            return Err(media_error(&path, "empty file"));
+        }
+        media.push((entry, size));
+    }
     validate_media(root, &m)?;
     // Older schema-1 importers reject unknown comment fields. Keep the display
     // parent and omit source ancestry only from this archive's thread copies.
@@ -330,12 +358,8 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
         return Err("library manifest too large".into());
     }
     let mut total = manifest.len() as u64;
-    for entry in &entries {
-        if entry != "manifest.json" {
-            total = total
-                .checked_add(regular(&root.join(entry))?)
-                .ok_or("library too large")?;
-        }
+    for (_, size) in &media {
+        total = total.checked_add(*size).ok_or("library too large")?;
     }
     if total > MAX_TOTAL {
         return Err("library exceeds expanded size limit".into());
@@ -353,18 +377,15 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
     zip.start_file("manifest.json", options)?;
     zip.write_all(&manifest)?;
     let mut written = manifest.len() as u64;
-    for entry in &entries {
-        if entry == "manifest.json" {
-            continue;
-        }
+    for (entry, expected) in media {
+        let path = root.join(&entry);
         zip.start_file(entry, options)?;
-        let copied = std::io::copy(
-            &mut File::open(root.join(entry))?.take(MAX_FILE + 1),
-            &mut zip,
-        )?;
+        let file = File::open(&path).map_err(|e| media_error(&path, e))?;
+        let copied = std::io::copy(&mut file.take(MAX_FILE + 1), &mut zip)
+            .map_err(|e| media_error(&path, e))?;
         written += copied;
-        if copied > MAX_FILE || written > MAX_TOTAL {
-            return Err("library file grew beyond limit".into());
+        if copied != expected || copied > MAX_FILE || written > MAX_TOTAL {
+            return Err(media_error(&path, "file size changed during export"));
         }
     }
     zip.finish()?.sync_all()?;
@@ -408,6 +429,14 @@ fn check_central_directory(input: &Path, start: u64, unique_count: usize) -> Res
         return Err("duplicate library ZIP names".into());
     }
     Ok(())
+}
+fn media_directory_exists(path: &Path) -> Result<bool> {
+    no_symlinks(path).map_err(|e| media_error(path, e))?;
+    match existing_metadata(path)? {
+        Some(meta) if meta.is_dir() => Ok(true),
+        Some(_) => Err(media_error(path, "not a media directory")),
+        None => Ok(false),
+    }
 }
 pub fn import(root: &Path, input: &Path) -> Result<Value> {
     let mut zip = ZipArchive::new(File::open(input)?)?;
@@ -455,49 +484,86 @@ pub fn import(root: &Path, input: &Path) -> Result<Value> {
         let expected = file.size();
         let count = std::io::copy(
             &mut file.by_ref().take(MAX_FILE + 1),
-            &mut File::create(path)?,
+            &mut File::create_new(path)?,
         )?;
         actual_total += count;
         if count != expected || count > MAX_FILE || actual_total > MAX_TOTAL {
             return Err("invalid expanded library size".into());
         }
     }
+    // Schema 1 may omit media for a saved thread. Restore only what this ZIP
+    // promises, not media inferred from the thread's remote URLs.
     validate_media(&stage.0, &m)?;
-    let mut pending = vec![];
+    let media_root = root.join("media");
+    let create_media_root = !media_directory_exists(&media_root)?;
+    let stage_media = stage.0.join("media");
+    let mut new_dirs = Vec::new();
+    let mut repairs = Vec::new();
+    // Check the entire bundle before publishing even one missing file.
     for (id, files) in &m.media {
-        let target = root.join("media").join(id);
-        if target.exists() {
-            for file in files {
-                regular(&target.join(file))?;
-                if fs::read(target.join(file))?
-                    != fs::read(stage.0.join("media").join(id).join(file))?
-                {
-                    return Err("existing media conflicts with imported library".into());
-                }
+        let target = media_root.join(id);
+        if !media_directory_exists(&target)? {
+            new_dirs.push(id);
+            continue;
+        }
+        let staged = stage_media.join(id);
+        // If the marker is missing too, publish it only after the assets.
+        let assets = files
+            .iter()
+            .map(String::as_str)
+            .filter(|f| *f != "complete.json");
+        for file in assets.chain(std::iter::once("complete.json")) {
+            let path = target.join(file);
+            let source = staged.join(file);
+            if regular_size_if_present(&path)?.is_none() {
+                repairs.push((source, path));
+                continue;
             }
-        } else {
-            pending.push(id);
+            if fs::read(&path).map_err(|e| media_error(&path, e))? != fs::read(source)? {
+                return Err(media_error(
+                    &path,
+                    "existing media conflicts with imported library",
+                ));
+            }
         }
     }
-    no_symlinks(&root.join("cache.sqlite"))?;
-    no_symlinks(&root.join("media"))?;
-    let cache = Cache::open(root.join("cache.sqlite"))?;
-    fs::create_dir_all(root.join("media"))?;
-    let mut moved = vec![];
+    let db_path = root.join("cache.sqlite");
+    no_symlinks(&db_path)?;
+    let cache = Cache::open(&db_path)?;
+    if create_media_root {
+        fs::create_dir(&media_root)?;
+    }
+    let mut moved = Vec::new();
+    let mut linked = Vec::new();
     let apply = (|| -> Result<()> {
-        for id in pending {
-            let target = root.join("media").join(id);
-            fs::rename(stage.0.join("media").join(id), &target)?;
+        for id in new_dirs {
+            let target = media_root.join(id);
+            if media_directory_exists(&target)? {
+                return Err(media_error(&target, "media directory appeared during import"));
+            }
+            fs::rename(stage_media.join(id), &target).map_err(|e| media_error(&target, e))?;
             moved.push(target);
         }
-        cache.import_library(&m.threads, &m.groups, &m.items)?;
-        Ok(())
+        for (source, target) in repairs {
+            no_symlinks(&target).map_err(|e| media_error(&target, e))?;
+            // Publish complete staged bytes without replacing any destination,
+            // even if it appeared after preflight.
+            fs::hard_link(source, &target).map_err(|e| media_error(&target, e))?;
+            linked.push(target);
+        }
+        cache.import_library(&m.threads, &m.groups, &m.items)
     })();
-    if let Err(e) = apply {
+    if let Err(error) = apply {
+        for path in linked.into_iter().rev() {
+            let _ = fs::remove_file(path);
+        }
         for path in moved {
             let _ = fs::remove_dir_all(path);
         }
-        return Err(e);
+        if create_media_root {
+            let _ = fs::remove_dir(&media_root);
+        }
+        return Err(error);
     }
     Ok(json!({"threads":m.threads.len(),"media":m.media.len(),"bytes":total}))
 }
