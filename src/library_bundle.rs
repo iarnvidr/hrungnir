@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     error::Error,
     fs::{self, File},
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
@@ -534,11 +534,44 @@ impl MediaChanges {
         Ok(())
     }
 
-    fn link(&mut self, source: &Path, target: PathBuf) -> Result<()> {
+    fn publish(&mut self, source: &Path, target: PathBuf) -> Result<()> {
+        self.publish_with(
+            source,
+            target,
+            |from, to| fs::hard_link(from, to),
+            io::copy::<File, File>,
+        )
+    }
+
+    fn publish_with(
+        &mut self,
+        source: &Path,
+        target: PathBuf,
+        try_link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+        copy: impl FnOnce(&mut File, &mut File) -> io::Result<u64>,
+    ) -> Result<()> {
         no_symlinks(&target).map_err(|e| media_error(&target, e))?;
-        // Publish complete staged bytes without replacing any destination.
-        fs::hard_link(source, &target).map_err(|e| media_error(&target, e))?;
-        self.files.push(target);
+        match try_link(source, &target) {
+            Ok(()) => {
+                self.files.push(target);
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                return Err(media_error(&target, e));
+            }
+            Err(_) => {}
+        }
+
+        // Filesystems don't agree on how to report unavailable links (some
+        // return permission denied). Unlike a portable rename, exclusive
+        // creation rejects conflicts even if the hard-link error was ambiguous.
+        let mut input = File::open(source).map_err(|e| media_error(source, e))?;
+        let tracked = target.clone();
+        let mut output = File::create_new(&target).map_err(|e| media_error(&target, e))?;
+        // A failed copy can leave partial bytes. Track before writing;
+        // intermediate files rely on the caller's media serialization.
+        self.files.push(tracked);
+        copy(&mut input, &mut output).map_err(|e| media_error(&target, e))?;
         Ok(())
     }
 
@@ -585,6 +618,14 @@ impl Error for RollbackError {
 }
 
 pub fn import(root: &Path, input: &Path) -> Result<Value> {
+    import_with(root, input, MediaChanges::publish)
+}
+
+fn import_with(
+    root: &Path,
+    input: &Path,
+    mut publish: impl FnMut(&mut MediaChanges, &Path, PathBuf) -> Result<()>,
+) -> Result<Value> {
     let mut zip = ZipArchive::new(File::open(input)?)?;
     check_central_directory(input, zip.central_directory_start(), zip.len())?;
     if zip.len() > MAX_ENTRIES {
@@ -695,7 +736,7 @@ pub fn import(root: &Path, input: &Path) -> Result<Value> {
             changes.create_dir(path)?;
         }
         for (source, target) in installs {
-            changes.link(&source, target)?;
+            publish(&mut changes, &source, target)?;
         }
         // Do not open the database here until filesystem publication succeeds.
         // Cache::open may leave a fresh or migrated schema on later failure;
@@ -745,6 +786,99 @@ mod tests {
         assert!(validated_complete(&path, oversized.len() as u64, &thread, &files).is_err());
     }
 
+    const RESTORED_ASSET: &[u8] = b"archived image";
+    const RESTORED_MARKER: &[u8] =
+        br#"{"sources":["https://i.redd.it/example.jpg"],"files":["image.jpg"]}"#;
+
+    fn write_restore_zip(path: &Path) {
+        let manifest = json!({
+            "schema": 1,
+            "groups": [],
+            "items": [{"id": "t3_test", "kind": "image", "collection": "Backup",
+                       "keep_forever": true, "saved_at": 0}],
+            "threads": [{"id": "t3_test", "subreddit": "test", "title": "Test", "body": "",
+                         "captured_at": 0, "comments": [], "missing": [],
+                         "media_urls": ["https://i.redd.it/example.jpg"]}],
+            "media": {"t3_test": ["complete.json", "image.jpg"]},
+        });
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut zip = ZipWriter::new(File::create_new(path).unwrap());
+        for (name, bytes) in [
+            ("manifest.json", manifest.as_slice()),
+            ("media/t3_test/complete.json", RESTORED_MARKER),
+            ("media/t3_test/image.jpg", RESTORED_ASSET),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn unsupported_link(_: &Path, _: &Path) -> io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    #[test]
+    fn fresh_restore_copies_assets_before_marker_when_links_are_unavailable() {
+        let stage = stage();
+        let archive = stage.0.join("backup.zip");
+        write_restore_zip(&archive);
+        let root = stage.0.join("restored");
+        let dir = root.join("media/t3_test");
+        let mut order = Vec::new();
+        let result = import_with(&root, &archive, |changes, source, target| {
+            assert!(!dir.join("complete.json").exists());
+            if target == dir.join("complete.json") {
+                assert_eq!(fs::read(dir.join("image.jpg")).unwrap(), RESTORED_ASSET);
+            }
+            order.push(target.clone());
+            changes.publish_with(source, target, unsupported_link, io::copy::<File, File>)
+        })
+        .unwrap();
+        assert_eq!(order, vec![dir.join("image.jpg"), dir.join("complete.json")]);
+        assert_eq!(result["media"].as_u64(), Some(1));
+        assert_eq!(fs::read(dir.join("image.jpg")).unwrap(), RESTORED_ASSET);
+        assert_eq!(fs::read(dir.join("complete.json")).unwrap(), RESTORED_MARKER);
+        let cache = Cache::open(root.join("cache.sqlite")).unwrap();
+        let items = cache.saved_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "t3_test");
+    }
+
+    #[test]
+    fn restore_rolls_back_partial_asset_or_marker_copy() {
+        let stage = stage();
+        let archive = stage.0.join("backup.zip");
+        write_restore_zip(&archive);
+        let root = stage.0.join("restored");
+        for name in ["image.jpg", "complete.json"] {
+            let failed_path = root.join("media/t3_test").join(name);
+            let error = import_with(&root, &archive, |changes, source, target| {
+                let fail_copy = target == failed_path;
+                changes.publish_with(source, target, unsupported_link, |from, to| {
+                    if fail_copy {
+                        let mut prefix = [0; 3];
+                        from.read_exact(&mut prefix)?;
+                        to.write_all(&prefix)?;
+                        assert_eq!(fs::metadata(&failed_path)?.len(), 3);
+                        return Err(io::Error::other("test partial copy failure"));
+                    }
+                    io::copy(from, to)
+                })
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(name) && error.contains("test partial copy failure"),
+                "{error}"
+            );
+            assert!(!error.contains("rollback failed"), "{error}");
+            assert!(!root.join("media").exists());
+            assert!(!root.join("cache.sqlite").exists());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+    }
+
     #[test]
     fn publication_does_not_replace_or_track_existing_paths() {
         let stage = stage();
@@ -756,10 +890,28 @@ mod tests {
         fs::write(&source, b"staged").unwrap();
         let mut changes = MediaChanges::default();
         assert!(changes.create_dir(dir.clone()).is_err());
-        let error = changes.link(&source, target.clone()).unwrap_err();
+        let error = changes.publish(&source, target.clone()).unwrap_err();
         let original = error.to_string();
         assert_eq!(changes.rollback(error).to_string(), original);
         assert!(dir.is_dir());
+        assert_eq!(fs::read(target).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn fallback_does_not_replace_or_track_existing_file() {
+        let stage = stage();
+        let source = stage.0.join("staged.jpg");
+        let target = stage.0.join("existing.jpg");
+        fs::write(&source, b"staged").unwrap();
+        fs::write(&target, b"existing").unwrap();
+        let mut changes = MediaChanges::default();
+        let error = changes
+            .publish_with(&source, target.clone(), unsupported_link, |_, _| {
+                panic!("copy must not run for an existing destination")
+            })
+            .unwrap_err();
+        let original = error.to_string();
+        assert_eq!(changes.rollback(error).to_string(), original);
         assert_eq!(fs::read(target).unwrap(), b"existing");
     }
 
@@ -773,7 +925,7 @@ mod tests {
         fs::write(&source, b"staged").unwrap();
         let mut changes = MediaChanges::default();
         changes.create_dir(dir.clone()).unwrap();
-        changes.link(&source, asset.clone()).unwrap();
+        changes.publish(&source, asset.clone()).unwrap();
         fs::write(&untracked, b"keep me").unwrap();
         let error = changes.rollback("original import error".into());
         let message = error.to_string();
