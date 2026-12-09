@@ -125,8 +125,34 @@ def verify_caches(cdp, url, expected_shell):
     return name
 
 
+def verify_fetch_passthrough(cdp, url, worker_source):
+    # Call the shipped listener directly: a network request could succeed even
+    # if the listener threw before calling respondWith.
+    cdp.evaluate(f"""(() => {{
+        const origin = {json.dumps(url.rstrip('/'))};
+        const fetch = async () => undefined;  // Keep the probe network-free even if intercepted.
+        let onFetch;
+        ((self) => {{
+            {worker_source}
+        }})({{location: {{origin}}, addEventListener(type, listener) {{
+            if (type === 'fetch') onFetch = listener;
+        }}}});
+        for (const [path, mode, destination] of [
+            ['//:invalid', 'navigate', 'document'],
+            ['/?', 'navigate', 'document'],
+            ['/app.js?', 'cors', 'script'],
+        ]) {{
+            onFetch({{
+                request: {{url: origin + path, method: 'GET', headers: new Headers(), mode, destination}},
+                respondWith() {{ throw new Error('Unexpected shell interception: ' + path); }},
+            }});
+        }}
+    }})()""")
+
+
 def check_pwa_shell(cdp, url, stop_server, fail_shell):
-    require((PWA_ROOT / WORKER_URL.lstrip("/")).is_file(), f"missing production reader/pwa{WORKER_URL}")
+    worker_path = PWA_ROOT / WORKER_URL.lstrip("/")
+    require(worker_path.is_file(), f"missing production reader/pwa{WORKER_URL}")
     expected_shell = {}
     for route, (file, kind) in SHELL_ROUTES.items():
         source = PWA_ROOT / file
@@ -141,6 +167,7 @@ def check_pwa_shell(cdp, url, stop_server, fail_shell):
     cdp.command("Runtime.enable")
     cdp.command("Network.enable", {"maxTotalBufferSize": 2_000_000, "maxResourceBufferSize": 500_000})
     cdp.command("Network.setCacheDisabled", {"cacheDisabled": True})
+    verify_fetch_passthrough(cdp, url, worker_path.read_text(encoding="utf-8"))
     load(cdp, url.rstrip("/") + PROBE_PAGE)
     require(seed_cache_controls(cdp), "failed to seed the real stale shell cache")
     load(cdp, url)  # App, not harness, registers the production worker.

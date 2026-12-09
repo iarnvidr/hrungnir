@@ -13,6 +13,7 @@
   }));
   const popularThreads = threads.map((thread, index) => ({ ...thread, subreddit: ['news', 'technology', 'science', 'worldnews'][index % 4] }));
   const calls = [], completed = [], posts = new Map(), articles = new Map();
+  const articleDisk = new Map(), articleErrors = new Set(), articleCompleted = [];
   let library = { items: [], groups: [] };
   const prefs = { tab: 'browse', theme: 'classified', lastSubreddit: 'popular', listings: { popular: threads.map(t => t.id) } };
   if (!localStorage.getItem('offline-reader.preferences.v1')) localStorage.setItem('offline-reader.preferences.v1', JSON.stringify(prefs));
@@ -34,7 +35,7 @@
   const listingPages = new Map();
   const listingScope = ({ subreddit, sort, top_period }) =>
     `https://www.reddit.com/r/${subreddit}/${sort}/${sort === 'top' ? `?t=${top_period}` : ''}`;
-  window.__ux = { mediaHints: hints, calls, completed, posts, articles, threads, popularThreads, updates, search,
+  window.__ux = { mediaHints: hints, calls, completed, posts, articles, articleDisk, articleErrors, articleCompleted, threads, popularThreads, updates, search,
     emit: (name, payload) => listeners.get(name)?.({payload}),
     releasePost: id => posts.get(id)?.(), releaseArticle: id => articles.get(id)?.() };
   const nativeCanPlayType = HTMLMediaElement.prototype.canPlayType;
@@ -110,6 +111,7 @@
       }
       if (command === 'library_state') return library;
       if (command === 'get_cache_settings') return { post_cache_hours: 48 };
+      if (command === 'set_cache_settings') return snap();
       if (command === 'take_app_links') return search.appLinks?.splice(0) || [];
       if (command === 'open_link_post') {
         const thread = { ...threads.find(thread => thread.permalink === args.url), comments_status: 'partial_proxy', comments: search.comments || [] };
@@ -212,8 +214,17 @@
         return { snapshot: heldSnapshot || snap([thread]), media: [], cache: { comments_hit: Boolean(heldSnapshot), media_hit: false } };
       }
       if (command === 'fetch_link_article') {
+        const source = threads.find(t => t.id === args.id)?.link_url;
+        if (typeof args.cached_only !== 'boolean' || args.expected_source !== source) throw new Error('Article IPC omitted mode or expected source');
+        if (args.cached_only) {
+          if (articleErrors.has(args.id)) throw new Error('Local article database unavailable');
+          const body = articleDisk.get(args.id);
+          return body ? { status: 'loaded', source, title: 'The cached article', body, url: source, cached: true } : { status: 'cache_miss' };
+        }
         await wait(articles, args.id);
-        return { title: 'The next space mission', body: Array.from({length: 16}, (_, i) => `Paragraph ${i + 1}. A synthetic article used to check stable expansion, readable line length and shared article rendering. This content belongs in both the listing and the opened post.`).join('\n\n'), url: 'https://example.org/story', cached: false };
+        articles.delete(args.id);
+        articleCompleted.push(args.id);
+        return { status: 'loaded', source, title: 'The next space mission', body: Array.from({length: 16}, (_, i) => `Paragraph ${i + 1}. A synthetic article used to check stable expansion, readable line length and shared article rendering. This content belongs in both the listing and the opened post.`).join('\n\n'), url: 'https://example.org/story', cached: false };
       }
       if (command === 'save_library_post') {
         if (args.keep_forever) search.focusedCommentIds = [];

@@ -278,6 +278,39 @@ impl DesktopStore {
         cache.read(id)
     }
 
+    /// Observe the matching retained post and its article lifetime in one read-only
+    /// snapshot. The inner `None` means protected/indefinite article retention.
+    pub fn retained_article_policy(
+        &self,
+        id: &str,
+        expected_source: &str,
+        deadline: Instant,
+    ) -> Result<Option<(i64, Option<u32>)>> {
+        self.with_retained_cache(deadline, |db, now, hours| {
+            let expiry = crate::post_cache_expiry_predicate();
+            let unprotected = crate::organization::UNPROTECTED;
+            bound_lock_wait(db, deadline)?;
+            let policy = db
+                .query_row(
+                    &format!("SELECT CASE
+                        WHEN NOT ({unprotected}) THEN NULL
+                        WHEN article_group.id IS NOT NULL THEN article_group.post_cache_hours
+                        ELSE ?2 END
+                     FROM threads
+                     LEFT JOIN group_members article_member
+                       ON article_member.subreddit=json_extract(threads.payload,'$.subreddit') COLLATE NOCASE
+                     LEFT JOIN subreddit_groups article_group ON article_group.id=article_member.group_id
+                     WHERE threads.id=?3 AND ({expiry}) IS NOT TRUE
+                       AND json_extract(threads.payload,'$.id')=?3
+                       AND json_extract(threads.payload,'$.link_url')=?4"),
+                    params![now, hours, id, expected_source],
+                    |row| row.get::<_, Option<u32>>(0),
+                )
+                .optional()?;
+            Ok(policy.map(|hours| (now, hours)))
+        })
+    }
+
     /// Preflight without pruning rows or refreshing retention. The native
     /// request must present the very same observation when committing its delta.
     pub fn focused_comment_target(

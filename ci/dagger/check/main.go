@@ -48,7 +48,8 @@ func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "browser_api"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "focused_comment_tests"}).
-		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "search_pages::tests"}).Stdout(ctx)
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "search_pages::tests"}).
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "web_links::tests::local_article_uses_valid_disk_text_without_waiting_or_writing", "--", "--exact"}).Stdout(ctx)
 }
 
 // Hygiene runs packaging policy checks.
