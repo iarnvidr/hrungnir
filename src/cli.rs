@@ -71,9 +71,19 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
         default_root()?
     };
     std::fs::create_dir_all(&root)?;
+    let strings: Vec<_> = args.iter().map(String::as_str).collect();
+    // ZIP handlers own preflight and open the cache without expiring it.
+    match strings.as_slice() {
+        ["library", "export", file] => {
+            return print_json(crate::library_bundle::export(&root, Path::new(file))?);
+        }
+        ["library", "import", file] => {
+            return print_json(crate::library_bundle::import(&root, Path::new(file))?);
+        }
+        _ => {}
+    }
     let cache = Cache::open(root.join("cache.sqlite"))?;
     cache.expire_post_cache((crate::diagnostics::now_ms() / 1000) as i64)?;
-    let strings: Vec<_> = args.iter().map(String::as_str).collect();
     let value = match strings.as_slice() {
         ["library", "list"] => crate::library::state(&root)?,
         ["library", "search", query] => {
@@ -96,8 +106,6 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             serde_json::json!({"saved":id,"keep_forever":true})
         }
-        ["library", "export", file] => crate::library_bundle::export(&root, Path::new(file))?,
-        ["library", "import", file] => crate::library_bundle::import(&root, Path::new(file))?,
         ["library", "export-links", file] => {
             let mut links = Vec::new();
             for item in cache.saved_items()? {
@@ -140,6 +148,10 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
         }
         _ => return Err(HELP.into()),
     };
+    print_json(value)
+}
+
+fn print_json(value: serde_json::Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }

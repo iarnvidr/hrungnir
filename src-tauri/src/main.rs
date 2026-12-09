@@ -648,11 +648,113 @@ async fn save_linked_content(
         .map_err(|e| e.to_string())?
 }
 
-async fn library_bundle_dialog(
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum LibraryImportResult {
+    View(serde_json::Value),
+    Committed { committed_refresh_error: String },
+}
+
+fn restore_library_bundle(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    base: &str,
+) -> Result<LibraryImportResult, String> {
+    reddit_offline::library_bundle::import(root, path).map_err(|e| e.to_string())?;
+    // The restore has committed. Loading the view (including cache expiry) can
+    // still fail, but it must not turn a committed restore into an import error.
+    Ok(match library_view(root, base) {
+        Ok(view) => LibraryImportResult::View(view),
+        Err(committed_refresh_error) => LibraryImportResult::Committed {
+            committed_refresh_error,
+        },
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn library_import_distinguishes_committed_restore_from_view_failure() {
+    use std::fs;
+
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).unwrap();
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "hrungnir-restore-test-{:x}",
+        u64::from_ne_bytes(random),
+    ));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    let source = root.join("source");
+    let target = root.join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let mut thread: reddit_offline::Thread =
+        serde_json::from_str(include_str!("../../fixtures/thread.json")).unwrap();
+    thread.media_urls = vec!["https://i.redd.it/synthetic.jpg".into()];
+    let mut cache = reddit_offline::Cache::open(source.join("cache.sqlite")).unwrap();
+    cache.import(&thread, 1024 * 1024).unwrap();
+    cache.save_item(&thread.id, "post", "Backup", true).unwrap();
+    let media = source.join("media").join(&thread.id);
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("image.jpg"), b"synthetic media bytes").unwrap();
+    fs::write(
+        media.join("complete.json"),
+        serde_json::json!({"sources": thread.media_urls, "files": ["image.jpg"]}).to_string(),
+    )
+    .unwrap();
+    let bundle = root.join("backup.zip");
+    reddit_offline::library_bundle::export(&source, &bundle).unwrap();
+
+    let db_path = target.join("cache.sqlite");
+    let cache = reddit_offline::Cache::open(&db_path).unwrap();
+    // Import does not consume this setting, but the normal Library view does.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("INSERT INTO app_settings VALUES ('post_cache_hours', '0')", [])
+        .unwrap();
+    let base = "http://127.0.0.1:1234/test-token";
+    assert!(restore_library_bundle(&target, &root.join("missing.zip"), base).is_err());
+    assert!(cache.saved_items().unwrap().is_empty());
+    assert!(!target.join("media").exists());
+
+    let result = restore_library_bundle(&target, &bundle, base).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        serde_json::json!({"committed_refresh_error": "Post cache duration must be 1..=8760 hours"}),
+    );
+    assert_eq!(cache.read(&thread.id).unwrap().as_ref(), Some(&thread));
+    assert!(cache.saved_items().unwrap()[0].keep_forever);
+    assert_eq!(
+        fs::read(target.join("media").join(&thread.id).join("image.jpg")).unwrap(),
+        b"synthetic media bytes",
+    );
+
+    cache.set_post_cache_hours(48).unwrap();
+    let view = library_view(&target, base).unwrap();
+    let expected_url = format!("{base}/{}/image.jpg", thread.id);
+    assert_eq!(
+        view["items"][0]["media"][0]["url"].as_str(),
+        Some(expected_url.as_str()),
+    );
+    let result = restore_library_bundle(&target, &bundle, base).unwrap();
+    assert_eq!(serde_json::to_value(result).unwrap(), view);
+}
+
+async fn library_bundle_dialog<T: Send + 'static>(
     app: tauri::AppHandle,
     media: State<'_, MediaStore>,
     export: bool,
-) -> Result<Option<serde_json::Value>, String> {
+    operation: impl FnOnce(&std::path::Path, &std::path::Path, &str) -> Result<T, String>
+        + Send
+        + 'static,
+) -> Result<Option<T>, String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     let mut dialog = app
         .dialog()
@@ -689,18 +791,9 @@ async fn library_bundle_dialog(
         .ok_or("Invalid media root")?
         .to_path_buf();
     let base = media.server.base.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if export {
-            reddit_offline::library_bundle::export(&root, &path)
-                .map(Some)
-                .map_err(|e| e.to_string())
-        } else {
-            reddit_offline::library_bundle::import(&root, &path).map_err(|e| e.to_string())?;
-            library_view(&root, &base).map(Some)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || operation(&root, &path, &base).map(Some))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -708,14 +801,17 @@ async fn export_library_bundle(
     app: tauri::AppHandle,
     media: State<'_, MediaStore>,
 ) -> Result<Option<serde_json::Value>, String> {
-    library_bundle_dialog(app, media, true).await
+    library_bundle_dialog(app, media, true, |root, path, _| {
+        reddit_offline::library_bundle::export(root, path).map_err(|e| e.to_string())
+    })
+    .await
 }
 #[tauri::command]
 async fn import_library_bundle(
     app: tauri::AppHandle,
     media: State<'_, MediaStore>,
-) -> Result<Option<serde_json::Value>, String> {
-    library_bundle_dialog(app, media, false).await
+) -> Result<Option<LibraryImportResult>, String> {
+    library_bundle_dialog(app, media, false, restore_library_bundle).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

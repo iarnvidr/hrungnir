@@ -1,7 +1,7 @@
 use reddit_offline::{Cache, Thread};
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
 struct Temp(PathBuf);
@@ -14,7 +14,7 @@ impl Temp {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
-        Self(root)
+        Self(root.canonicalize().unwrap())
     }
 }
 impl Drop for Temp {
@@ -22,15 +22,18 @@ impl Drop for Temp {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn cli(root: &Path, args: &[&str]) -> serde_json::Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
+fn run_cli(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
         .arg("--cli")
         .arg("--data-dir")
         .arg(root)
         .args(args)
         .env_remove("DISPLAY")
         .output()
-        .unwrap();
+        .unwrap()
+}
+fn cli(root: &Path, args: &[&str]) -> serde_json::Value {
+    let result = run_cli(root, args);
     assert!(
         result.status.success(),
         "{}",
@@ -71,6 +74,30 @@ fn headless_cli_saves_searches_groups_and_roundtrips_the_library() {
         .unwrap()
         .is_protected("t3_fixture")
         .unwrap());
+}
+#[test]
+fn failed_library_zip_preflight_leaves_expired_thread_intact() {
+    let temp = Temp::new();
+    let mut thread: Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+    thread.captured_at = 0;
+    thread.source = Some("proxy".into());
+    let mut cache = Cache::open(temp.0.join("cache.sqlite")).unwrap();
+    cache.set_post_cache_hours(1).unwrap();
+    cache.import(&thread, 1024 * 1024).unwrap();
+
+    let archive = temp.0.join("invalid.zip");
+    std::fs::write(&archive, b"not a ZIP archive").unwrap();
+    // A malformed input for import is also an existing destination for export.
+    let fresh = temp.0.join("fresh");
+    for action in ["import", "export"] {
+        let args = ["library", action, archive.to_str().unwrap()];
+        assert!(!run_cli(&temp.0, &args).status.success(), "library {action}");
+        assert_eq!(cache.read(&thread.id).unwrap().as_ref(), Some(&thread));
+        assert!(!run_cli(&fresh, &args).status.success(), "library {action}");
+        assert!(!fresh.join("cache.sqlite").exists());
+    }
+    // Confirm the retained thread really is eligible for ordinary expiration.
+    assert_eq!(cache.expire_post_cache(3601).unwrap(), 1);
 }
 #[test]
 fn html_bookmarks_import_without_network_and_are_exportable() {

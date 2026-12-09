@@ -131,8 +131,9 @@ fn never_downloaded_saved_items_roundtrip_as_metadata() {
     linked.media_urls.clear();
     linked.link_url = Some("https://example.org/picture.png".into());
     linked.source = Some("linked".into());
-    let mut bookmark = linked.clone();
-    bookmark.id = "t3_bookmark".into();
+    let mut bookmark = gallery("t3_bookmark");
+    bookmark.media_urls.clear();
+    bookmark.link_url = Some("https://example.org/picture.png".into());
     bookmark.source = Some("linked_bookmark".into());
     let items = [
         (&explicit, "post"),
@@ -366,6 +367,34 @@ fn reimport_conflict_leaves_partial_files_and_database_unchanged() {
         );
         assert_no_stage(&target);
     }
+}
+
+#[test]
+fn reimport_rejects_directory_at_media_file_destination() {
+    let temp = Temp::new();
+    let mut cache = Cache::open(temp.0.join("cache.sqlite")).unwrap();
+    let t = save_gallery(&temp.0, &mut cache, "t3_gallery");
+    let archive = temp.0.join("backup.zip");
+    library_bundle::export(&temp.0, &archive).unwrap();
+    let target = temp.0.join("partial");
+    let dir = target.join("media").join(&t.id);
+    let conflict = dir.join("second.jpg");
+    fs::create_dir_all(&conflict).unwrap();
+    let sentinel = conflict.join("keep.txt");
+    fs::write(&sentinel, b"leave alone").unwrap();
+
+    let error = library_bundle::import(&target, &archive)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("second.jpg") && error.contains("not a regular file"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"leave alone");
+    assert!(!dir.join("first.jpg").exists());
+    assert!(!dir.join("complete.json").exists());
+    assert!(!target.join("cache.sqlite").exists());
+    assert_no_stage(&target);
 }
 
 #[cfg(unix)]

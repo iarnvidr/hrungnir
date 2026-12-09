@@ -1249,14 +1249,31 @@
   async function importLibrary() {
     ui.libraryImport.disabled = true;
     ui.libraryStatus.textContent = 'Choose a library bundle to import…';
+    let refreshRequest;
     try {
-      const state = await invoke('import_library_bundle');
-      if (state) {
-        acceptLibraryState(state);
-        ui.libraryStatus.textContent = 'Library bundle imported.';
-      } else ui.libraryStatus.textContent = 'Import cancelled.';
-    } catch (error) { ui.libraryStatus.textContent = `Could not import the library. ${explainError(error)}`; }
-    finally { ui.libraryImport.disabled = false; }
+      const result = await invoke('import_library_bundle');
+      if (result === null) {
+        ui.libraryStatus.textContent = 'Import cancelled.';
+        return;
+      }
+      // Any non-cancelled reply confirms the restore. Supersede older view loads.
+      refreshRequest = ++libraryLoadSequence;
+      let state = result;
+      if (typeof result?.committed_refresh_error === 'string') {
+        libraryLoaded = false;
+        state = await invoke('library_state');
+      }
+      if (refreshRequest !== libraryLoadSequence) return;
+      acceptLibraryState(state);
+      ui.libraryStatus.textContent = 'Library bundle imported.';
+    } catch (error) {
+      if (refreshRequest === undefined) {
+        ui.libraryStatus.textContent = `Could not import the library. ${explainError(error)}`;
+      } else if (refreshRequest === libraryLoadSequence) {
+        libraryLoaded = false;
+        ui.libraryStatus.textContent = `Library bundle imported, but the library view could not be refreshed. ${explainError(error)} Reopen the Library to try again.`;
+      }
+    } finally { ui.libraryImport.disabled = false; }
   }
 
   function toggleFavorite(name) {

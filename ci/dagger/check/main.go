@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"dagger/hrungnir-ci/internal/dagger"
@@ -41,27 +42,33 @@ func (m *HrungnirCi) CoreRustTests(ctx context.Context, source *dagger.Directory
 		WithExec([]string{"cargo", "test", "--locked"}).Stdout(ctx)
 }
 
-// TauriTests runs Tauri clippy and the local API and acquisition tests.
+// TauriTests runs Tauri clippy and the local API, acquisition, and Library tests.
 func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (string, error) {
-	const testName = "web_links::tests::local_article_uses_valid_disk_text_without_waiting_or_writing"
-	stdout, err := rustContainer(source).
+	container := rustContainer(source).
 		WithExec([]string{"cargo", "clippy", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--all-targets"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "browser_api"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "focused_comment_tests"}).
-		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "search_pages::tests"}).
-		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", testName, "--", "--exact", "--color", "never"}).Stdout(ctx)
-	if err != nil {
-		return "", err
-	}
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "search_pages::tests"})
 
-	const want = "test " + testName + " ... ok"
-	for _, line := range strings.Split(stdout, "\n") {
-		if line == want {
-			return stdout, nil
+	var out strings.Builder
+	for _, testName := range []string{
+		"web_links::tests::local_article_uses_valid_disk_text_without_waiting_or_writing",
+		"library_import_distinguishes_committed_restore_from_view_failure",
+	} {
+		container = container.WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--bin", "offline-reader-desktop", testName, "--", "--exact", "--color", "never"})
+		stdout, err := container.Stdout(ctx)
+		if err != nil {
+			return "", err
 		}
+		// An unmatched exact filter exits successfully with zero tests.
+		want := "test " + testName + " ... ok"
+		if !slices.Contains(strings.Split(stdout, "\n"), want) {
+			return "", fmt.Errorf("Tauri test did not report success: expected stdout line %q", want)
+		}
+		out.WriteString(stdout)
 	}
-	return "", fmt.Errorf("Tauri test did not report success: expected stdout line %q", want)
+	return out.String(), nil
 }
 
 // Hygiene runs packaging policy checks.
