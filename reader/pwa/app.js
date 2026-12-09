@@ -82,8 +82,13 @@ async function showLibrary() {
     }
     status.textContent = items.length ? `Showing ${items.length} saved items.` : 'No saved Library items.';
   } catch {
-    status.textContent = 'Library unavailable.';
+    status.textContent = 'Library unavailable. The browser preview needs a live connection to Hrungnir. Read already-cached posts in the desktop app.';
   }
 }
 
 showLibrary();
+
+if (window.isSecureContext && 'serviceWorker' in navigator) {
+  // Registration failure must not block online preview.
+  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
+}

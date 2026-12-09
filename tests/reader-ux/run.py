@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the existing reader UX checks in headless Chromium through CDP.
+"""Run desktop reader UX and PWA shell checks in headless Chromium through CDP.
 
 The runner is intentionally Linux-container-only. It uses no Node runtime and
 does not use WebDriver or a browser driver.
@@ -7,7 +7,8 @@ does not use WebDriver or a browser driver.
 from __future__ import annotations
 
 import base64
-import importlib.util
+from contextlib import ExitStack
+from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -21,8 +22,12 @@ import urllib.request
 
 import websocket
 
+from pwa_check import check_pwa_shell
+from serve import Handler, PreviewServer, ROOT
+
 
 HERE = Path(__file__).resolve().parent
+ARTIFACTS = ROOT / "artifacts" / "reader-ux"
 CHECKS = (
     "check.js",
     "navigation-check.js",
@@ -41,13 +46,16 @@ def require_container() -> None:
 
 
 class Cdp:
-    def __init__(self, ws_url: str, browser: "Cdp | None" = None) -> None:
-        self.ws = websocket.create_connection(ws_url, timeout=300, enable_multithread=True, suppress_origin=True)
+    def __init__(self, ws_url: str, browser: "Cdp | None" = None, *, timeout: int = 300, command_timeout: int | None = None) -> None:
+        self.ws = websocket.create_connection(ws_url, timeout=timeout, enable_multithread=True, suppress_origin=True)
+        self.command_timeout = command_timeout
         self.next_id = 0
         self.responses: dict[int, dict] = {}
         self.browser = browser
         self.pressed_keys: set[str] = set()
         self.page_errors: list[str] = []
+        self.loaded_documents: set[str] = set()
+        self.document_responses: dict[str, dict] = {}
 
     def command(self, method: str, params: dict | None = None, *, context: int | None = None) -> dict:
         self.next_id += 1
@@ -55,6 +63,9 @@ class Cdp:
         message = {"id": request_id, "method": method, "params": params or {}}
         if context is not None:
             message["sessionId"] = context
+        deadline = time.monotonic() + self.command_timeout if self.command_timeout is not None else None
+        if self.command_timeout is not None:
+            self.ws.settimeout(self.command_timeout)
         self.ws.send(json.dumps(message))
         while True:
             if request_id in self.responses:
@@ -62,6 +73,11 @@ class Cdp:
                 if "error" in reply:
                     raise RuntimeError(f"CDP {method}: {reply['error'].get('message', reply['error'])}")
                 return reply.get("result", {})
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"CDP {method}: command deadline exceeded")
+                self.ws.settimeout(remaining)
             reply = json.loads(self.ws.recv())
             if reply.get("id") == request_id:
                 if "error" in reply:
@@ -69,6 +85,14 @@ class Cdp:
                 return reply.get("result", {})
             if isinstance(reply.get("id"), int):
                 self.responses[reply["id"]] = reply
+                continue
+            if reply.get("method") == "Page.lifecycleEvent" and reply["params"]["name"] == "load":
+                self.loaded_documents.add(reply["params"]["loaderId"])
+                continue
+            if reply.get("method") == "Network.responseReceived":
+                event = reply["params"]
+                if event["type"] == "Document":
+                    self.document_responses[event["loaderId"]] = event
                 continue
             if reply.get("method") == "Runtime.exceptionThrown":
                 details = reply.get("params", {}).get("exceptionDetails", {})
@@ -116,10 +140,7 @@ class Cdp:
                     "permissions": [permissions.get(item, item) for item in args["permissions"]],
                 })
             elif method == "screenshot":
-                result = self.command("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True})
-                screenshot_path = Path(args["path"])
-                screenshot_path.parent.mkdir(parents=True, exist_ok=True)
-                screenshot_path.write_bytes(base64.b64decode(result["data"]))
+                self.screenshot(Path(args["path"]))
                 value = True
             else:
                 raise ValueError(f"unknown browser operation: {method}")
@@ -166,6 +187,11 @@ class Cdp:
                 pass
             time.sleep(0.05)
         raise TimeoutError("Reader fixture frame did not finish loading")
+
+    def screenshot(self, path: Path) -> None:
+        result = self.command("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(base64.b64decode(result["data"]))
 
     def close(self) -> None:
         self.ws.close()
@@ -260,15 +286,47 @@ def wait_for_devtools(port_file: Path, process: subprocess.Popen) -> tuple[int, 
     raise TimeoutError("Chromium DevTools endpoint did not become ready")
 
 
-def start_fixture():
-    spec = importlib.util.spec_from_file_location("reader_ux_fixture_server", HERE / "serve.py")
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    server = module.ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+def start_fixture(server):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return server, f"http://127.0.0.1:{server.server_port}/"
+    return f"http://127.0.0.1:{server.server_port}/"
+
+
+def run_pwa_check(port: int, browser_cdp: Cdp) -> None:
+    # Separate top-level target and origin: no injected native fixture or facade,
+    # and a root-scoped preview worker cannot control the native reader checks.
+    print("pwa-shell: starting top-level Chromium preview check", flush=True)
+    target = http_json(f"http://127.0.0.1:{port}/json/new?about:blank", method="PUT")
+    pwa = Cdp(target["webSocketDebuggerUrl"], browser_cdp, timeout=25, command_timeout=25)
+    try:
+        with ExitStack() as preview:
+            server = PreviewServer()
+            preview.callback(server.server_close)
+            url = start_fixture(server)
+            preview.callback(server.shutdown)
+
+            def disconnect_preview():
+                server.verify_online_requests()
+                preview.close()
+
+            check_pwa_shell(pwa, url, disconnect_preview, server.fail_shell)
+            pwa.screenshot(ARTIFACTS / "pwa-shell-offline.png")
+    except Exception as exc:
+        try:
+            pwa.screenshot(ARTIFACTS / "failure-pwa-shell.png")
+        except Exception:
+            pass  # Keep the original assertion failure even if capture fails.
+        try:
+            debug = pwa.evaluate("({path:location.pathname, online:navigator.onLine, "
+                                 "status:document.querySelector('#status')?.innerText, "
+                                 "controller:navigator.serviceWorker?.controller?.scriptURL, "
+                                 "body:document.body?.innerText?.slice(0,600)})")
+        except Exception as diagnostic_error:
+            debug = {"diagnosticError": str(diagnostic_error)}
+        errors = "\\n".join(pwa.page_errors) or "none captured"
+        raise RuntimeError(f"pwa-shell: {exc}; page exceptions={errors}; diagnostics={json.dumps(debug)}") from exc
+    finally:
+        pwa.close()
 
 
 def main() -> int:
@@ -277,7 +335,8 @@ def main() -> int:
     if not chromium:
         raise SystemExit("Chromium executable not found; set CHROMIUM_BIN in the CI container.")
 
-    server, url = start_fixture()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    url = start_fixture(server)
     browser = None
     cdp = None
     browser_cdp = None
@@ -327,10 +386,7 @@ def main() -> int:
                     result = cdp.evaluate(expression)
                 except Exception as exc:
                     try:
-                        screenshot = cdp.command("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True})
-                        failure_path = HERE.parent.parent / "artifacts" / "reader-ux" / f"failure-{Path(filename).stem}.png"
-                        failure_path.parent.mkdir(parents=True, exist_ok=True)
-                        failure_path.write_bytes(base64.b64decode(screenshot["data"]))
+                        cdp.screenshot(ARTIFACTS / f"failure-{Path(filename).stem}.png")
                     except Exception:
                         pass  # Keep the original assertion failure even if capture fails.
                     try:
@@ -343,6 +399,8 @@ def main() -> int:
                     raise RuntimeError(f"{filename}: page errors: " + "\n".join(cdp.page_errors))
                 passed = result.get("passed", []) if isinstance(result, dict) else []
                 print(f"{filename}: {len(passed)} groups passed; " + ", ".join(passed), flush=True)
+
+            run_pwa_check(port, browser_cdp)
         return 0
     finally:
         if cdp:
@@ -364,5 +422,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        print(f"reader UX browser checks failed: {exc}", file=sys.stderr)
+        print(f"reader UX browser checks failed: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(1)
