@@ -204,7 +204,7 @@
             { id: 't1_parent', parent_id: args.id, body: 'Updated parent comment.' },
             { id: 't1_reply', parent_id: 't1_parent', body: 'A newly downloaded reply.' },
           ] };
-          return { snapshot: { ...snap([thread]), focused_comment_ids: focusedOwners }, media: [], cache: { comments_hit: false, media_hit: true } };
+          return { snapshot: { ...snap([thread]), focused_comment_ids: focusedOwners }, media: search.refreshedMedia || [], cache: { comments_hit: false, media_hit: true } };
         }
         // Opt in to capturing the ordinary restore before its IPC completion.
         const heldSnapshot = search.capturePostBeforeRelease ? snap([{ ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [] }]) : null;

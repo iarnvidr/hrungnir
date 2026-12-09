@@ -1776,9 +1776,36 @@
     articleVisit = { id, cachedOnly, state: null };
   }
 
+  function eligibleArticleSource(thread) {
+    if (!thread || !isExternalWebLink(thread.link_url) || mediaHintsByThread.has(thread.id) ||
+        mediaByThread.get(thread.id)?.length) return null;
+    return thread.link_url;
+  }
+
+  function reconcileArticleSlot(thread) {
+    if (articleVisit?.id !== thread.id) beginArticleVisit(thread.id, hasCachedPostTab(thread.id));
+    const source = eligibleArticleSource(thread);
+    let slot = ui.view.querySelector('.reader-article-slot');
+    if (!source) {
+      articleVisit.state = null;
+      slot?.remove();
+      return;
+    }
+    if (articleVisit.state?.source !== source) {
+      articleVisit.state = { id: thread.id, source, status: 'idle' };
+    } else if (slot) return; // Leave same-source results and requests alone.
+    const state = articleVisit.state;
+    if (!slot) {
+      slot = element('div', 'reader-article-slot');
+      ui.view.querySelector('.reader-media-slot').before(slot);
+    }
+    if (state.status === 'idle') void loadArticle(state, articleVisit.cachedOnly);
+    else slot.replaceChildren(renderLinkArticle(thread, state));
+  }
+
   function ownsArticlePanel(state) {
     return articleVisit?.state === state && activeId === state.id && !ui.view.hidden &&
-      currentThread()?.link_url === state.source;
+      eligibleArticleSource(currentThread()) === state.source;
   }
 
   function refreshArticlePanel(state) {
@@ -2369,23 +2396,8 @@
     const body = element('p', 'thread-body');
     appendLinkedText(body, thread.body);
     if (thread.body) ui.view.append(body);
-    const hint = mediaHintsByThread.get(thread.id);
-    const articleLink = isExternalWebLink(thread.link_url) && !hint && !(mediaByThread.get(thread.id) || []).length;
-    if (articleLink) {
-      if (articleVisit?.id !== thread.id) {
-        beginArticleVisit(thread.id, hasCachedPostTab(thread.id));
-      }
-      if (articleVisit.state?.source !== thread.link_url) {
-        articleVisit.state = { id: thread.id, source: thread.link_url, status: 'idle' };
-      }
-      const state = articleVisit.state;
-      const articleSlot = element('div', 'reader-article-slot');
-      articleSlot.append(renderLinkArticle(thread, state));
-      ui.view.append(articleSlot);
-      if (state.status === 'idle') void loadArticle(state, articleVisit.cachedOnly);
-    }
-    const mediaSlot = element('div', 'reader-media-slot');
-    ui.view.append(mediaSlot);
+    ui.view.append(element('div', 'reader-media-slot'));
+    reconcileArticleSlot(thread);
     refreshReaderMedia(thread.id);
     ui.view.append(renderDiscussion(thread));
     if (focusedComment && !ui.readerPanel.hidden) {
@@ -2791,20 +2803,23 @@
       const result = await invoke('fetch_thread', { id, include_media: false, refresh: true });
       const previousCandidateSource = videoCandidateSourceKey(id);
       const thread = acceptThreadDownload(result, id, requestOwners, { refreshing: true });
-      if (mediaHintsByThread.get(id)?.kind === 'video' || previousCandidateSource !== videoCandidateSourceKey(id)) {
+      const mediaSourceChanged = previousCandidateSource !== videoCandidateSourceKey(id);
+      if (mediaHintsByThread.get(id)?.kind === 'video' || mediaSourceChanged) {
         videoStreamCandidates.delete(id);
         void prepareVideoStreamCandidate(id, true);
       }
-      if (Array.isArray(result.media) && (result.media.length || !mediaByThread.has(id))) mediaByThread.set(id, result.media);
+      // Old assets must not suppress a newly eligible article. Leave mounted media alone.
+      if (result.media.length || mediaSourceChanged || !mediaByThread.has(id)) mediaByThread.set(id, result.media);
       discussionRefreshStates.set(id, { loading: false, message: `Discussion updated · ${thread.comments.length} comments downloaded.`, error: '' });
       updateThreadRowCommentCount(id, thread);
-      if (activeId !== id || ui.readerPanel.hidden) return;
+      if (activeId !== id || ui.readerPanel.hidden || ui.view.hidden) return;
       const currentSection = ui.view.querySelector('#discussion-comments');
       if (!currentSection) return;
       const focusedComment = document.activeElement.closest?.('.comment')?.dataset.commentId || null;
       const focusRefresh = document.activeElement.classList?.contains('discussion-refresh');
       const scrollPosition = window.scrollY;
       currentSection.replaceWith(renderDiscussion(thread));
+      reconcileArticleSlot(thread);
       if (focusedComment) {
         const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
         if (target) target.focus({ preventScroll: true });

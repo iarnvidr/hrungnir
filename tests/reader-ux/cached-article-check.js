@@ -96,11 +96,30 @@ async (page) => {
   await page.evaluate(() => window.__ux.releaseArticle('t3_article'));
   await page.waitForFunction(() => document.querySelector('.reader-article-slot .link-article-body'));
 
+  const refreshDiscussion = async () => {
+    await page.evaluate(() => { window.__ux.previousDiscussion = document.querySelector('#discussion-comments'); });
+    await page.locator('.discussion-refresh').press('Enter');
+    await page.waitForFunction(() => document.querySelector('#discussion-comments') !== window.__ux.previousDiscussion &&
+      document.querySelector('.discussion-refresh-status')?.textContent.startsWith('Discussion updated'));
+  };
+  // Cross a task boundary so the fixture reply and its reader continuations have run.
+  const finishArticle = async () => {
+    const completed = await page.evaluate(() => new Promise(resolve => {
+      const { articles, releaseArticle } = window.__ux;
+      releaseArticle('t3_article');
+      setTimeout(() => resolve(!articles.has('t3_article')), 0);
+    }));
+    assert(completed, 'held article response did not complete');
+  };
+
   // Downloaded search must read local text; a DB error is not a cache miss.
   await page.evaluate(() => window.__ux.articleErrors.add('t3_fixture4'));
   await openDownloaded('t3_fixture4');
   await page.waitForFunction(() => document.querySelector('.reader-article-slot .error-text')?.textContent.includes('database unavailable'));
   assert(await retryLocal.isVisible() && await fetchArticle.count() === 0, 'DB error was presented as a cache miss');
+  const beforeErrorRefresh = (await articleCalls()).length;
+  await refreshDiscussion();
+  assert((await articleCalls()).length === beforeErrorRefresh && await retryLocal.isVisible(), 'same-source refresh retried a local error');
   await page.evaluate(() => {
     window.__ux.articleErrors.delete('t3_fixture4');
     window.__ux.articleDisk.set('t3_fixture4', 'Readable article text already on disk.');
@@ -111,6 +130,57 @@ async (page) => {
   const downloaded = calls.filter(call => call.id === 't3_fixture4');
   assert(downloaded.length === 2 && downloaded.every(call => call.cached_only && call.expected_source === 'https://example.org/story4'),
     'Downloaded search or its explicit retry contacted the publisher');
+
+  // Refresh the same ID while an explicitly requested live article is held.
+  await openDownloaded('t3_article');
+  await waitForMiss();
+  const beforeRefresh = (await articleCalls()).length;
+  await refreshDiscussion();
+  assert((await articleCalls()).length === beforeRefresh && await fetchArticle.isVisible(), 'same-source refresh retried a cache miss');
+  await fetchArticle.click();
+  await page.waitForFunction(() => window.__ux.articles.has('t3_article'));
+  const newSource = 'https://news.example.org/refreshed-story';
+  await page.evaluate(source => {
+    window.__ux.readerHeading = document.querySelector('#thread-view h1');
+    window.__ux.threads.find(thread => thread.id === 't3_article').link_url = source;
+  }, newSource);
+  await refreshDiscussion();
+  await waitForMiss();
+  const [held, replacement, ...extra] = (await articleCalls()).slice(beforeRefresh);
+  assert(held?.expected_source === 'https://example.org/story0' && held.cached_only === false &&
+    replacement?.expected_source === newSource && replacement.cached_only === true && !extra.length,
+    'source refresh did not start one new lookup in the visit’s cached-only mode');
+  assert(await page.evaluate(() => window.__ux.articles.has('t3_article') &&
+    document.querySelector('#thread-view h1') === window.__ux.readerHeading), 'refresh lost the pending reply or redrew the reader');
+  await finishArticle();
+  assert(await body.count() === 0 && await fetchArticle.isVisible(), 'late old-source article replaced the new source’s cache miss');
+
+  // An unchanged URL can also stop qualifying for the article slot.
+  await fetchArticle.click();
+  await page.waitForFunction(() => window.__ux.articles.has('t3_article'));
+  await page.evaluate(() => {
+    window.__ux.mediaHints.t3_article = { kind: 'image', count: 1 };
+    window.__ux.search.refreshedMedia = [{ kind: 'image', name: 'Previous image' }];
+  });
+  await refreshDiscussion();
+  await finishArticle();
+  assert(await page.locator('.reader-article-slot').count() === 0 && (await articleCalls()).length === beforeRefresh + 3,
+    'ineligible refresh kept the article slot or fetched another article');
+  await page.evaluate(() => { delete window.__ux.mediaHints.t3_article; });
+  await refreshDiscussion();
+  assert(await page.locator('.reader-article-slot').count() === 0 && (await articleCalls()).length === beforeRefresh + 3,
+    'downloaded media did not keep the same source ineligible without a hint');
+  const finalSource = 'https://news.example.org/newly-eligible';
+  await page.evaluate(source => {
+    window.__ux.search.refreshedMedia = [];
+    window.__ux.threads.find(thread => thread.id === 't3_article').link_url = source;
+    window.__ux.articleDisk.set('t3_article', 'Refreshed source already on disk.');
+  }, finalSource);
+  await refreshDiscussion();
+  await page.waitForFunction(() => document.querySelector('.reader-article-slot .link-article-body')?.textContent === 'Refreshed source already on disk.');
+  calls = await articleCalls();
+  assert(calls.length === beforeRefresh + 4 && calls.at(-1).cached_only && calls.at(-1).expected_source === finalSource,
+    'newly eligible source did not get a fresh local lookup');
   return {passed: [
     'online automatic load',
     'Library disk hit and isolation from late live reply',
@@ -118,5 +188,8 @@ async (page) => {
     'cached tab restore and explicit fetch',
     'explicit join for matching source',
     'Downloaded local error and disk hit',
+    'same-source refresh does not retry misses or errors',
+    'source refresh fences a pending article and keeps the visit mode',
+    'refresh removes and restores the article slot as eligibility changes',
   ]};
 }
