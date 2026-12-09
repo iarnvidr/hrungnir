@@ -56,10 +56,11 @@ self.addEventListener('fetch', event => {
   if (request.method !== 'GET' || request.headers.has('Authorization') || request.headers.has('Range')) return;
   const url = new URL(request.url);
   url.hash = '';
-  const shellUrl = new URL(url.pathname, self.location.origin).href;
-  if (url.href !== shellUrl) return;
-  if ((url.pathname !== '/' || request.mode !== 'navigate') &&
-      (url.pathname !== '/app.js' || request.destination !== 'script')) return;
+  const { origin } = self.location;
+  const shellUrl = url.href;
+  // Compare full URLs so even a bare '?' disqualifies a request.
+  if ((shellUrl !== `${origin}/` || request.mode !== 'navigate') &&
+      (shellUrl !== `${origin}/app.js` || request.destination !== 'script')) return;
   event.respondWith((async () => {
     // Prefer a live server; never mask its HTTP errors (including on port reuse).
     try {

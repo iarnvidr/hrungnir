@@ -100,7 +100,7 @@
   const viewScrollPositions = new Map();
   const collapsedCommentIds = new Set();
   let scrollView = null;
-  const articleRequests = new Map();
+  const liveArticleRequests = new Map();
   let selectedFlair = '';
   let flairSource = '';
   const cachedThreadOpensInFlight = new Map();
@@ -112,7 +112,7 @@
   let playbackEventWindowStarted = 0;
   let playbackEventWindowCount = 0;
   const inlineExpanded = new Set();
-  const linkArticleStates = new Map();
+  let articleVisit = null;
   const linkPreviewRequests = new Set();
   const linkPreviewCompleted = new Set();
   const discussionRefreshStates = new Map();
@@ -1005,7 +1005,8 @@
       librarySelectedId = id;
       unavailableThreadIds.delete(id);
       if (!threadCache.has(id)) threadCache.set(id, item.thread);
-      ensurePostTab(threadCache.get(id), id, { cachedOnly: true });
+      // Do not change the mode of an existing tab until the cached open succeeds.
+      ensurePostTab(threadCache.get(id), id, { activate: false, cachedOnly: true });
       pendingId = id;
       setFeedback('Opening saved post from the local cache…');
       setStatus('Opening saved post from the local cache…');
@@ -1017,6 +1018,7 @@
         const anchor = typeof commentId === 'string' && /^t1_[A-Za-z0-9_]+$/.test(commentId) ? commentId : id;
         pendingAnchor = anchor;
         ensurePostTab(download.thread, anchor, { cachedOnly: true });
+        beginArticleVisit(id, true);
         draw();
         await focusAnchor(id, anchor, null);
         if (operation !== operationSequence) return;
@@ -1698,13 +1700,18 @@
     return '•';
   }
 
-  function renderLinkArticle(thread) {
-    const state = linkArticleStates.get(thread.id) || { status: 'idle' };
+  function renderLinkArticle(thread, state) {
     const panel = element('section', 'link-article-panel');
     panel.setAttribute('aria-label', `Linked article for ${thread.title}`);
     if (state.status === 'loading') panel.append(element('p', 'small muted', 'Loading readable article…'));
-    else if (state.status === 'error') panel.append(element('p', 'small error-text', state.message || 'Could not load the linked article.'));
-    else if (state.article) {
+    else if (state.status === 'error' || state.status === 'cache_miss') {
+      const miss = state.status === 'cache_miss';
+      panel.append(element('p', miss ? 'small muted' : 'small error-text', miss ? 'No readable article text is available on disk.' : state.message));
+      const action = element('button', 'button secondary', state.retryCached ? 'Retry local lookup' : 'Fetch article');
+      action.type = 'button';
+      action.addEventListener('click', () => void loadArticle(state, state.retryCached === true));
+      panel.append(action);
+    } else if (state.article) {
       panel.append(element('h2', 'link-article-title', state.article.title || thread.title));
       if (state.article.url) panel.append(element('p', 'link-article-domain muted small', safeDomain(state.article.url)));
       const body = element('div', 'link-article-body');
@@ -1714,7 +1721,7 @@
       openSource.type = 'button';
       openSource.addEventListener('click', () => void openWebLink(state.article.url || thread.link_url));
       panel.append(openSource);
-    } else panel.append(element('p', 'small muted', 'Expand to fetch a readable text copy of this link.'));
+    }
     return panel;
   }
 
@@ -1765,25 +1772,82 @@
     } catch (_) { return false; }
   }
 
-  function refreshArticlePanels(thread) {
-    if (activeId === thread.id) {
-      const slot = ui.view.querySelector('.reader-article-slot');
-      if (slot) slot.replaceChildren(renderLinkArticle(thread));
-    }
+  function beginArticleVisit(id, cachedOnly) {
+    articleVisit = { id, cachedOnly, state: null };
   }
 
-  function loadArticle(thread) {
-    if (articleRequests.has(thread.id)) return articleRequests.get(thread.id);
-    if (linkArticleStates.get(thread.id)?.status === 'loaded') return Promise.resolve();
-    linkArticleStates.set(thread.id, { status: 'loading' });
-    refreshArticlePanels(thread);
-    const pending = invoke('fetch_link_article', { id: thread.id }).then((article) => {
-      linkArticleStates.set(thread.id, { status: 'loaded', article: article || {} });
-    }).catch((error) => {
-      linkArticleStates.set(thread.id, { status: 'error', message: `Could not load article. ${explainError(error)}` });
-    }).finally(() => { articleRequests.delete(thread.id); refreshArticlePanels(thread); });
-    articleRequests.set(thread.id, pending);
-    return pending;
+  function eligibleArticleSource(thread) {
+    if (!thread || !isExternalWebLink(thread.link_url) || mediaHintsByThread.has(thread.id) ||
+        mediaByThread.get(thread.id)?.length) return null;
+    return thread.link_url;
+  }
+
+  function reconcileArticleSlot(thread) {
+    if (articleVisit?.id !== thread.id) beginArticleVisit(thread.id, hasCachedPostTab(thread.id));
+    const source = eligibleArticleSource(thread);
+    let slot = ui.view.querySelector('.reader-article-slot');
+    if (!source) {
+      articleVisit.state = null;
+      slot?.remove();
+      return;
+    }
+    if (articleVisit.state?.source !== source) {
+      articleVisit.state = { id: thread.id, source, status: 'idle' };
+    } else if (slot) return; // Leave same-source results and requests alone.
+    const state = articleVisit.state;
+    if (!slot) {
+      slot = element('div', 'reader-article-slot');
+      ui.view.querySelector('.reader-media-slot').before(slot);
+    }
+    if (state.status === 'idle') void loadArticle(state, articleVisit.cachedOnly);
+    else slot.replaceChildren(renderLinkArticle(thread, state));
+  }
+
+  function ownsArticlePanel(state) {
+    return articleVisit?.state === state && activeId === state.id && !ui.view.hidden &&
+      eligibleArticleSource(currentThread()) === state.source;
+  }
+
+  function refreshArticlePanel(state) {
+    if (!ownsArticlePanel(state)) return;
+    const slot = ui.view.querySelector('.reader-article-slot');
+    if (slot) slot.replaceChildren(renderLinkArticle(currentThread(), state));
+  }
+
+  async function loadArticle(state, cachedOnly) {
+    if (!ownsArticlePanel(state) || state.status === 'loading') return;
+    state.status = 'loading';
+    state.retryCached = false;
+    refreshArticlePanel(state);
+    const { id, source } = state;
+    const args = { id, cached_only: cachedOnly, expected_source: source };
+    try {
+      let pending;
+      if (cachedOnly) pending = invoke('fetch_link_article', args);
+      else {
+        const key = JSON.stringify([id, source]);
+        // For a cached visit, only the Fetch article button reaches this branch.
+        pending = liveArticleRequests.get(key);
+        if (!pending) {
+          pending = invoke('fetch_link_article', args);
+          liveArticleRequests.set(key, pending);
+          const clear = () => { if (liveArticleRequests.get(key) === pending) liveArticleRequests.delete(key); };
+          pending.then(clear, clear);
+        }
+      }
+      const result = await pending;
+      if (cachedOnly && result?.status === 'cache_miss') state.status = 'cache_miss';
+      else if (result?.status === 'loaded' && result.source === source && (!cachedOnly || result.cached === true)) {
+        state.status = 'loaded';
+        state.article = result;
+      } else throw new Error('Native command returned an invalid article response.');
+    } catch (error) {
+      state.status = 'error';
+      state.retryCached = cachedOnly;
+      state.message = `${cachedOnly ? 'Could not check the local article cache.' : 'Could not load article.'} ${explainError(error)}`;
+    } finally {
+      refreshArticlePanel(state);
+    }
   }
 
   async function openWebLink(url) {
@@ -1801,6 +1865,7 @@
       return openWebLink(value);
     }
     const id = `t3_${post[2]}`;
+    if (background && hasCachedPostTab(id)) return;
     const known = threadCache.get(id);
     if (known && !unavailableThreadIds.has(id)) {
       if (background) openPostInBackground(known);
@@ -1815,9 +1880,11 @@
       const current = currentDownloadIfSuperseded(result, id, requestOwners);
       const thread = current ? current.thread : acceptThreadDownload(result, id, requestOwners);
       if (!current) mediaByThread.set(id, result.media);
-      ensurePostTab(thread, id, { activate: !background });
-      if (!background && transition === operationSequence) {
+      if (background) ensurePostTab(thread, id, { activate: false });
+      else if (transition === operationSequence) {
         activeId = id;
+        ensurePostTab(thread, id);
+        beginArticleVisit(id, false);
         browseDraftOpen = false;
         pendingAnchor = null;
         draw();
@@ -2329,16 +2396,8 @@
     const body = element('p', 'thread-body');
     appendLinkedText(body, thread.body);
     if (thread.body) ui.view.append(body);
-    const hint = mediaHintsByThread.get(thread.id);
-    const articleLink = isExternalWebLink(thread.link_url) && !hint && !(mediaByThread.get(thread.id) || []).length;
-    if (articleLink) {
-      const articleSlot = element('div', 'reader-article-slot');
-      articleSlot.append(renderLinkArticle(thread));
-      ui.view.append(articleSlot);
-      void loadArticle(thread);
-    }
-    const mediaSlot = element('div', 'reader-media-slot');
-    ui.view.append(mediaSlot);
+    ui.view.append(element('div', 'reader-media-slot'));
+    reconcileArticleSlot(thread);
     refreshReaderMedia(thread.id);
     ui.view.append(renderDiscussion(thread));
     if (focusedComment && !ui.readerPanel.hidden) {
@@ -2544,7 +2603,7 @@
     if (!tab) {
       tab = { id: thread.id, anchor: anchor || thread.id, cachedOnly };
       preferences.postTabs.push(tab);
-    } else {
+    } else if (activate) {
       tab.anchor = anchor || tab.anchor || thread.id;
       tab.cachedOnly = cachedOnly;
     }
@@ -2562,6 +2621,7 @@
       operationSequence++;
       pendingId = null;
       activeId = null;
+      articleVisit = null;
       const next = preferences.postTabs[Math.min(index, preferences.postTabs.length - 1)];
       preferences.activePostId = next ? next.id : null;
       pendingAnchor = null;
@@ -2743,20 +2803,26 @@
       const result = await invoke('fetch_thread', { id, include_media: false, refresh: true });
       const previousCandidateSource = videoCandidateSourceKey(id);
       const thread = acceptThreadDownload(result, id, requestOwners, { refreshing: true });
-      if (mediaHintsByThread.get(id)?.kind === 'video' || previousCandidateSource !== videoCandidateSourceKey(id)) {
+      const mediaSourceChanged = previousCandidateSource !== videoCandidateSourceKey(id);
+      if (mediaHintsByThread.get(id)?.kind === 'video' || mediaSourceChanged) {
         videoStreamCandidates.delete(id);
         void prepareVideoStreamCandidate(id, true);
       }
-      if (Array.isArray(result.media) && (result.media.length || !mediaByThread.has(id))) mediaByThread.set(id, result.media);
+      // Old assets must not suppress a newly eligible article. Leave mounted media alone.
+      if (result.media.length || mediaSourceChanged || !mediaByThread.has(id)) mediaByThread.set(id, result.media);
       discussionRefreshStates.set(id, { loading: false, message: `Discussion updated · ${thread.comments.length} comments downloaded.`, error: '' });
       updateThreadRowCommentCount(id, thread);
-      if (activeId !== id || ui.readerPanel.hidden) return;
+      if (activeId !== id || ui.readerPanel.hidden || ui.view.hidden) return;
       const currentSection = ui.view.querySelector('#discussion-comments');
       if (!currentSection) return;
       const focusedComment = document.activeElement.closest?.('.comment')?.dataset.commentId || null;
       const focusRefresh = document.activeElement.classList?.contains('discussion-refresh');
       const scrollPosition = window.scrollY;
       currentSection.replaceWith(renderDiscussion(thread));
+      reconcileArticleSlot(thread);
+      // Adopt new media hints/assets without interrupting an already mounted player.
+      const mediaContent = ui.view.querySelector('.reader-media-slot')?.firstElementChild;
+      if (!mediaContent || mediaContent.classList.contains('reader-media-pending')) refreshReaderMedia(id);
       if (focusedComment) {
         const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
         if (target) target.focus({ preventScroll: true });
@@ -2935,6 +3001,7 @@
       hydrateListings(result);
     }
     activeId = selectedId && loadedThreadIds.has(selectedId) ? selectedId : null;
+    if (articleVisit?.id !== activeId) articleVisit = null;
     pendingAnchor = selectedAnchor || null;
     lastSavedPosition = result.position ? `${result.position[0]}:${result.position[1]}` : null;
     renderPostTabs();
@@ -3842,6 +3909,7 @@
     if (unavailableThreadIds.has(id)) {
       if (preferences.postTabs.some((tab) => tab.id === id)) {
         activeId = id;
+        articleVisit = null;
         preferences.activePostId = id;
         savePreferences();
         renderPostTabs();
@@ -3859,11 +3927,11 @@
     const tab = preferences.postTabs.find((item) => item.id === id);
     const cachedOnly = Boolean(intent === 'restore' && tab && tab.cachedOnly);
     const pendingDownload = cachedOnly ? getCachedThreadDownload(id) : getPostDownload(id);
-    if (tab && !cachedOnly) tab.cachedOnly = false;
     activeId = id;
     browseDraftOpen = false;
     loadedThreadIds.add(id);
     ensurePostTab(selected, anchor, { cachedOnly });
+    beginArticleVisit(id, cachedOnly);
     pendingAnchor = anchor !== id ? anchor : null;
     if (switchToReader) setTab('reader');
     draw();
@@ -3928,7 +3996,12 @@
     return pending;
   }
 
+  function hasCachedPostTab(id) {
+    return preferences.postTabs.some((tab) => tab.id === id && tab.cachedOnly);
+  }
+
   function openPostInBackground(thread) {
+    if (hasCachedPostTab(thread.id)) return;
     ensurePostTab(thread, thread.id, { activate: false });
     void getPostDownload(thread.id).then(() => renderPostTabs()).catch((error) => toast(`Could not load background post. ${explainError(error)}`));
   }
@@ -3971,6 +4044,7 @@
       activeId = id;
       pendingAnchor = anchor;
       ensurePostTab(thread, anchor, { cachedOnly: true });
+      beginArticleVisit(id, true);
       draw();
       await focusAnchor(id, anchor, null);
       setFeedback('');
@@ -4148,6 +4222,7 @@
       pendingId = null;
       pendingAnchor = link.anchor || link.id;
       ensurePostTab(thread, pendingAnchor);
+      beginArticleVisit(link.id, false);
       draw();
       await focusAnchor(link.id, pendingAnchor, null);
       setTab('reader');

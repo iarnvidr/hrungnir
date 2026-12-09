@@ -27,6 +27,7 @@ def click(selector):
 
 def main():
     results = {}
+    article_open = '[data-thread-id="t3_articlecheck"] .thread-open'
     try:
         s.start_app()
         s.wait(lambda: s.execute('return !document.querySelector("#browse-submit").disabled'))
@@ -42,16 +43,18 @@ def main():
         s.stop_app()
         s.start_app()
         s.wait(lambda: s.execute('return !document.querySelector("#browse-submit").disabled'))
-        s.wait(lambda:s.execute('return !!document.querySelector("[data-thread-id=t3_articlecheck] .link-article-toggle")'))
+        s.wait(lambda: s.execute('return !!document.querySelector(arguments[0])', [article_open]))
         s.wait(lambda:s.execute('const i=document.querySelector("[data-preview-for=t3_articlecheck] img");return i?.complete && i.naturalWidth>0'))
         results['local_listing_thumbnail'] = True
-        click('[data-thread-id=t3_articlecheck] .link-article-toggle')
-        s.wait(lambda:s.execute('return document.querySelector(".link-article-body")?.textContent.includes("documentation")'), 45)
-        article = s.invoke('fetch_link_article', {'id':'t3_articlecheck'})
-        assert article['cached'] and article['url'].startswith('https://example.org')
+        click(article_open)
+        s.wait(lambda: s.execute('return document.querySelector(".reader-article-slot .link-article-body")?.textContent.includes("documentation")'), 45)
+        article = s.invoke('fetch_link_article', {'id': thread['id'], 'cached_only': True, 'expected_source': thread['link_url']})
+        assert article['status'] == 'loaded' and article['cached'] is True
+        assert article['source'] == thread['link_url'] and article['url'].startswith('https://example.org')
         assert not any(item['id']=='t3_articlecheck' for item in s.invoke('library_state')['items'])
         results['inline_article_and_disk_cache_without_library_save'] = True
         s.screenshot(OUT / 'article.png')
+        click('#tab-browse')
         before = s.proxy_requests(s.invoke('app_diagnostics'))
         s.execute('const started=performance.now();window.__cacheSuggestionMs=null;const observer=new MutationObserver(()=>{if(document.querySelector(".cache-search-hit[data-thread-id=t3_articlecheck]")){window.__cacheSuggestionMs=performance.now()-started;observer.disconnect()}});observer.observe(document.querySelector("#cache-search-results"),{childList:true,subtree:true});const i=document.querySelector("#cache-search-input");i.value="Lamine Yamal";i.dispatchEvent(new Event("input",{bubbles:true}))')
         time.sleep(.5)

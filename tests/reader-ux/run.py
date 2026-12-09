@@ -37,6 +37,7 @@ CHECKS = (
     "search-recovery-check.js",
     "search-paging-check.js",
     "focused-replies-check.js",
+    "cached-article-check.js",
 )
 
 

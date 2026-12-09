@@ -6,8 +6,11 @@ use reddit_offline::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    future::Future,
+    io::Read,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
 
@@ -77,19 +80,127 @@ struct ArticleCache {
     url: String,
 }
 
-#[tauri::command]
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ArticleResult {
+    Loaded {
+        source: String,
+        title: String,
+        body: String,
+        url: String,
+        cached: bool,
+    },
+    CacheMiss,
+}
+
+impl ArticleCache {
+    fn loaded(self, cached: bool) -> ArticleResult {
+        ArticleResult::Loaded {
+            source: self.source,
+            title: self.title,
+            body: self.body,
+            url: self.url,
+            cached,
+        }
+    }
+}
+
+fn external_article_source(source: &str) -> Result<(), String> {
+    let url = reddit_offline::linked_content::public_url(source)?;
+    if url
+        .host_str()
+        .is_some_and(|host| host == "reddit.com" || host.ends_with(".reddit.com"))
+    {
+        return Err("Open this Reddit post through its comments instead".into());
+    }
+    Ok(())
+}
+
+fn read_article_cache(path: &Path, source: &str, now: i64, hours: Option<u32>) -> Option<ArticleCache> {
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    reddit_offline::library_bundle::no_symlinks(path).ok()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let saved: ArticleCache = serde_json::from_slice(&bytes).ok()?;
+    (saved.source == source
+        && saved.captured_at > 0
+        && saved.captured_at <= now
+        && hours.is_none_or(|hours| now - saved.captured_at < i64::from(hours) * 3600)
+        && !saved.body.trim().is_empty()
+        && reddit_offline::linked_content::public_url(&saved.url).is_ok())
+    .then_some(saved)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn fetch_link_article(
     store: State<'_, DesktopStore>,
     links: State<'_, LinkStore>,
     id: String,
-) -> Result<serde_json::Value, String> {
+    cached_only: bool,
+    expected_source: String,
+) -> Result<ArticleResult, String> {
+    article_operation(
+        store.inner(),
+        &links.root,
+        &links.article_gate,
+        id,
+        cached_only,
+        expected_source,
+        |source| async move { reddit_offline::linked_content::read_article(&source).await },
+    )
+    .await
+}
+
+async fn article_operation<F>(
+    store: &DesktopStore,
+    root: &Path,
+    article_gate: &tokio::sync::Mutex<()>,
+    id: String,
+    cached_only: bool,
+    expected_source: String,
+    fetch: impl FnOnce(String) -> F,
+) -> Result<ArticleResult, String>
+where
+    F: Future<Output = Result<reddit_offline::linked_content::Article, String>>,
+{
     if !id.starts_with("t3_")
-        || id.len() > 128
+        || !(4..=128).contains(&id.len())
         || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return Err("Invalid post identity".into());
     }
-    let _gate = links.article_gate.lock().await;
+    let directory = root.join("articles");
+    let path = directory.join(format!("{id}.json"));
+    if cached_only {
+        if external_article_source(&expected_source).is_err() {
+            return Ok(ArticleResult::CacheMiss);
+        }
+        let store = store.clone();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        return tauri::async_runtime::spawn_blocking(move || {
+            let policy = store
+                .retained_article_policy(&id, &expected_source, deadline)
+                .map_err(|error| error.to_string())?;
+            Ok(policy
+                .and_then(|(now, hours)| read_article_cache(&path, &expected_source, now, hours))
+                .map_or(ArticleResult::CacheMiss, |saved| saved.loaded(true)))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    let _gate = article_gate.lock().await;
     let thread = store
         .read(&id)
         .map_err(|e| e.to_string())?
@@ -97,13 +208,10 @@ pub async fn fetch_link_article(
     let source = thread
         .link_url
         .ok_or("This post has no external article link")?;
-    let url = reddit_offline::linked_content::public_url(&source)?;
-    if url
-        .host_str()
-        .is_some_and(|host| host == "reddit.com" || host.ends_with(".reddit.com"))
-    {
-        return Err("Open this Reddit post through its comments instead".into());
+    if thread.id != id || source != expected_source {
+        return Err("The linked article changed; reopen the post to read it".into());
     }
+    external_article_source(&source)?;
     let cache = reddit_offline::Cache::open(store.path()).map_err(|e| e.to_string())?;
     let policy = if cache.is_protected(&id).map_err(|e| e.to_string())? {
         None
@@ -122,28 +230,13 @@ pub async fn fetch_link_article(
             .unwrap_or(Some(cache.post_cache_hours().map_err(|e| e.to_string())?))
     };
     drop(cache);
-    let directory = links.root.join("articles");
-    reddit_offline::library_bundle::no_symlinks(&directory).map_err(|e| e.to_string())?;
-    let path = directory.join(format!("{id}.json"));
     reddit_offline::library_bundle::no_symlinks(&path).map_err(|e| e.to_string())?;
     let now = (reddit_offline::diagnostics::now_ms() / 1000) as i64;
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(saved) = serde_json::from_slice::<ArticleCache>(&bytes) {
-                if saved.source == source
-                    && policy.is_none_or(|hours| {
-                        now.saturating_sub(saved.captured_at) < i64::from(hours) * 3600
-                    })
-                {
-                    return Ok(
-                        serde_json::json!({"title":saved.title,"body":saved.body,"url":saved.url,"cached":true}),
-                    );
-                }
-            }
-        }
+    if let Some(saved) = read_article_cache(&path, &source, now, policy) {
+        return Ok(saved.loaded(true));
     }
-    let started = std::time::Instant::now();
-    let article = reddit_offline::linked_content::read_article(&source).await?;
+    let started = Instant::now();
+    let article = fetch(source.clone()).await?;
     let saved = ArticleCache {
         source,
         captured_at: now,
@@ -190,7 +283,7 @@ pub async fn fetch_link_article(
         "article.read",
         serde_json::json!({"thread_id":id,"elapsed_ms":started.elapsed().as_millis(),"body_bytes":saved.body.len()}),
     );
-    Ok(serde_json::json!({"title":saved.title,"body":saved.body,"url":saved.url,"cached":false}))
+    Ok(saved.loaded(false))
 }
 
 static WINDOW_ID: AtomicU64 = AtomicU64::new(1);
@@ -250,4 +343,177 @@ pub async fn open_web_link(app: tauri::AppHandle, url: String) -> Result<String,
         serde_json::json!({"window":result,"persistent_profile":false}),
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reddit_offline::{desktop::PAYLOAD_BUDGET, Cache, Thread};
+    use rusqlite::Connection;
+    use std::{fs, future, sync::atomic::AtomicUsize};
+
+    const ID: &str = "t3_article";
+    const SOURCE: &str = "https://example.org/article";
+    const BODY: &str =
+        "Readable article text already on disk. It should not depend on the publisher being reachable.";
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let mut nonce = [0; 8];
+            getrandom::fill(&mut nonce).unwrap();
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("hrungnir-article-{:016x}", u64::from_ne_bytes(nonce)));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn local_article_uses_valid_disk_text_without_waiting_or_writing() {
+        tauri::async_runtime::block_on(async {
+            let dir = TestDir::new();
+            let root = &dir.0;
+            let store = DesktopStore::new(root.join("cache.sqlite"));
+            let now = (reddit_offline::diagnostics::now_ms() / 1000) as i64;
+            let group = |id: &str, hours| reddit_offline::organization::SubredditGroup {
+                id: id.into(),
+                name: id.into(),
+                subreddits: vec![id.into()],
+                post_cache_hours: hours,
+                watched_media_hours: None,
+            };
+            let mut cache = Cache::open(store.path()).unwrap();
+            cache.set_post_cache_hours(1).unwrap();
+            cache.put_group(&group("longer", Some(10))).unwrap();
+            cache.put_group(&group("forever", None)).unwrap();
+            for (id, subreddit, age_hours, keep) in [
+                (ID, "longer", 3, false),
+                ("t3_expired", "test", 3, false),
+                ("t3_fresh", "test", 0, false),
+                ("t3_kept", "test", 100, true),
+                ("t3_protected", "forever", 100, false),
+                ("t3_absent_article", "test", 0, false),
+            ] {
+                let thread: Thread = serde_json::from_value(serde_json::json!({
+                    "id": id, "subreddit": subreddit, "source": "proxy", "title": "Post title",
+                    "body": "", "captured_at": now - age_hours * 3600,
+                    "link_url": SOURCE, "comments": [], "missing": [],
+                }))
+                .unwrap();
+                cache.import(&thread, PAYLOAD_BUDGET).unwrap();
+                if keep {
+                    cache.save_item(id, "post", "Tests", true).unwrap();
+                }
+            }
+            drop(cache);
+            let db = Connection::open(store.path()).unwrap();
+            // Writable Cache::open would restore the trigger and remove the orphan;
+            // DesktopStore::read would also prune the expired post.
+            db.execute_batch(
+                "DROP TRIGGER organization_delete;
+                 INSERT INTO saved_items VALUES('t3_orphan','post','Tests',0,1);
+                 INSERT INTO threads
+                   SELECT 't3_wrong_payload',captured_at,bytes,payload FROM threads WHERE id='t3_article';
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+            let before = fs::read(store.path()).unwrap();
+            let gate = tokio::sync::Mutex::new(());
+            let gate_guard = gate.lock().await;
+            let publisher_calls = AtomicUsize::new(0);
+            let lookup = |id: &str, source: &str| {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    article_operation(
+                        &store,
+                        root,
+                        &gate,
+                        id.into(),
+                        true,
+                        source.into(),
+                        |_| {
+                            publisher_calls.fetch_add(1, Ordering::SeqCst);
+                            future::ready(Err("unexpected publisher request".into()))
+                        },
+                    ),
+                )
+            };
+            let article_dir = root.join("articles");
+            let absent = lookup("t3_absent_article", SOURCE).await.unwrap().unwrap();
+            assert!(matches!(absent, ArticleResult::CacheMiss));
+            assert!(!article_dir.exists());
+            fs::create_dir(&article_dir).unwrap();
+            let write = |id: &str, source: &str, captured_at, body: &str| {
+                let file = article_dir.join(format!("{id}.json"));
+                let bytes = serde_json::to_vec(&ArticleCache {
+                    source: source.into(),
+                    captured_at,
+                    title: "Article title".into(),
+                    body: body.into(),
+                    url: "https://example.net/final".into(),
+                })
+                .unwrap();
+                fs::write(&file, &bytes).unwrap();
+                (file, bytes)
+            };
+            for id in [ID, "t3_kept", "t3_protected"] {
+                let (file, bytes) = write(id, SOURCE, now - 2 * 3600, BODY);
+                let loaded = lookup(id, SOURCE)
+                    .await
+                    .expect("cache lookup waited for the live gate")
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(loaded).unwrap(),
+                    serde_json::json!({
+                        "status": "loaded", "source": SOURCE, "title": "Article title", "body": BODY,
+                        "url": "https://example.net/final", "cached": true,
+                    }),
+                );
+                assert_eq!(fs::read(file).unwrap(), bytes);
+            }
+            let stale = lookup(ID, "https://example.org/stale").await.unwrap().unwrap();
+            assert!(matches!(stale, ArticleResult::CacheMiss));
+            for (id, source, timestamp, body) in [
+                ("t3_expired", SOURCE, now, BODY), // article fresh, post expired
+                ("t3_fresh", SOURCE, now - 2 * 3600, BODY), // post fresh, article expired
+                ("t3_fresh", "https://example.org/changed", now, BODY),
+                ("t3_fresh", SOURCE, now + 3600, BODY),
+                ("t3_fresh", SOURCE, now, " \n "),
+                ("t3_missing", SOURCE, now, BODY),
+                ("t3_wrong_payload", SOURCE, now, BODY),
+            ] {
+                let (file, bytes) = write(id, source, timestamp, body);
+                let miss = lookup(id, SOURCE)
+                    .await
+                    .expect("cache miss waited for the live gate")
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(miss).unwrap(),
+                    serde_json::json!({"status": "cache_miss"}),
+                    "{id}",
+                );
+                assert_eq!(fs::read(file).unwrap(), bytes);
+                assert!(!article_dir.join(format!("{id}.part")).exists());
+            }
+            assert_eq!(publisher_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(fs::read(store.path()).unwrap(), before);
+            db.execute_batch("ROLLBACK; DROP TABLE app_settings;").unwrap();
+            let broken = fs::read(store.path()).unwrap();
+            let error = lookup(ID, SOURCE).await.unwrap().unwrap_err();
+            assert!(error.contains("app_settings"), "{error}");
+            assert_eq!(fs::read(store.path()).unwrap(), broken);
+            assert_eq!(publisher_calls.load(Ordering::SeqCst), 0);
+            drop(gate_guard);
+        });
+    }
 }

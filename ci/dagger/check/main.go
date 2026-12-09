@@ -43,12 +43,25 @@ func (m *HrungnirCi) CoreRustTests(ctx context.Context, source *dagger.Directory
 
 // TauriTests runs Tauri clippy and the local API and acquisition tests.
 func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (string, error) {
-	return rustContainer(source).
+	const testName = "web_links::tests::local_article_uses_valid_disk_text_without_waiting_or_writing"
+	stdout, err := rustContainer(source).
 		WithExec([]string{"cargo", "clippy", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--all-targets"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "browser_api"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "focused_comment_tests"}).
-		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "search_pages::tests"}).Stdout(ctx)
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "search_pages::tests"}).
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", testName, "--", "--exact", "--color", "never"}).Stdout(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	const want = "test " + testName + " ... ok"
+	for _, line := range strings.Split(stdout, "\n") {
+		if line == want {
+			return stdout, nil
+		}
+	}
+	return "", fmt.Errorf("Tauri test did not report success: expected stdout line %q", want)
 }
 
 // Hygiene runs packaging policy checks.
