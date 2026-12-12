@@ -168,9 +168,8 @@ def main():
             committing = True
             if cancelled:
                 return 130
-            if status == 0:
-                (directory / '.result.tmp').replace(directory / 'result.json')
-            return status
+            if status:
+                return status
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -181,7 +180,11 @@ def main():
                 except subprocess.TimeoutExpired:
                     worker.kill()
                     worker.wait()
-            (directory / '.result.tmp').unlink(missing_ok=True)
+            if not committing or cancelled or status != 0:
+                (directory / '.result.tmp').unlink(missing_ok=True)
+        # Publish last, after all fallible cleanup.
+        (directory / '.result.tmp').replace(directory / 'result.json')
+        return 0
     parent = os.environ.get('HRUNGNIR_LIBRARY_PARENT_NETNS')
     if not parent or parent == namespace:
         raise ValueError('Network namespace was not isolated')

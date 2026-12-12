@@ -78,7 +78,9 @@ class TraceTests(unittest.TestCase):
                     mock.patch.object(guard.signal, 'signal', side_effect=handlers.__setitem__), \
                     mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
                     mock.patch.object(guard.subprocess, 'Popen', return_value=worker), \
-                    mock.patch.object(pathlib.Path, 'replace', replace):
+                    mock.patch.object(pathlib.Path, 'replace', replace), \
+                    mock.patch.object(guard.sys.stdout, 'write', side_effect=BrokenPipeError), \
+                    mock.patch.object(pathlib.Path, 'unlink', side_effect=PermissionError):
                 self.assertEqual(guard.main(), 0)
             self.assertEqual((directory / 'result.json').read_text(), '{}')
 
