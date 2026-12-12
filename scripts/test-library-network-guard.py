@@ -88,6 +88,7 @@ class TraceTests(unittest.TestCase):
                 self.assertEqual(guard.main(), 130)
             self.assertFalse((directory / 'result.json').exists())
             self.assertFalse((directory / '.result.tmp').exists())
+            self.assertFalse((directory / 'profiles').exists())
 
     def test_live_worker_cancellation_relay_then_fallback(self):
         for graceful in (True, False):
@@ -129,6 +130,30 @@ class TraceTests(unittest.TestCase):
                 self.assertEqual(worker.kill.call_count, int(not graceful))
                 self.assertFalse((directory / 'result.json').exists())
 
+    def test_worker_exit_seen_by_poll_cleans_scratch(self):
+        for polls in ([130], [None, 130]):
+            with self.subTest(polls=polls), tempfile.TemporaryDirectory() as work:
+                directory = pathlib.Path(work)
+                handlers = {}
+                worker = mock.Mock()
+                worker.poll.side_effect = polls
+
+                def wait(*, timeout):
+                    if timeout == .2:
+                        (directory / 'profiles' / 'xdg-test').mkdir()
+                        handlers[guard.signal.SIGINT](guard.signal.SIGINT, None)
+                    raise guard.subprocess.TimeoutExpired('worker', timeout)
+
+                worker.wait.side_effect = wait
+                with mock.patch.object(guard.sys, 'argv', [guard.__file__]), \
+                        mock.patch.object(guard.signal, 'signal', side_effect=handlers.__setitem__), \
+                        mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
+                        mock.patch.object(guard.subprocess, 'Popen', return_value=worker):
+                    self.assertEqual(guard.main(), 130)
+                worker.terminate.assert_not_called()
+                self.assertFalse((directory / 'profiles').exists())
+                self.assertFalse((directory / 'result.json').exists())
+
     def test_cancellation_after_commit_point_keeps_result(self):
         handlers = {}
         worker = mock.Mock()
@@ -157,7 +182,6 @@ class TraceTests(unittest.TestCase):
     def test_cleanup_failure_prevents_publication(self):
         worker = mock.Mock()
         worker.wait.return_value = 0
-        worker.poll.side_effect = PermissionError('injected cleanup failure')
         with tempfile.TemporaryDirectory() as work:
             directory = pathlib.Path(work)
             (directory / '.result.tmp').write_text('{}')
@@ -165,6 +189,7 @@ class TraceTests(unittest.TestCase):
                     mock.patch.object(guard.signal, 'signal'), \
                     mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
                     mock.patch.object(guard.subprocess, 'Popen', return_value=worker), \
+                    mock.patch.object(guard.shutil, 'rmtree', side_effect=PermissionError('injected cleanup failure')), \
                     mock.patch.object(pathlib.Path, 'replace') as publish:
                 with self.assertRaisesRegex(PermissionError, 'injected cleanup failure'):
                     guard.main()

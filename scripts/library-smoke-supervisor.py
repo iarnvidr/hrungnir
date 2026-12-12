@@ -157,8 +157,9 @@ def main():
         return subprocess.call(['dbus-run-session', '--', 'xvfb-run', '-a', sys.executable,
                                 __file__, '--inside-display'])
     run_dir = pathlib.Path(os.environ['HRUNGNIR_LIBRARY_RUN_DIR'])
-    with (tempfile.TemporaryDirectory(prefix='xdg-', dir=run_dir / 'profiles') as work,
-          contextlib.ExitStack() as stack):
+    # Only the outer guard removes scratch after confirmed namespace exit.
+    work = pathlib.Path(tempfile.mkdtemp(prefix='xdg-', dir=run_dir / 'profiles'))
+    with contextlib.ExitStack() as stack:
         def child(command, env):
             process = subprocess.Popen(command, env=env, start_new_session=True)
             stack.callback(stop, process)
@@ -171,7 +172,7 @@ def main():
         for offset, label in enumerate(('source', 'restored')):
             env = dict(base_env)
             for variable in ('XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
-                directory = pathlib.Path(work) / label / variable
+                directory = work / label / variable
                 directory.mkdir(mode=0o700, parents=True)
                 env[variable] = str(directory)
             try:

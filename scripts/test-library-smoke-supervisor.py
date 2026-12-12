@@ -76,7 +76,7 @@ class CancellationTests(unittest.TestCase):
                   mock.patch.object(supervisor.urllib.request, 'build_opener', return_value=opener)):
                 self.assertEqual(supervisor.main(), 130)
             self.assertTrue(profiles)
-            self.assertFalse(any(path.exists() for path in profiles))
+            self.assertTrue(all(path.exists() for path in profiles))
             return events
 
     def test_driver_status_deadline_unwinds_production_stack(self):

@@ -228,7 +228,9 @@ def main():
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
-            if worker is not None and worker.poll() is None and cancelled:
+            if worker is not None and wrapper_status is None:
+                wrapper_status = worker.poll()
+            if worker is not None and wrapper_status is None and cancelled:
                 # The supervisor polls this private file and interrupts the journey
                 # while its WebDrivers are still alive. The namespace is the fallback.
                 try:
@@ -236,7 +238,9 @@ def main():
                     wrapper_status = worker.wait(timeout=10)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-            if worker is not None and worker.poll() is None:
+            if worker is not None and wrapper_status is None:
+                wrapper_status = worker.poll()
+            if worker is not None and wrapper_status is None:
                 forced = True
                 worker.terminate()
                 try:
