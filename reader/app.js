@@ -46,9 +46,23 @@
   };
 
   const tauri = window.__TAURI__;
-  const invoke = tauri && tauri.core && typeof tauri.core.invoke === 'function'
+  const nativeInvoke = tauri && tauri.core && typeof tauri.core.invoke === 'function'
     ? tauri.core.invoke.bind(tauri.core)
     : null;
+  const positionReads = new WeakMap();
+  let positionReadSequence = 0;
+  let acceptedPositionRead = 0;
+  const invoke = nativeInvoke && (async (command, args) => {
+    const read = ++positionReadSequence;
+    const save = positionSaveSequence;
+    const startedDuringSave = pendingPositionSaves > 0;
+    const result = await nativeInvoke(command, args);
+    const incoming = result?.snapshot ?? result;
+    if (incoming && Array.isArray(incoming.threads) && Object.hasOwn(incoming, 'position')) {
+      positionReads.set(incoming, { read, save, startedDuringSave });
+    }
+    return result;
+  });
   let snapshot = null;
   let redditSearch = null;
   let redditSearchSequence = 0;
@@ -89,6 +103,7 @@
   let keyboardNavigationSequence = 0;
   let lastSavedPosition = null;
   let positionSaveSequence = 0;
+  let pendingPositionSaves = 0;
   let explicitAnchorGeneration = 0;
   let diagnosticData = null;
   let trustCommandInFlight = false;
@@ -1987,13 +2002,17 @@
     const tab = preferences.postTabs.find((item) => item.id === threadId);
     if (tab) { tab.anchor = anchor; savePreferences(); }
     try {
+      pendingPositionSaves++;
       await invoke('save_position', { id: threadId, anchor });
+      if (save === positionSaveSequence && snapshot) snapshot.position = [threadId, anchor];
     } catch (error) {
       if (save !== positionSaveSequence || lastSavedPosition !== key) return;
       lastSavedPosition = null;
       if (visit === searchVisitGeneration && operation === operationSequence) {
         toast(`Could not save reading position: ${explainError(error)}`);
       }
+    } finally {
+      pendingPositionSaves--;
     }
   }
 
@@ -2090,10 +2109,13 @@
     section.append(card, childList);
     section.addEventListener('click', (event) => {
       if (event.target.closest('button') || event.target.closest('.comment') !== section) return;
-      focusAnchor(thread.id, comment.id, section);
+      explicitAnchorGeneration++;
+      void focusAnchor(thread.id, comment.id, section);
     });
     section.addEventListener('focusin', (event) => {
-      if (event.target === section) focusAnchor(thread.id, comment.id, section);
+      if (event.target !== section) return;
+      explicitAnchorGeneration++;
+      void focusAnchor(thread.id, comment.id, section);
     });
     return section;
   }
@@ -2485,7 +2507,7 @@
     const operation = operationSequence;
     if (sharedAnchor && anchor === thread.id) ui.view.focus({ preventScroll: true });
     if (anchor && anchor !== thread.id) requestAnimationFrame(() => {
-      if (ui.readerPanel.hidden || activeId !== thread.id || visit !== searchVisitGeneration ||
+      if (ui.readerPanel.hidden || ui.view.hidden || activeId !== thread.id || visit !== searchVisitGeneration ||
           operation !== operationSequence || anchorGeneration !== explicitAnchorGeneration) return;
       // Discussion refresh can replace the comment section within the same visit.
       const selector = `[data-comment-id="${CSS.escape(anchor)}"]`;
@@ -2769,8 +2791,6 @@
         listingBySubreddit.set(subreddit, listing.map((item) => item.id === id ? thread : item));
       }
     }
-    // A download can carry a position captured before a local save.
-    if (!positionSaveSequence) lastSavedPosition = snapshot.position ? `${snapshot.position[0]}:${snapshot.position[1]}` : null;
     refreshDiagnostics(snapshot);
     renderPostTabs();
     if (fetchPreviews) requestLinkPreviews(result.snapshot.threads);
@@ -2795,7 +2815,16 @@
       previews[id] = { ...previous, ...preview };
       if (previous && previous.thumbnail && !(preview && preview.thumbnail)) previews[id].thumbnail = previous.thumbnail;
     }
-    return { ...(snapshot || {}), ...incoming, ...snapshotOverrides, link_previews: previews, media_hints: Object.fromEntries(mediaHintsByThread) };
+    // Reject positions from reads that overlapped a save or predate a newer accepted read.
+    let position = snapshot?.position ?? null;
+    const stamp = positionReads.get(incoming);
+    if (stamp && !stamp.startedDuringSave && !pendingPositionSaves &&
+        stamp.save === positionSaveSequence && stamp.read > acceptedPositionRead) {
+      acceptedPositionRead = stamp.read;
+      position = incoming.position;
+      lastSavedPosition = position ? `${position[0]}:${position[1]}` : null;
+    }
+    return { ...(snapshot || {}), ...incoming, ...snapshotOverrides, position, link_previews: previews, media_hints: Object.fromEntries(mediaHintsByThread) };
   }
 
   function isSubredditListingThread(thread) {
@@ -3101,7 +3130,6 @@
     activeId = selectedId && loadedThreadIds.has(selectedId) ? selectedId : null;
     if (articleVisit?.id !== activeId) articleVisit = null;
     pendingAnchor = selectedAnchor || null;
-    lastSavedPosition = result.position ? `${result.position[0]}:${result.position[1]}` : null;
     renderPostTabs();
     draw();
     requestLinkPreviews(snapshot.threads);
@@ -4050,9 +4078,7 @@
       draw();
       if (!ui.readerPanel.hidden) window.scrollTo(0, readerScroll);
       recordClientEvent('reader_render', performance.now() - renderStartedAt, downloadedThread.comments.length + download.media.length);
-      const visit = searchVisitGeneration;
-      await focusAnchor(id, anchor, null);
-      if (transition !== operationSequence || visit !== searchVisitGeneration) return;
+      void focusAnchor(id, anchor, null);
       setFeedback('');
       const elapsed = performance.now() - startedAt;
       recordClientEvent('post_fetch', elapsed, downloadedThread.comments.length + download.media.length);
@@ -4166,9 +4192,7 @@
       ensurePostTab(thread, anchor, { cachedOnly: true });
       beginArticleVisit(id, true);
       draw();
-      const visit = searchVisitGeneration;
-      await focusAnchor(id, anchor, null);
-      if (transition !== operationSequence || visit !== searchVisitGeneration) return;
+      void focusAnchor(id, anchor, null);
       setFeedback('');
       recordClientEvent('cache_search_open', performance.now() - startedAt, media.length);
       setStatus('Opened cached post · no source fetch', 'ready');
