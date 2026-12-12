@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import socket
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ IP = re.compile(r'sin_addr=inet_addr\(("[0-9.]+")\)|inet_pton\(AF_INET6, ("[0-9A
 
 def check_trace(text):
     pending = {}
+    loopback = 0
     for line in text.splitlines():
         resumed = RESUMED.match(line)
         if resumed:
@@ -41,6 +43,8 @@ def check_trace(text):
         if line.endswith('<unfinished ...>'):
             pending[pid and pid.strip(), name] = line.removesuffix('<unfinished ...>')
             continue
+        if not re.search(r'\)\s+=\s+(?:-?\d+|\?)(?:\s|$)', line):
+            raise ValueError('Truncated network syscall record')
         # Keep only address literals when removing quoted syscall payloads.
         structural = QUOTED.sub(lambda match: match[0] if re.fullmatch(r'"[0-9A-Fa-f:.]+"', match[0]) else '""', line)
         addresses = list(SOCKADDR.finditer(structural))
@@ -66,8 +70,11 @@ def check_trace(text):
                 raise ValueError('Socket address family mismatch')
             if not (getattr(address, 'ipv4_mapped', None) or address).is_loopback:
                 raise ValueError(f'Non-loopback destination: {address}')
+            loopback += 1
     if pending:
         raise ValueError('Incomplete network trace')
+    if not loopback:
+        raise ValueError('Network trace has no classified loopback destinations')
 
 
 def trace(directory, command, env=None):
@@ -81,7 +88,8 @@ def trace(directory, command, env=None):
 
 
 def controls(directory):
-    code = '''import socket, sys
+    code = '''import socket
+import signal, sys
 for family, kind, address in [(socket.AF_INET, socket.SOCK_STREAM, sys.argv[1]),
                               (socket.AF_INET6, socket.SOCK_DGRAM, sys.argv[2])]:
     with socket.socket(family, kind) as sock:
@@ -115,9 +123,29 @@ def main():
     if sys.argv[1:] != ['--inside-namespace']:
         if sys.argv[1:]:
             raise SystemExit('Usage: python3 scripts/library-network-guard.py')
-        return subprocess.call(['unshare', '--user', '--map-root-user', '--net', '--pid', '--fork', '--kill-child', '--mount-proc', '--',
-                                sys.executable, __file__, '--inside-namespace'],
-                               env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace})
+        def cancel(_signum, _frame):
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, cancel)
+        worker = None
+        try:
+            worker = subprocess.Popen(['unshare', '--user', '--map-root-user', '--net', '--pid',
+                                       '--fork', '--kill-child', '--mount-proc', '--',
+                                       sys.executable, __file__, '--inside-namespace'],
+                                      env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace})
+            return worker.wait()
+        except KeyboardInterrupt:
+            return 130
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if worker is not None and worker.poll() is None:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
     parent = os.environ.get('HRUNGNIR_LIBRARY_PARENT_NETNS')
     if not parent or parent == namespace:
         raise ValueError('Network namespace was not isolated')
@@ -138,7 +166,10 @@ def main():
             if result.get('second_profile_native_restore_reader_discussion') is not True:
                 raise ValueError('Missing cold-profile Reader evidence')
             result.update(status='passed', external_ip_attempts=0)
-            (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+            staged = directory / '.result.tmp'
+            staged.write_text(json.dumps(result, indent=2) + '\n')
+            (directory / 'provisional.json').unlink()
+            staged.replace(directory / 'result.json')
             print(f'PASS: {directory / "result.json"}')
         return status
     finally:

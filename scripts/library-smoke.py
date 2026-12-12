@@ -6,6 +6,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
 
@@ -62,17 +63,24 @@ def read_restored_discussion(archive):
         smoke.wait(lambda:smoke.execute('return !document.querySelector("#reader-panel").hidden && '
                    'document.activeElement?.matches("[data-comment-id=t1_libraryreply].anchor-target") && '
                    'document.activeElement.textContent.includes("A saved nested discussion needle.")'))
-        assert smoke.proxy_requests(smoke.invoke('app_diagnostics'))==0
+        read_proxy=smoke.proxy_requests(smoke.invoke('app_diagnostics'))
+        assert read_proxy==0
+        smoke.screenshot(OUTPUT/'cold-restored-reader.png')
+        evidence={'session_before':before['logging']['session'], 'session_after':after['logging']['session'],
+                  'proxy_before':smoke.proxy_requests(before), 'proxy_after_restart':smoke.proxy_requests(after),
+                  'proxy_after_read':read_proxy}
     finally:
         try:
             smoke.stop_app()
         finally:
             smoke.WEBDRIVER=source_url
     smoke.start_app();ready();click('#tab-library')
-    return True
+    return evidence
 
 
 def main():
+    if sys.flags.optimize:
+        raise SystemExit('Native acceptance requires Python assertions enabled')
     results={}
     try:
         smoke.start_app();ready()
@@ -138,8 +146,10 @@ def main():
         assert imported['groups'][0]['name']=='Football'
         assert (restored/'media/t3_librarytest/media.mp4').read_bytes()==(directory/'media.mp4').read_bytes()
         results['headless_packaged_cli_restore']=True
-        if read_restored_discussion(archive):
+        cold=read_restored_discussion(archive)
+        if cold:
             results['second_profile_native_restore_reader_discussion']=True
+            results['cold_restore_diagnostics']=cold
         # Native import reuses identical media and preserves the existing protection.
         click('#library-import');window=dialog('Import Hrungnir library');choose(window,archive)
         time.sleep(.3)

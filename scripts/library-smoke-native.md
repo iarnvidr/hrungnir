@@ -3,7 +3,8 @@
 Use a disposable Linux worker with permission for unprivileged user and network
 namespaces and ptrace; do not mount host session or system bus sockets. Install
 WebKitGTK/WebKitWebDriver, `tauri-driver`, `Xvfb`, `xvfb-run`, `xauth`, `xdotool`,
-`dbus-run-session`, `strace`, `unshare`, `ip` and Python 3.10+.
+`dbus-run-session`, `strace`, `unshare`, `ip`, and Python 3.10+ with
+PyGObject and the Gdk 3 typelib.
 
 Build the unsigned development binary using the pinned Rust Tauri CLI:
 

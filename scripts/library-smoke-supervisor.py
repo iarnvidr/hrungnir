@@ -97,6 +97,7 @@ def main():
     for name in ('xvfb-run', 'Xvfb', 'dbus-run-session', 'tauri-driver', 'xdotool'):
         if not shutil.which(name):
             raise SystemExit(f'Missing native smoke prerequisite: {name}')
+    subprocess.run([sys.executable, '-c', 'import gi; gi.require_version("Gdk", "3.0"); from gi.repository import Gdk'], check=True)
     if sys.argv[1:] != ['--inside-display']:
         return subprocess.call(['dbus-run-session', '--', 'xvfb-run', '-a', sys.executable,
                                 __file__, '--inside-display'])
