@@ -4312,7 +4312,7 @@
       activeId = link.id;
       pendingId = null;
       if (readerVisible) setTab('reader');
-      const anchor = link.anchor || link.id;
+      const anchor = link.anchor && findComment(thread, link.anchor) ? link.anchor : link.id;
       pendingAnchor = anchor;
       ensurePostTab(thread, anchor);
       expandCommentAncestors(thread, anchor);
@@ -4322,7 +4322,7 @@
       draw();
       if (readerVisible) {
         window.scrollTo(0, readerScroll);
-        const target = link.anchor && ui.view.querySelector(`[data-comment-id="${CSS.escape(link.anchor)}"]`);
+        const target = anchor !== link.id && ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`);
         if (!ui.view.hidden && !target?.getClientRects().length) ui.view.focus({ preventScroll: true });
       }
       setFeedback('');

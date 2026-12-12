@@ -198,8 +198,13 @@ async (page) => {
       return calls;
     }, {target: anchor, from});
     await page.waitForFunction(() => document.activeElement === document.querySelector('#thread-view'));
-    const writes = await page.evaluate(before => window.__ux.calls.filter(call => call.command === 'save_position').slice(before).map(call => call.args.anchor), count);
-    assert(writes.length === 1 && writes[0] === (anchor || 't3_article'), 'shared focus fallback overwrote the new position');
+    const state = await page.evaluate(before => ({
+      writes: window.__ux.calls.filter(call => call.command === 'save_position').slice(before).map(call => call.args),
+      anchor: JSON.parse(localStorage.getItem('offline-reader.preferences.v1')).postTabs.find(tab => tab.id === 't3_article')?.anchor,
+    }), count);
+    assert(state.anchor === 't3_article' && state.writes.length <= 1 &&
+      state.writes.every(write => write.id === 't3_article' && write.anchor === 't3_article'),
+    'shared focus fallback retained an invalid anchor or overwrote the post position');
   };
   await openWithoutComment(null);
   await openWithoutComment('t1_missing');
