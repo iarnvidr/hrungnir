@@ -4320,7 +4320,11 @@
       // draw consumes pendingAnchor and highlights the rendered target on the next frame.
       void focusAnchor(link.id, anchor, null);
       draw();
-      if (readerVisible) window.scrollTo(0, readerScroll);
+      if (readerVisible) {
+        window.scrollTo(0, readerScroll);
+        const target = link.anchor && ui.view.querySelector(`[data-comment-id="${CSS.escape(link.anchor)}"]`);
+        if (!ui.view.hidden && !target?.getClientRects().length) ui.view.focus({ preventScroll: true });
+      }
       setFeedback('');
       setStatus(`Opened shared post · ${media.length} local media item${media.length === 1 ? '' : 's'}`, 'ready');
     } catch (error) {
