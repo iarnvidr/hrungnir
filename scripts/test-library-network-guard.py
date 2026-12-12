@@ -32,6 +32,7 @@ class TraceTests(unittest.TestCase):
 
     def test_requires_completed_call_and_loopback_evidence(self):
         for line in ('41 connect(4, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16',
+                     '41 sendto(4, ") = 17 ", 7, 0, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16',
                      '41 --- SIGCHLD {si_signo=SIGCHLD} ---'):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 guard.check_trace(line)

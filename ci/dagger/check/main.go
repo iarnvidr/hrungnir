@@ -77,7 +77,8 @@ func (m *HrungnirCi) Hygiene(ctx context.Context, source *dagger.Directory) (str
 		WithDirectory("/src", source).WithWorkdir("/src").
 		WithExec([]string{"python3", "scripts/test-macos-policy.py"}).
 		WithExec([]string{"python3", "scripts/test-release-artifact.py"}).
-		WithExec([]string{"python3", "scripts/test-ffmpeg-lgpl.py"})
+		WithExec([]string{"python3", "scripts/test-ffmpeg-lgpl.py"}).
+		WithExec([]string{"python3", "scripts/test-library-network-guard.py"})
 	pythonText, err := python.Stdout(ctx)
 	if err != nil {
 		return "", fmt.Errorf("packaging policy tests: %w", err)

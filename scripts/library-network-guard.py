@@ -43,7 +43,16 @@ def check_trace(text):
         if line.endswith('<unfinished ...>'):
             pending[pid and pid.strip(), name] = line.removesuffix('<unfinished ...>')
             continue
-        if not re.search(r'\)\s+=\s+(?:-?\d+|\?)(?:\s|$)', line):
+        # Match the outer argument list without interpreting quoted payloads.
+        unquoted = QUOTED.sub('""', line)
+        depth = 1
+        tail = None
+        for token in re.finditer(r'[()]', unquoted[call.end():]):
+            depth += 1 if token[0] == '(' else -1
+            if not depth:
+                tail = unquoted[call.end() + token.end():]
+                break
+        if tail is None or not re.match(r'\s+=\s+(?:-?\d+|\?)(?:\s|$)', tail):
             raise ValueError('Truncated network syscall record')
         # Keep only address literals when removing quoted syscall payloads.
         structural = QUOTED.sub(lambda match: match[0] if re.fullmatch(r'"[0-9A-Fa-f:.]+"', match[0]) else '""', line)
@@ -123,18 +132,26 @@ def main():
     if sys.argv[1:] != ['--inside-namespace']:
         if sys.argv[1:]:
             raise SystemExit('Usage: python3 scripts/library-network-guard.py')
+        cancelled = False
+
         def cancel(_signum, _frame):
-            raise KeyboardInterrupt
+            nonlocal cancelled
+            cancelled = True
 
         signal.signal(signal.SIGTERM, cancel)
+        signal.signal(signal.SIGINT, cancel)
         worker = None
         try:
             worker = subprocess.Popen(['unshare', '--user', '--map-root-user', '--net', '--pid',
                                        '--fork', '--kill-child', '--mount-proc', '--',
                                        sys.executable, __file__, '--inside-namespace'],
                                       env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace})
-            return worker.wait()
-        except KeyboardInterrupt:
+            while not cancelled:
+                try:
+                    status = worker.wait(timeout=.2)
+                    return 130 if cancelled else status
+                except subprocess.TimeoutExpired:
+                    pass
             return 130
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
