@@ -1,9 +1,9 @@
-"""Exercise guarded startup and cancellation without native dependencies."""
-import contextlib
+"""Exercise production supervisor cleanup without native dependencies."""
 import importlib.util
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -13,38 +13,73 @@ spec.loader.exec_module(supervisor)
 
 
 class CancellationTests(unittest.TestCase):
-    def test_driver_startup_unwinds_on_marker(self):
-        driver = mock.Mock()
-        driver.poll.return_value = None
-        cleanup = mock.Mock()
-        with tempfile.TemporaryDirectory() as work, mock.patch.object(supervisor.urllib.request, 'build_opener') as build:
-            marker = pathlib.Path(work) / '.cancelled'
+    def exercise_main(self, *, cancel_during_status=False, forced=False):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            marker = root / '.cancelled'
+            events = []
+            profiles = []
 
-            def open_status(*args, **kwargs):
-                marker.touch()
-                raise OSError('not ready')
+            def spawn(command, *, env, start_new_session):
+                self.assertTrue(start_new_session)
+                process = mock.Mock()
+                process.poll.return_value = None
+                label = f'driver-{command[2]}' if command[0] == 'tauri-driver' else 'journey'
+                process.label = label
+                if label != 'journey':
+                    profiles.append(pathlib.Path(env['XDG_DATA_HOME']))
+                else:
+                    marker.touch()
+                    process.send_signal.side_effect = lambda sig: events.append(('signal', sig))
 
-            build.return_value.open.side_effect = open_status
-            with self.assertRaises(supervisor.StartupCancelled), contextlib.ExitStack() as stack:
-                def spawn(*args):
-                    stack.callback(cleanup, driver)
-                    return driver
+                    def wait(*, timeout):
+                        events.append(('wait', timeout))
+                        if forced:
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        return 130
 
-                supervisor.start_driver({}, spawn, [1234, 1235], marker)
-            cleanup.assert_called_once_with(driver)
+                    process.wait.side_effect = wait
+                return process
 
-    def test_journey_gets_interrupt_and_grace_before_driver_cleanup(self):
-        for graceful in (True, False):
-            with self.subTest(graceful=graceful):
-                events = mock.Mock()
-                events.poll.return_value = None
-                events.wait.side_effect = None if graceful else subprocess.TimeoutExpired('journey', 5)
-                marker = mock.Mock()
-                with contextlib.ExitStack() as stack:
-                    stack.callback(events.stop_driver)
-                    self.assertEqual(supervisor.wait_for_journey(events, marker), 130)
-                self.assertEqual(events.mock_calls, [mock.call.poll(), mock.call.send_signal(supervisor.signal.SIGINT),
-                                                     mock.call.wait(timeout=5), mock.call.stop_driver()])
+            def read():
+                if cancel_during_status:
+                    marker.touch()
+                    # No socket error or EOF: only the supervisor's wall clock can interrupt this.
+                    time.sleep(4)
+                    self.fail('status body was not interrupted')
+                return b'{"value":{"ready":true}}'
+
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.status = 200
+            response.read.side_effect = read
+            opener = mock.Mock()
+            opener.open.return_value = response
+            with (mock.patch.object(supervisor, 'ROOT', root),
+                  mock.patch.object(supervisor.sys, 'argv', [supervisor.__file__, '--inside-display']),
+                  mock.patch.dict(supervisor.os.environ, {'HRUNGNIR_LIBRARY_RUN_DIR': work}),
+                  mock.patch.object(supervisor.shutil, 'which', return_value=True),
+                  mock.patch.object(supervisor.subprocess, 'run'),
+                  mock.patch.object(supervisor.subprocess, 'Popen', side_effect=spawn),
+                  mock.patch.object(supervisor, 'allocate_ports', return_value=[1234, 1235, 1236, 1237]),
+                  mock.patch.object(supervisor, 'owned_ports', return_value={1234, 1235, 1236, 1237}),
+                  mock.patch.object(supervisor, 'stop', side_effect=lambda proc: events.append(('stop', proc.label))),
+                  mock.patch.object(supervisor.urllib.request, 'build_opener', return_value=opener)):
+                self.assertEqual(supervisor.main(), 130)
+            self.assertTrue(profiles)
+            self.assertFalse(any(path.exists() for path in profiles))
+            return events
+
+    def test_driver_status_deadline_unwinds_production_stack(self):
+        self.assertEqual(self.exercise_main(cancel_during_status=True), [('stop', 'driver-1234')])
+
+    def test_journey_grace_precedes_production_cleanup(self):
+        for forced in (False, True):
+            with self.subTest(forced=forced):
+                self.assertEqual(self.exercise_main(forced=forced), [
+                    ('signal', supervisor.signal.SIGINT), ('wait', 5), ('stop', 'journey'),
+                    ('stop', 'driver-1236'), ('stop', 'driver-1234'),
+                ])
 
 
 if __name__ == '__main__':

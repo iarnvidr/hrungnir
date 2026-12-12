@@ -21,6 +21,33 @@ class TraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Non-loopback destination: 2001:db8::1'):
             guard.check_trace('''41 sendmmsg(4, [{msg_name={sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}}, {msg_name={sa_family=AF_INET6, sin6_addr=inet_pton(AF_INET6, "2001:db8::1")}}], 2, 0) = -1 ENETUNREACH''')
 
+    def test_controls_require_exact_reconstructed_syscall_evidence(self):
+        local = '41 sendto(4, "x", 1, 0, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16) = 1'
+        external = '42 sendto(4, "x", 1, 0, {sa_family=AF_INET, sin_addr=inet_addr("192.0.2.1")}, 16) = -1 ENETUNREACH'
+        resumed = ('42 sendmmsg(4, [{msg_name={sa_family=AF_INET, sin_addr=inet_addr("192.0.2.1")}}], 1, 0 <unfinished ...>\n'
+                   '42 <... sendmmsg resumed>) = -1 ENETUNREACH')
+        guard.check_control(local, 'sendto', '127.0.0.1', external=False)
+        guard.check_control(local + '\n' + resumed, 'sendmmsg', '192.0.2.1', external=True)
+        with self.assertRaisesRegex(ValueError, 'missing exact'):
+            guard.check_control(local, 'sendmmsg', '127.0.0.1', external=False)
+        with self.assertRaisesRegex(ValueError, 'missing exact'):
+            guard.check_control(local + '\n' + external, 'sendmmsg', '192.0.2.1', external=True)
+        with self.assertRaisesRegex(ValueError, 'inconclusive.*Incomplete network message destinations'):
+            guard.check_control('42 sendmmsg(4, 0x7ffc01234, 1, 0) = -1 ENETUNREACH',
+                                'sendmmsg', '192.0.2.1', external=True)
+
+    def test_verbose_sendmmsg_error_format(self):
+        # v6.1's verbose decoder prints the input msg_hdr, without an output
+        # msg_len on failure (see upstream tests/mmsg_name.c).
+        record = ('42 sendmmsg(4, [{msg_hdr={msg_name={sa_family=AF_INET6, sin6_port=htons(9), '
+                  'inet_pton(AF_INET6, "2001:db8::1", &sin6_addr), sin6_scope_id=0}, msg_namelen=28, '
+                  'msg_iov=[{iov_base="probe", iov_len=5}], msg_iovlen=1, msg_controllen=0, msg_flags=0}}], '
+                  '1, 0) = -1 ENETUNREACH (Network is unreachable)')
+        guard.check_control(record, 'sendmmsg', '2001:db8::1', external=True)
+        with self.assertRaisesRegex(ValueError, 'missing exact'):
+            guard.check_control(record.replace('= -1 ENETUNREACH', '= 1'), 'sendmmsg',
+                                '2001:db8::1', external=True)
+
     def test_strace_ipv6_decoder(self):
         guard.check_trace('41 sendto(4, "x", 1, 0, {sa_family=AF_INET6, sin6_port=htons(9), inet_pton(AF_INET6, "::1", &sin6_addr), sin6_scope_id=0}, 28) = -1 ECONNREFUSED')
 

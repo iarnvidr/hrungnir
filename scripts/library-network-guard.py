@@ -25,9 +25,9 @@ SOCKADDR = re.compile(r'\{sa_family=(AF_\w+)([^{}]*)\}')
 IP = re.compile(r'sin_addr=inet_addr\(("[0-9.]+")\)|inet_pton\(AF_INET6, ("[0-9A-Fa-f:.]+")(?:, &sin6_addr)?\)')
 
 
-def check_trace(text):
+def network_records(text):
+    """Yield each complete syscall with its classified IP destinations and result."""
     pending = {}
-    loopback = 0
     for line in text.splitlines():
         resumed = RESUMED.match(line)
         if resumed:
@@ -57,7 +57,8 @@ def check_trace(text):
             if not depth:
                 tail = unquoted[call.end() + token.end():]
                 break
-        if tail is None or not re.match(r'\s+=\s+(?:-?\d+|\?)(?:\s|$)', tail):
+        result = re.match(r'\s+=\s+(-?\d+|\?)(?:\s|$)', tail or '')
+        if not result:
             raise ValueError('Truncated network syscall record')
         # Keep only address literals when removing quoted syscall payloads.
         structural = QUOTED.sub(lambda match: match[0] if re.fullmatch(r'"[0-9A-Fa-f:.]+"', match[0]) else '""', line)
@@ -72,6 +73,7 @@ def check_trace(text):
                 raise ValueError('Incomplete network message destinations')
         elif not addresses and not (name == 'sendto' and re.search(r', NULL, 0\)\s+=', structural)):
             raise ValueError('Undecoded network destination')
+        decoded = []
         for item in addresses:
             family, fields = item.groups()
             if family in ('AF_UNIX', 'AF_LOCAL', 'AF_UNSPEC', 'AF_NETLINK'):
@@ -82,11 +84,19 @@ def check_trace(text):
             address = ipaddress.ip_address((match[1] or match[2]).strip('"'))
             if address.version != (4 if family == 'AF_INET' else 6):
                 raise ValueError('Socket address family mismatch')
+            decoded.append(address)
+        yield name, tuple(decoded), result[1]
+    if pending:
+        raise ValueError('Incomplete network trace')
+
+
+def check_trace(text):
+    loopback = 0
+    for _, addresses, _ in network_records(text):
+        for address in addresses:
             if not (getattr(address, 'ipv4_mapped', None) or address).is_loopback:
                 raise ValueError(f'Non-loopback destination: {address}')
             loopback += 1
-    if pending:
-        raise ValueError('Incomplete network trace')
     if not loopback:
         raise ValueError('Network trace has no classified loopback destinations')
 
@@ -144,26 +154,32 @@ with socket.socket(family, socket.SOCK_STREAM if name == 'connect' else socket.S
         pass
 '''
     for name in SYSCALLS.split(','):
-        for local, external, family in [('127.0.0.1', '192.0.2.1', 'AF_INET'),
-                                        ('::1', '2001:db8::1', 'AF_INET6')]:
+        for local, external in [('127.0.0.1', '192.0.2.1'), ('::1', '2001:db8::1')]:
             for address in (local, external):
                 status, output = trace(directory, [sys.executable, '-c', code, name, address])
-                records = [line for line in output.splitlines() if CALL.match(line)
-                           and CALL.match(line)[2] == name and f'sa_family={family},' in line]
-                if status or not records:
-                    raise ValueError(f'Trace control missing {name} for {address}')
-                if address == local:
-                    check_trace(output)
-                    continue
-                if not any(re.search(r'\)\s+=\s+-1\s+', record) for record in records):
-                    raise ValueError(f'External trace control did not fail: {name} for {address}')
-                try:
-                    check_trace(output)
-                except ValueError as error:
-                    if str(error) == f'Non-loopback destination: {address}':
-                        continue
-                    raise
-                raise ValueError(f'Network monitor missed {name} probe for {address}')
+                if status:
+                    raise ValueError(f'Trace control failed: {name} for {address}')
+                check_control(output, name, address, external=(address == external))
+
+
+def check_control(output, expected_name, expected_address, *, external):
+    expected = ipaddress.ip_address(expected_address)
+    label = f'{expected_name} for {expected}'
+    try:
+        records = list(network_records(output))
+    except ValueError as error:
+        raise ValueError(f'Trace control inconclusive: {label}: {error}') from error
+    if not any(name == expected_name and addresses == (expected,) and result != '?'
+               and (not external or result == '-1') for name, addresses, result in records):
+        raise ValueError(f'Trace control missing exact {label} evidence')
+    try:
+        check_trace(output)
+    except ValueError as error:
+        if not external or str(error) != f'Non-loopback destination: {expected}':
+            raise
+    else:
+        if external:
+            raise ValueError(f'Network monitor missed {label} probe')
 
 
 def main():

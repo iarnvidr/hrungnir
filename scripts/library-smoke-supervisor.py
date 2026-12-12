@@ -50,6 +50,22 @@ class StartupCancelled(Exception):
     pass
 
 
+@contextlib.contextmanager
+def status_deadline(seconds):
+    # This standalone Linux supervisor owns ITIMER_REAL. A socket timeout
+    # alone cannot bound the time to read a slowly trickling response.
+    def expired(_signal, _frame):
+        raise TimeoutError('WebDriver status deadline exceeded')
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def start_driver(env, child, ports, cancellation):
     if cancellation.exists():
         raise StartupCancelled
@@ -62,13 +78,18 @@ def start_driver(env, child, ports, cancellation):
             raise StartupCancelled
         if process.poll() is not None:
             break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            with opener.open(url + '/status', timeout=1) as response:
-                if (response.status == 200 and json.load(response).get('value', {}).get('ready') is True
-                        and process.poll() is None and set(ports) <= owned_ports(process.pid)):
-                    return url
+            with status_deadline(min(1, remaining)), opener.open(url + '/status', timeout=1) as response:
+                ready = response.status == 200 and json.load(response).get('value', {}).get('ready') is True
         except (OSError, ValueError):
-            pass
+            ready = False
+        if cancellation.exists():
+            raise StartupCancelled
+        if ready and process.poll() is None and set(ports) <= owned_ports(process.pid):
+            return url
         time.sleep(.1)
     raise RuntimeError(f'Owned tauri-driver not ready at {url}')
 
