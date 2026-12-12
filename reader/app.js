@@ -88,6 +88,8 @@
   let toastTimer = 0;
   let keyboardNavigationSequence = 0;
   let lastSavedPosition = null;
+  let positionSaveSequence = 0;
+  let explicitAnchorGeneration = 0;
   let diagnosticData = null;
   let trustCommandInFlight = false;
   let progressTimer = 0;
@@ -1978,14 +1980,20 @@
     if (node) node.classList.add('anchor-target');
     const key = `${threadId}:${anchor}`;
     if (lastSavedPosition === key) return;
+    const save = ++positionSaveSequence;
+    const visit = searchVisitGeneration;
+    const operation = operationSequence;
     lastSavedPosition = key;
     const tab = preferences.postTabs.find((item) => item.id === threadId);
     if (tab) { tab.anchor = anchor; savePreferences(); }
     try {
       await invoke('save_position', { id: threadId, anchor });
     } catch (error) {
+      if (save !== positionSaveSequence || lastSavedPosition !== key) return;
       lastSavedPosition = null;
-      toast(`Could not save reading position: ${explainError(error)}`);
+      if (visit === searchVisitGeneration && operation === operationSequence) {
+        toast(`Could not save reading position: ${explainError(error)}`);
+      }
     }
   }
 
@@ -2471,12 +2479,16 @@
       const target = anchor ? null : ui.view.querySelector(`[data-comment-id="${CSS.escape(focusedComment)}"]`);
       (target?.getClientRects().length ? target : ui.view).focus({ preventScroll: true });
     }
-    const anchorTarget = anchor && anchor !== thread.id
-      ? ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`) : null;
-    if (anchorTarget) requestAnimationFrame(() => {
-      if (ui.readerPanel.hidden || activeId !== thread.id) return;
-      const target = anchorTarget;
-      if (ui.view.contains(target)) {
+    if (anchor) explicitAnchorGeneration++;
+    const anchorGeneration = explicitAnchorGeneration;
+    const visit = searchVisitGeneration;
+    const operation = operationSequence;
+    if (anchor && anchor !== thread.id) requestAnimationFrame(() => {
+      if (ui.readerPanel.hidden || activeId !== thread.id || visit !== searchVisitGeneration ||
+          operation !== operationSequence || anchorGeneration !== explicitAnchorGeneration) return;
+      // Discussion refresh can replace the comment section within the same visit.
+      const target = ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`);
+      if (target?.getClientRects().length) {
         target.classList.add('anchor-target');
         target.scrollIntoView({ block: 'center', behavior: 'auto' });
         if (target.matches('.comment')) target.focus({ preventScroll: true });

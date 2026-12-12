@@ -202,12 +202,13 @@ async (page) => {
       writes: window.__ux.calls.filter(call => call.command === 'save_position').slice(before).map(call => call.args),
       anchor: JSON.parse(localStorage.getItem('offline-reader.preferences.v1')).postTabs.find(tab => tab.id === 't3_article')?.anchor,
     }), count);
-    assert(state.anchor === 't3_article' && state.writes.length <= 1 &&
+    assert(state.anchor === 't3_article' && (anchor === 't1_missing' ? state.writes.length === 1 : state.writes.length <= 1) &&
       state.writes.every(write => write.id === 't3_article' && write.anchor === 't3_article'),
     'shared focus fallback retained an invalid anchor or overwrote the post position');
   };
-  await openWithoutComment(null);
+  await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]').focus());
   await openWithoutComment('t1_missing');
+  await openWithoutComment(null);
   await openWithoutComment(null, '[data-comment-id="t1_parent"]');
   await page.locator('#tab-library').click();
   await page.evaluate(() => {
