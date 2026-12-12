@@ -132,10 +132,13 @@
   const loadedThreadIds = new Set();
   const unavailableThreadIds = new Set();
 
+  let legacyPostTabsPreference = false;
   function loadPreferences() {
     const defaults = { tab: 'browse', subredditOrder: 'recent', postSort: 'hot', topPeriod: 'day', mediaPresentation: 'inline', readerTextScale: 100, readerUiScale: 100, theme: 'system', accent: 'blue', favorites: [], recent: [], lastSubreddit: 'soccer', listings: {}, postTabs: [], activePostId: null };
     try {
-      const saved = JSON.parse(localStorage.getItem(PREFERENCES_KEY) || '{}');
+      const savedValue = localStorage.getItem(PREFERENCES_KEY);
+      const saved = JSON.parse(savedValue || '{}');
+      legacyPostTabsPreference = !Object.prototype.hasOwnProperty.call(saved, 'postTabs');
       return {
         ...defaults,
         ...saved,
@@ -154,7 +157,7 @@
         favorites: Array.isArray(saved.favorites) ? saved.favorites.filter((name) => /^[a-z0-9_]{2,21}$/.test(name)) : [],
         recent: Array.isArray(saved.recent) ? saved.recent.filter((name) => /^[a-z0-9_]{2,21}$/.test(name)).slice(0, 30) : [],
         listings: saved.listings && typeof saved.listings === 'object' ? Object.fromEntries(Object.entries(saved.listings).filter(([name, ids]) => /^[a-z0-9_]{2,21}$/.test(name) && Array.isArray(ids)).slice(0, 30).map(([name, ids]) => [name, ids.filter((id) => /^t3_[A-Za-z0-9_]+$/.test(id)).slice(0, 2000)])) : {},
-        postTabs: Array.isArray(saved.postTabs) ? saved.postTabs.filter((tab) => tab && /^t3_[A-Za-z0-9_]+$/.test(tab.id)).slice(0, 30).map((tab) => ({ id: tab.id, anchor: typeof tab.anchor === 'string' ? tab.anchor.slice(0, 100) : tab.id, cachedOnly: tab.cachedOnly === true })) : [],
+        postTabs: Array.isArray(saved.postTabs) ? saved.postTabs.filter((tab) => tab && /^t3_[A-Za-z0-9_]+$/.test(tab.id)).map((tab) => ({ id: tab.id, anchor: typeof tab.anchor === 'string' ? tab.anchor.slice(0, 100) : tab.id, cachedOnly: tab.cachedOnly === true })) : [],
         activePostId: typeof saved.activePostId === 'string' && /^t3_[A-Za-z0-9_]+$/.test(saved.activePostId) ? saved.activePostId : null,
       };
     } catch (_) { return defaults; }
@@ -1055,10 +1058,11 @@
         pendingAnchor = anchor;
         ensurePostTab(download.thread, anchor, { cachedOnly: true });
         beginArticleVisit(id, true);
+        // Reveal the Reader before drawing the comment anchor.
+        setTab('reader');
         draw();
         await focusAnchor(id, anchor, null);
         if (operation !== operationSequence) return;
-        setTab('reader');
         setFeedback('');
         setStatus('Opened saved post · no source fetch', 'ready');
         ui.libraryStatus.textContent = 'Opened saved post from the local cache.';
@@ -4946,7 +4950,7 @@
         const position = result.position;
         const persistedTab = preferences.postTabs.find((tab) => tab.id === preferences.activePostId)
           || (preferences.postTabs.length ? preferences.postTabs[preferences.postTabs.length - 1] : null);
-        const restoreId = persistedTab ? persistedTab.id : (position && position[0]);
+        const restoreId = persistedTab ? persistedTab.id : (legacyPostTabsPreference && position ? position[0] : null);
         if (restoreId) {
           const anchor = (persistedTab && persistedTab.anchor) || (position && position[0] === restoreId ? position[1] : restoreId);
           await selectThread(restoreId, anchor, preferences.tab === 'reader', persistedTab && persistedTab.cachedOnly ? 'restore' : 'normal');

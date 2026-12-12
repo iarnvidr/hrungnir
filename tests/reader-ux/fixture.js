@@ -14,12 +14,13 @@
   const popularThreads = threads.map((thread, index) => ({ ...thread, subreddit: ['news', 'technology', 'science', 'worldnews'][index % 4] }));
   const calls = [], completed = [], posts = new Map(), articles = new Map();
   const articleDisk = new Map(), articleErrors = new Set(), articleCompleted = [];
-  let library = { items: [], groups: [] };
+  const libraryFocus = localStorage.getItem('reader-ux.library-focus') === '1';
+  let library = { items: libraryFocus ? [{ id: threads[0].id, kind: 'post', thread: threads[0], media: [] }] : [], groups: [] };
   const libraryImport = { mode: 'cancel', failRead: false, holdRead: false, releaseRead: null };
   const prefs = { tab: 'browse', theme: 'classified', lastSubreddit: 'popular', listings: { popular: threads.map(t => t.id) } };
   if (!localStorage.getItem('offline-reader.preferences.v1')) localStorage.setItem('offline-reader.preferences.v1', JSON.stringify(prefs));
   const hints = { t3_video: { kind: 'video', count: 1 } };
-  const snap = (rows = threads) => ({ threads: structuredClone(rows), diagnostics: {}, position: null, media_hints: hints, link_previews: {}, focused_comment_ids: [...search.focusedCommentIds] });
+  const snap = (rows = threads) => ({ threads: structuredClone(rows), diagnostics: {}, position: JSON.parse(localStorage.getItem('reader-ux.snapshot-position') || 'null'), media_hints: hints, link_previews: {}, focused_comment_ids: [...search.focusedCommentIds] });
   const wait = (map, id) => new Promise(resolve => map.set(id, resolve));
   const listeners = new Map();
   const updates = { available: null, failCheck: false, failInstall: false };
@@ -30,7 +31,7 @@
     holdDiagnostics: false, diagnosticOperations: [], holdCommunityReplyFor: null,
       enablePaging: false, pageError: false, pageExpired: false, freshCursorNext: false, holdPage: false, holdPageReply: false, pageCalls: [], repeatCursor: false,
       refreshError: false, refreshNotLoaded: false, refreshHold: false, refreshedComments: null, refreshedMediaUrls: null, provideMedia: false,
-      focusedCommentIds: [], commentPage: null, holdCommentPage: false, releaseCommentPage: null, completedCommentPages: 0,
+      focusedCommentIds: [], commentPage: null, holdCommentPage: false, releaseCommentPage: null, completedCommentPages: 0, holdSavePosition: false, releaseSavePosition: null,
       streamCandidateCalls: [], streamPlayCalls: [], streamPlayRejectOnce: false,
   };
   const listingPages = new Map();
@@ -96,6 +97,13 @@
         search.completedSearchPages++;
         if (search.searchPageExpired) throw new Error('Search cursor expired; start the search again');
         return { posts: structuredClone(search.pageRows || []), search_page: { cursor: null, exhausted: true } };
+      }
+      if (command === 'search_saved_library') return libraryFocus ? [{ id: 't3_article', comment_id: 't1_parent' }] : [];
+      if (command === 'save_position') {
+        if (libraryFocus && args.anchor === 't1_parent') {
+          if (search.holdSavePosition) await new Promise(resolve => { search.releaseSavePosition = resolve; });
+        }
+        return null;
       }
       if (command === 'search_cache') {
         const rows = structuredClone(search.hits);

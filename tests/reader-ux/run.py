@@ -39,6 +39,7 @@ CHECKS = (
     "focused-replies-check.js",
     "cached-article-check.js",
     "library-import-check.js",
+    "tab-restore-check.js",
 )
 
 
