@@ -2449,7 +2449,7 @@
     return section;
   }
 
-  function openThread(thread, anchor = null) {
+  function openThread(thread, anchor = null, sharedAnchor = false) {
     const focusedComment = ui.view.contains(document.activeElement) ? document.activeElement.closest('.comment')?.dataset.commentId : null;
     ui.state.hidden = true;
     ui.view.hidden = false;
@@ -2483,11 +2483,27 @@
     const anchorGeneration = explicitAnchorGeneration;
     const visit = searchVisitGeneration;
     const operation = operationSequence;
+    if (sharedAnchor && anchor === thread.id) ui.view.focus({ preventScroll: true });
     if (anchor && anchor !== thread.id) requestAnimationFrame(() => {
       if (ui.readerPanel.hidden || activeId !== thread.id || visit !== searchVisitGeneration ||
           operation !== operationSequence || anchorGeneration !== explicitAnchorGeneration) return;
       // Discussion refresh can replace the comment section within the same visit.
-      const target = ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`);
+      const selector = `[data-comment-id="${CSS.escape(anchor)}"]`;
+      let target = ui.view.querySelector(selector);
+      if (sharedAnchor && !target?.getClientRects().length) {
+        const current = currentThread();
+        const section = ui.view.querySelector('#discussion-comments');
+        if (section && current && findComment(current, anchor)) {
+          expandCommentAncestors(current, anchor);
+          section.replaceWith(renderDiscussion(current));
+          target = ui.view.querySelector(selector);
+        }
+        if (!target?.getClientRects().length) {
+          ui.view.focus({ preventScroll: true });
+          void focusAnchor(thread.id, thread.id, null);
+          return;
+        }
+      }
       if (target?.getClientRects().length) {
         target.classList.add('anchor-target');
         target.scrollIntoView({ block: 'center', behavior: 'auto' });
@@ -2753,7 +2769,8 @@
         listingBySubreddit.set(subreddit, listing.map((item) => item.id === id ? thread : item));
       }
     }
-    lastSavedPosition = snapshot.position ? `${snapshot.position[0]}:${snapshot.position[1]}` : null;
+    // A download can carry a position captured before a local save.
+    if (!positionSaveSequence) lastSavedPosition = snapshot.position ? `${snapshot.position[0]}:${snapshot.position[1]}` : null;
     refreshDiagnostics(snapshot);
     renderPostTabs();
     if (fetchPreviews) requestLinkPreviews(result.snapshot.threads);
@@ -2924,7 +2941,7 @@
     }
   }
 
-  function draw() {
+  function draw({ sharedAnchor = false } = {}) {
     if (!snapshot || !Array.isArray(snapshot.threads)) {
       setReaderMessage('The native cache returned an invalid snapshot.', true);
       return;
@@ -2941,7 +2958,7 @@
     if (selected && loadedThreadIds.has(activeId)) {
       const anchor = pendingAnchor;
       pendingAnchor = null;
-      openThread(selected, anchor);
+      openThread(selected, anchor, sharedAnchor);
       return;
     }
     const threads = redditSearch ? redditSearch.threads : (listingBySubreddit.get(activeSubreddit) || []);
@@ -4033,7 +4050,9 @@
       draw();
       if (!ui.readerPanel.hidden) window.scrollTo(0, readerScroll);
       recordClientEvent('reader_render', performance.now() - renderStartedAt, downloadedThread.comments.length + download.media.length);
+      const visit = searchVisitGeneration;
       await focusAnchor(id, anchor, null);
+      if (transition !== operationSequence || visit !== searchVisitGeneration) return;
       setFeedback('');
       const elapsed = performance.now() - startedAt;
       recordClientEvent('post_fetch', elapsed, downloadedThread.comments.length + download.media.length);
@@ -4147,7 +4166,9 @@
       ensurePostTab(thread, anchor, { cachedOnly: true });
       beginArticleVisit(id, true);
       draw();
+      const visit = searchVisitGeneration;
       await focusAnchor(id, anchor, null);
+      if (transition !== operationSequence || visit !== searchVisitGeneration) return;
       setFeedback('');
       recordClientEvent('cache_search_open', performance.now() - startedAt, media.length);
       setStatus('Opened cached post · no source fetch', 'ready');
@@ -4329,14 +4350,9 @@
       ensurePostTab(thread, anchor);
       expandCommentAncestors(thread, anchor);
       beginArticleVisit(link.id, false);
-      // draw consumes pendingAnchor and highlights the rendered target on the next frame.
       void focusAnchor(link.id, anchor, null);
-      draw();
-      if (readerVisible) {
-        window.scrollTo(0, readerScroll);
-        const target = anchor !== link.id && ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`);
-        if (!ui.view.hidden && !target?.getClientRects().length) ui.view.focus({ preventScroll: true });
-      }
+      draw({ sharedAnchor: readerVisible });
+      if (readerVisible) window.scrollTo(0, readerScroll);
       setFeedback('');
       setStatus(`Opened shared post · ${media.length} local media item${media.length === 1 ? '' : 's'}`, 'ready');
     } catch (error) {
