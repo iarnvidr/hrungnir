@@ -1994,13 +1994,13 @@
     document.querySelectorAll('.anchor-target').forEach((item) => item.classList.remove('anchor-target'));
     if (node) node.classList.add('anchor-target');
     const key = `${threadId}:${anchor}`;
+    const tab = preferences.postTabs.find((item) => item.id === threadId);
+    if (tab && tab.anchor !== anchor) { tab.anchor = anchor; savePreferences(); }
     if (lastSavedPosition === key) return;
     const save = ++positionSaveSequence;
     const visit = searchVisitGeneration;
     const operation = operationSequence;
     lastSavedPosition = key;
-    const tab = preferences.postTabs.find((item) => item.id === threadId);
-    if (tab) { tab.anchor = anchor; savePreferences(); }
     try {
       pendingPositionSaves++;
       await invoke('save_position', { id: threadId, anchor });
@@ -4061,6 +4061,7 @@
     pendingAnchor = anchor !== id ? anchor : null;
     if (switchToReader) setTab('reader');
     draw();
+    const openingAnchorGeneration = explicitAnchorGeneration;
     if (!ui.readerPanel.hidden) window.scrollTo(0, viewScrollPositions.get(`reader:${id}`) || 0);
     setFeedback('');
     setStatus('Opening post…');
@@ -4071,14 +4072,16 @@
       const downloadedThread = download.thread;
       pendingId = null;
       activeId = id;
-      pendingAnchor = anchor && anchor !== id ? anchor : null;
-      ensurePostTab(downloadedThread, anchor || id, { cachedOnly: Boolean(cachedOnly) });
+      // A newer comment choice owns the tab even while its discussion loads.
+      const replayAnchor = explicitAnchorGeneration === openingAnchorGeneration;
+      pendingAnchor = replayAnchor && anchor !== id ? anchor : null;
+      ensurePostTab(downloadedThread, replayAnchor ? anchor || id : null, { cachedOnly });
       const renderStartedAt = performance.now();
       const readerScroll = window.scrollY;
       draw();
       if (!ui.readerPanel.hidden) window.scrollTo(0, readerScroll);
       recordClientEvent('reader_render', performance.now() - renderStartedAt, downloadedThread.comments.length + download.media.length);
-      void focusAnchor(id, anchor, null);
+      if (replayAnchor) void focusAnchor(id, anchor, null);
       setFeedback('');
       const elapsed = performance.now() - startedAt;
       recordClientEvent('post_fetch', elapsed, downloadedThread.comments.length + download.media.length);

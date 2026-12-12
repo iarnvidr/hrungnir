@@ -88,6 +88,7 @@ async (page) => {
   });
   await page.locator('[data-testid="focused-replies-t1_parent"]').click();
   await page.waitForFunction(() => typeof window.__ux.search.releaseCommentPage === 'function');
+  await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]').focus());
   await page.locator('#tab-library').click();
   await page.waitForFunction(() => !document.querySelector('#library-panel').hidden);
   const opens = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.include_media === false).length);
@@ -97,7 +98,23 @@ async (page) => {
   });
   await page.locator('.post-tab-open').first().click();
   await page.waitForFunction(count => window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.include_media === false).length === count + 1, opens);
+  await page.waitForFunction(() => document.activeElement?.dataset.commentId === 't1_parent');
+  const beforeNewSelection = await page.evaluate(() => {
+    const count = window.__ux.calls.filter(call => call.command === 'save_position').length;
+    document.querySelector('[data-comment-id="t1_child"]').focus();
+    return count;
+  });
   await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent === 'Ready');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const selection = await page.evaluate(before => ({
+    focused: document.activeElement?.dataset.commentId,
+    tab: JSON.parse(localStorage.getItem('offline-reader.preferences.v1')).postTabs.find(tab => tab.id === 't3_article')?.anchor,
+    writes: window.__ux.calls.filter(call => call.command === 'save_position').slice(before).map(call => call.args.anchor),
+  }), beforeNewSelection);
+  assert(selection.focused === 't1_child' && selection.tab === 't1_child' &&
+    selection.writes.length === 1 && selection.writes[0] === 't1_child', 'late tab restore overrode the newer comment selection');
+  await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]').focus());
   await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden && document.querySelector('[data-comment-id="t1_nested"]'));
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert(await page.locator('#thread-view .comment').count() === 3, 'post tab did not restore reader comments');
