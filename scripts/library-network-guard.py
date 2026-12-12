@@ -135,10 +135,12 @@ def main():
         if sys.argv[1:]:
             raise SystemExit('Usage: python3 scripts/library-network-guard.py')
         cancelled = False
+        committing = False
 
         def cancel(_signum, _frame):
             nonlocal cancelled
-            cancelled = True
+            if not committing:
+                cancelled = True
 
         output_root = pathlib.Path(__file__).resolve().parents[1] / 'var/library-smoke'
         output_root.mkdir(parents=True, exist_ok=True)
@@ -158,13 +160,13 @@ def main():
                     break
                 except subprocess.TimeoutExpired:
                     pass
+            # Linearization point: signals delivered after this transition
+            # cannot cancel publication; earlier signals veto it below.
+            committing = True
             if cancelled:
                 return 130
             if status == 0:
                 (directory / '.result.tmp').replace(directory / 'result.json')
-                if cancelled:
-                    (directory / 'result.json').unlink()
-                    return 130
                 print(f'PASS: {directory / "result.json"}')
             return status
         finally:

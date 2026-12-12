@@ -61,6 +61,27 @@ class TraceTests(unittest.TestCase):
             self.assertFalse((directory / 'result.json').exists())
             self.assertFalse((directory / '.result.tmp').exists())
 
+    def test_cancellation_after_commit_point_keeps_result(self):
+        handlers = {}
+        worker = mock.Mock()
+        worker.wait.return_value = worker.poll.return_value = 0
+        original_replace = pathlib.Path.replace
+        with tempfile.TemporaryDirectory() as work:
+            directory = pathlib.Path(work)
+            (directory / '.result.tmp').write_text('{}')
+
+            def replace(staged, destination):
+                handlers[guard.signal.SIGTERM](guard.signal.SIGTERM, None)
+                return original_replace(staged, destination)
+
+            with mock.patch.object(guard.sys, 'argv', [guard.__file__]), \
+                    mock.patch.object(guard.signal, 'signal', side_effect=handlers.__setitem__), \
+                    mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
+                    mock.patch.object(guard.subprocess, 'Popen', return_value=worker), \
+                    mock.patch.object(pathlib.Path, 'replace', replace), mock.patch('builtins.print'):
+                self.assertEqual(guard.main(), 0)
+            self.assertEqual((directory / 'result.json').read_text(), '{}')
+
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, 'Incomplete network trace'):
             guard.check_trace('41 connect(4,  <unfinished ...>')
