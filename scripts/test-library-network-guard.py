@@ -99,6 +99,9 @@ class TraceTests(unittest.TestCase):
 
                 def wait(*, timeout):
                     if timeout == .2:
+                        profile = directory / 'profiles' / 'xdg-test'
+                        profile.mkdir()
+                        (profile / 'db').write_text('isolated test data')
                         handlers[guard.signal.SIGINT](guard.signal.SIGINT, None)
                     elif timeout == 10:
                         self.assertTrue((directory / '.cancelled').exists())
@@ -107,6 +110,7 @@ class TraceTests(unittest.TestCase):
                             worker.poll.return_value = 130
                             return 130
                     elif timeout == 5:
+                        self.assertTrue((directory / 'profiles' / 'xdg-test' / 'db').is_file())
                         worker.terminate.assert_called_once()
                         return 130
                     raise guard.subprocess.TimeoutExpired('worker', timeout)
@@ -118,6 +122,7 @@ class TraceTests(unittest.TestCase):
                         mock.patch.object(guard.subprocess, 'Popen', return_value=worker) as spawn:
                     self.assertEqual(guard.main(), 130)
                     self.assertIs(spawn.call_args.kwargs['start_new_session'], True)
+                self.assertFalse((directory / 'profiles').exists())
                 self.assertEqual(worker.terminate.call_count, int(not graceful))
                 self.assertFalse((directory / 'result.json').exists())
 

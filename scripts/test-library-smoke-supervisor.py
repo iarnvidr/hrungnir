@@ -1,4 +1,5 @@
 """Exercise production supervisor cleanup without native dependencies."""
+import http.client
 import importlib.util
 import pathlib
 import subprocess
@@ -13,9 +14,10 @@ spec.loader.exec_module(supervisor)
 
 
 class CancellationTests(unittest.TestCase):
-    def exercise_main(self, *, cancel_during_status=False, forced=False):
+    def exercise_main(self, *, cancel_during_status=False, forced=False, invalid_status=False):
         with tempfile.TemporaryDirectory() as work:
             root = pathlib.Path(work)
+            (root / 'profiles').mkdir()
             marker = root / '.cancelled'
             events = []
             profiles = []
@@ -41,13 +43,18 @@ class CancellationTests(unittest.TestCase):
                     process.wait.side_effect = wait
                 return process
 
+            statuses = iter([http.client.IncompleteRead(b'{'), b'{"value":null}', b'[]'] if invalid_status else [])
+
             def read():
                 if cancel_during_status:
                     marker.touch()
                     # No socket error or EOF: only the supervisor's wall clock can interrupt this.
                     time.sleep(4)
                     self.fail('status body was not interrupted')
-                return b'{"value":{"ready":true}}'
+                payload = next(statuses, b'{"value":{"ready":true}}')
+                if isinstance(payload, Exception):
+                    raise payload
+                return payload
 
             response = mock.MagicMock()
             response.__enter__.return_value = response
@@ -72,6 +79,9 @@ class CancellationTests(unittest.TestCase):
 
     def test_driver_status_deadline_unwinds_production_stack(self):
         self.assertEqual(self.exercise_main(cancel_during_status=True), [('stop', 'driver-1234')])
+
+    def test_driver_retries_truncated_and_wrong_shaped_status(self):
+        self.assertIn(('stop', 'journey'), self.exercise_main(invalid_status=True))
 
     def test_journey_grace_precedes_production_cleanup(self):
         for forced in (False, True):

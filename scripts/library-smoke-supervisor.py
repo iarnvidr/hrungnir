@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Own the display, WebDrivers and development profiles for library-smoke."""
 import contextlib
+import http.client
 import json
 import os
 import pathlib
@@ -83,8 +84,10 @@ def start_driver(env, child, ports, cancellation):
             break
         try:
             with status_deadline(min(1, remaining)), opener.open(url + '/status', timeout=1) as response:
-                ready = response.status == 200 and json.load(response).get('value', {}).get('ready') is True
-        except (OSError, ValueError):
+                payload = json.load(response) if response.status == 200 else None
+                value = payload.get('value') if isinstance(payload, dict) else None
+                ready = isinstance(value, dict) and value.get('ready') is True
+        except (OSError, ValueError, http.client.HTTPException):
             ready = False
         if cancellation.exists():
             raise StartupCancelled
@@ -150,8 +153,9 @@ def main():
     if sys.argv[1:] != ['--inside-display']:
         return subprocess.call(['dbus-run-session', '--', 'xvfb-run', '-a', sys.executable,
                                 __file__, '--inside-display'])
-    (ROOT / 'var').mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='library-profiles-', dir=ROOT / 'var') as work, contextlib.ExitStack() as stack:
+    run_dir = pathlib.Path(os.environ['HRUNGNIR_LIBRARY_RUN_DIR'])
+    with (tempfile.TemporaryDirectory(prefix='xdg-', dir=run_dir / 'profiles') as work,
+          contextlib.ExitStack() as stack):
         def child(command, env):
             process = subprocess.Popen(command, env=env, start_new_session=True)
             stack.callback(stop, process)
@@ -159,7 +163,7 @@ def main():
 
         ports = allocate_ports()
         base_env = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
-        cancellation = pathlib.Path(base_env['HRUNGNIR_LIBRARY_RUN_DIR']) / '.cancelled'
+        cancellation = run_dir / '.cancelled'
         profiles = []
         for offset, label in enumerate(('source', 'restored')):
             env = dict(base_env)

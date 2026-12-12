@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import signal
 import subprocess
@@ -201,7 +202,9 @@ def main():
         signal.signal(signal.SIGTERM, cancel)
         signal.signal(signal.SIGINT, cancel)
         worker = None
+        profiles = directory / 'profiles'
         try:
+            profiles.mkdir(mode=0o700)
             worker = subprocess.Popen(['unshare', '--user', '--map-root-user', '--net', '--pid',
                                        '--fork', '--kill-child', '--mount-proc', '--',
                                        sys.executable, __file__, '--inside-namespace'],
@@ -238,6 +241,9 @@ def main():
                 except subprocess.TimeoutExpired:
                     worker.kill()
                     worker.wait()
+            # A forced namespace stop can bypass the supervisor's TemporaryDirectory.
+            if profiles.exists():
+                shutil.rmtree(profiles)
             if not committing or cancelled or status != 0:
                 (directory / '.result.tmp').unlink(missing_ok=True)
         # Publish last, after all fallible cleanup.
