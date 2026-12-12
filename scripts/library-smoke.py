@@ -78,7 +78,11 @@ def read_restored_discussion(archive):
                   'proxy_before':smoke.proxy_requests(before), 'proxy_after_restart':smoke.proxy_requests(after),
                   'proxy_after_read':read_proxy}
         smoke.stop_app()
-    except (Exception, KeyboardInterrupt):
+    except KeyboardInterrupt:
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            smoke.stop_app(timeout=2)
+        raise
+    except Exception:
         capture_failure('cold-failure.png')
         with contextlib.suppress(Exception, KeyboardInterrupt):
             smoke.stop_app()
@@ -208,7 +212,11 @@ def main():
             results['status']='passed'
             (OUTPUT/'result.json').write_text(json.dumps(results,indent=2));print(json.dumps(results),flush=True)
         smoke.stop_app()
-    except (Exception, KeyboardInterrupt):
+    except KeyboardInterrupt:
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            smoke.stop_app(timeout=2)
+        raise
+    except Exception:
         capture_failure('failure.png')
         with contextlib.suppress(Exception, KeyboardInterrupt):
             smoke.stop_app()

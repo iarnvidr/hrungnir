@@ -158,7 +158,7 @@ def main():
             worker = subprocess.Popen(['unshare', '--user', '--map-root-user', '--net', '--pid',
                                        '--fork', '--kill-child', '--mount-proc', '--',
                                        sys.executable, __file__, '--inside-namespace'],
-                                      env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace,
+                                      start_new_session=True, env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace,
                                            'HRUNGNIR_LIBRARY_RUN_DIR': str(directory)})
             while not cancelled:
                 try:

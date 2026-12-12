@@ -62,6 +62,38 @@ class TraceTests(unittest.TestCase):
             self.assertFalse((directory / 'result.json').exists())
             self.assertFalse((directory / '.result.tmp').exists())
 
+    def test_live_worker_cancellation_relay_then_fallback(self):
+        for graceful in (True, False):
+            with self.subTest(graceful=graceful), tempfile.TemporaryDirectory() as work:
+                directory = pathlib.Path(work)
+                handlers = {}
+                worker = mock.Mock()
+                worker.poll.return_value = None
+
+                def wait(*, timeout):
+                    if timeout == .2:
+                        handlers[guard.signal.SIGINT](guard.signal.SIGINT, None)
+                    elif timeout == 10:
+                        self.assertTrue((directory / '.cancelled').exists())
+                        worker.terminate.assert_not_called()
+                        if graceful:
+                            worker.poll.return_value = 130
+                            return 130
+                    elif timeout == 5:
+                        worker.terminate.assert_called_once()
+                        return 130
+                    raise guard.subprocess.TimeoutExpired('worker', timeout)
+
+                worker.wait.side_effect = wait
+                with mock.patch.object(guard.sys, 'argv', [guard.__file__]), \
+                        mock.patch.object(guard.signal, 'signal', side_effect=handlers.__setitem__), \
+                        mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
+                        mock.patch.object(guard.subprocess, 'Popen', return_value=worker) as spawn:
+                    self.assertEqual(guard.main(), 130)
+                    self.assertIs(spawn.call_args.kwargs['start_new_session'], True)
+                self.assertEqual(worker.terminate.call_count, int(not graceful))
+                self.assertFalse((directory / 'result.json').exists())
+
     def test_cancellation_after_commit_point_keeps_result(self):
         handlers = {}
         worker = mock.Mock()
