@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -32,10 +33,34 @@ def choose(window,path):
     subprocess.run(['xdotool','type','--clearmodifiers',str(path)],check=True)
     subprocess.run(['xdotool','key','Return'],check=True)
 
+def stop_after_interrupt():
+    def expired(_signal, _frame):
+        raise TimeoutError('Interrupted WebDriver cleanup deadline exceeded')
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 2)
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            smoke.stop_app(timeout=2)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def handle_failure(filename):
+    try:
+        capture_failure(filename)
+        with contextlib.suppress(Exception):
+            smoke.stop_app()
+    except KeyboardInterrupt:
+        stop_after_interrupt()
+        raise
+
+
 def capture_failure(filename):
-    with contextlib.suppress(Exception, KeyboardInterrupt):
+    with contextlib.suppress(Exception):
         print('Native library failure:',smoke.execute('return {library:document.querySelector("#library-status").textContent,group:document.querySelector("#group-status").textContent}'),flush=True)
-    with contextlib.suppress(Exception, KeyboardInterrupt):
+    with contextlib.suppress(Exception):
         smoke.screenshot(OUTPUT/filename)
 
 
@@ -79,13 +104,10 @@ def read_restored_discussion(archive):
                   'proxy_after_read':read_proxy}
         smoke.stop_app()
     except KeyboardInterrupt:
-        with contextlib.suppress(Exception, KeyboardInterrupt):
-            smoke.stop_app(timeout=2)
+        stop_after_interrupt()
         raise
     except Exception:
-        capture_failure('cold-failure.png')
-        with contextlib.suppress(Exception, KeyboardInterrupt):
-            smoke.stop_app()
+        handle_failure('cold-failure.png')
         raise
     finally:
         smoke.session=None
@@ -213,13 +235,10 @@ def main():
             (OUTPUT/'result.json').write_text(json.dumps(results,indent=2));print(json.dumps(results),flush=True)
         smoke.stop_app()
     except KeyboardInterrupt:
-        with contextlib.suppress(Exception, KeyboardInterrupt):
-            smoke.stop_app(timeout=2)
+        stop_after_interrupt()
         raise
     except Exception:
-        capture_failure('failure.png')
-        with contextlib.suppress(Exception, KeyboardInterrupt):
-            smoke.stop_app()
+        handle_failure('failure.png')
         raise
 
 if __name__=='__main__':main()

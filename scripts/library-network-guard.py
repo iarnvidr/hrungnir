@@ -105,34 +105,65 @@ def trace(directory, command, env=None):
 
 
 def controls(directory):
-    code = '''import socket
-import signal, sys
-for family, kind, address in [(socket.AF_INET, socket.SOCK_STREAM, sys.argv[1]),
-                              (socket.AF_INET6, socket.SOCK_DGRAM, sys.argv[2])]:
-    with socket.socket(family, kind) as sock:
-        try:
-            if kind == socket.SOCK_STREAM:
-                sock.connect((address, 9))
-            else:
-                sock.sendto(b"probe", (address, 9))
-        except OSError:
-            pass
+    code = '''import ctypes as c, socket, struct, sys
+name, address = sys.argv[1:]
+family = socket.AF_INET6 if ':' in address else socket.AF_INET
+endpoint = (address, 9)
+with socket.socket(family, socket.SOCK_STREAM if name == 'connect' else socket.SOCK_DGRAM) as sock:
+    if name == 'connect':
+        sock.settimeout(1)
+    try:
+        if name == 'connect':
+            sock.connect(endpoint)
+        elif name == 'sendto':
+            sock.sendto(b'probe', endpoint)
+        elif name == 'sendmsg':
+            sock.sendmsg([b'probe'], [], 0, endpoint)
+        else:
+            class IOVec(c.Structure):
+                _fields_ = [('base', c.c_void_p), ('length', c.c_size_t)]
+            class MsgHdr(c.Structure):
+                _fields_ = [('name', c.c_void_p), ('namelen', c.c_uint),
+                            ('iov', c.POINTER(IOVec)), ('iovlen', c.c_size_t),
+                            ('control', c.c_void_p), ('controllen', c.c_size_t), ('flags', c.c_int)]
+            class MMsgHdr(c.Structure):
+                _fields_ = [('msg', MsgHdr), ('length', c.c_uint)]
+            addr = socket.inet_pton(family, address)
+            port = struct.pack('!H', endpoint[1])
+            raw = struct.pack('=H', family) + port
+            raw += addr + bytes(8) if family == socket.AF_INET else bytes(4) + addr + bytes(4)
+            target = c.create_string_buffer(raw)
+            data = c.create_string_buffer(b'probe')
+            iov = IOVec(c.addressof(data), 5)
+            hdr = MMsgHdr(MsgHdr(c.addressof(target), len(raw), c.pointer(iov), 1, None, 0, 0), 0)
+            sendmmsg = c.CDLL(None, use_errno=True).sendmmsg
+            sendmmsg.argtypes = [c.c_int, c.POINTER(MMsgHdr), c.c_uint, c.c_int]
+            sendmmsg.restype = c.c_int
+            sendmmsg(sock.fileno(), c.byref(hdr), 1, 0)
+    except OSError:
+        pass
 '''
-    def probe(v4, v6):
-        status, output = trace(directory, [sys.executable, '-c', code, v4, v6])
-        if status or 'sa_family=AF_INET,' not in output or 'sa_family=AF_INET6,' not in output:
-            raise ValueError('Trace probes did not cover IPv4 and IPv6')
-        return output
-
-    check_trace(probe('127.0.0.1', '::1'))
-    for v4, v6, expected in [('192.0.2.1', '::1', '192.0.2.1'), ('127.0.0.1', '2001:db8::1', '2001:db8::1')]:
-        try:
-            check_trace(probe(v4, v6))
-        except ValueError as error:
-            if str(error) == f'Non-loopback destination: {expected}':
-                continue
-            raise
-        raise ValueError(f'Network monitor missed probe for {expected}')
+    for name in SYSCALLS.split(','):
+        for local, external, family in [('127.0.0.1', '192.0.2.1', 'AF_INET'),
+                                        ('::1', '2001:db8::1', 'AF_INET6')]:
+            for address in (local, external):
+                status, output = trace(directory, [sys.executable, '-c', code, name, address])
+                records = [line for line in output.splitlines() if CALL.match(line)
+                           and CALL.match(line)[2] == name and f'sa_family={family},' in line]
+                if status or not records:
+                    raise ValueError(f'Trace control missing {name} for {address}')
+                if address == local:
+                    check_trace(output)
+                    continue
+                if not any(re.search(r'\)\s+=\s+-1\s+', record) for record in records):
+                    raise ValueError(f'External trace control did not fail: {name} for {address}')
+                try:
+                    check_trace(output)
+                except ValueError as error:
+                    if str(error) == f'Non-loopback destination: {address}':
+                        continue
+                    raise
+                raise ValueError(f'Network monitor missed {name} probe for {address}')
 
 
 def main():

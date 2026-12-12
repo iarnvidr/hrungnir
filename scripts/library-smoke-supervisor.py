@@ -46,12 +46,20 @@ def owned_ports(process_group):
     return ports
 
 
-def start_driver(env, child, ports):
+class StartupCancelled(Exception):
+    pass
+
+
+def start_driver(env, child, ports, cancellation):
+    if cancellation.exists():
+        raise StartupCancelled
     url = f'http://127.0.0.1:{ports[0]}'
     process = child(['tauri-driver', '--port', str(ports[0]), '--native-port', str(ports[1])], env)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
+        if cancellation.exists():
+            raise StartupCancelled
         if process.poll() is not None:
             break
         try:
@@ -130,6 +138,7 @@ def main():
 
         ports = allocate_ports()
         base_env = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
+        cancellation = pathlib.Path(base_env['HRUNGNIR_LIBRARY_RUN_DIR']) / '.cancelled'
         profiles = []
         for offset, label in enumerate(('source', 'restored')):
             env = dict(base_env)
@@ -137,12 +146,14 @@ def main():
                 directory = pathlib.Path(work) / label / variable
                 directory.mkdir(mode=0o700, parents=True)
                 env[variable] = str(directory)
-            profiles.append((start_driver(env, child, ports[2*offset:2*offset+2]), env))
+            try:
+                profiles.append((start_driver(env, child, ports[2*offset:2*offset+2], cancellation), env))
+            except StartupCancelled:
+                return 130
         (source_url, env), (cold_url, cold_env) = profiles
         env.update(WEBDRIVER_URL=source_url, HRUNGNIR_LIBRARY_SECOND_WEBDRIVER_URL=cold_url,
                    HRUNGNIR_LIBRARY_SECOND_XDG_DATA_HOME=cold_env['XDG_DATA_HOME'],
                    HRUNGNIR_LIBRARY_DEV_PROFILE='1')
-        cancellation = pathlib.Path(env['HRUNGNIR_LIBRARY_RUN_DIR']) / '.cancelled'
         if cancellation.exists():
             return 130
         return wait_for_journey(child([sys.executable, str(ROOT / 'scripts/library-smoke.py')], env), cancellation)
