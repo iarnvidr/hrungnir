@@ -28,7 +28,10 @@ The expected executable is `src-tauri/target/debug/offline-reader-desktop`.
 Do not substitute an installed app. The guarded invocation owns its own display,
 WebDrivers, and isolated XDG roots; `library-smoke.py` directly is the legacy,
 unguarded entry point. The guarded `var/library-smoke/guarded-*/result.json`
-exists only after successful native smoke teardown and trace validation. The
+exists only after successful native smoke teardown and trace validation. If cancellation forces launcher termination and namespace exit cannot be
+confirmed, the run does not publish a result. It leaves the private `profiles/`
+scratch in that run directory; remove it only after confirming the namespace
+has stopped, or discard the disposable worker. The
 trace checks non-loopback IP destinations, not requests brokered by host Unix
 socket services. Leave `HRUNGNIR_LINKED_BUNDLE` unset for the synthetic discussion
 journey; a linked-article ZIP fixture is optional and not covered by default.

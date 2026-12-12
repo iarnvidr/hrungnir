@@ -97,7 +97,10 @@ class TraceTests(unittest.TestCase):
                 worker = mock.Mock()
                 worker.poll.return_value = None
 
-                def wait(*, timeout):
+                def wait(*, timeout=None):
+                    if timeout is None:
+                        worker.kill.assert_called_once()
+                        return -9
                     if timeout == .2:
                         profile = directory / 'profiles' / 'xdg-test'
                         profile.mkdir()
@@ -112,7 +115,6 @@ class TraceTests(unittest.TestCase):
                     elif timeout == 5:
                         self.assertTrue((directory / 'profiles' / 'xdg-test' / 'db').is_file())
                         worker.terminate.assert_called_once()
-                        return 130
                     raise guard.subprocess.TimeoutExpired('worker', timeout)
 
                 worker.wait.side_effect = wait
@@ -122,8 +124,9 @@ class TraceTests(unittest.TestCase):
                         mock.patch.object(guard.subprocess, 'Popen', return_value=worker) as spawn:
                     self.assertEqual(guard.main(), 130)
                     self.assertIs(spawn.call_args.kwargs['start_new_session'], True)
-                self.assertFalse((directory / 'profiles').exists())
+                self.assertEqual((directory / 'profiles').exists(), not graceful)
                 self.assertEqual(worker.terminate.call_count, int(not graceful))
+                self.assertEqual(worker.kill.call_count, int(not graceful))
                 self.assertFalse((directory / 'result.json').exists())
 
     def test_cancellation_after_commit_point_keeps_result(self):

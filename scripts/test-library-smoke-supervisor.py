@@ -43,7 +43,9 @@ class CancellationTests(unittest.TestCase):
                     process.wait.side_effect = wait
                 return process
 
-            statuses = iter([http.client.IncompleteRead(b'{'), b'{"value":null}', b'[]'] if invalid_status else [])
+            nested = b'[' * (supervisor.sys.getrecursionlimit() + 10)
+            statuses = iter([http.client.IncompleteRead(b'{'), b'{"value":null}', b'[]',
+                             nested + b'0' + b']' * len(nested)] if invalid_status else [])
 
             def read():
                 if cancel_during_status:

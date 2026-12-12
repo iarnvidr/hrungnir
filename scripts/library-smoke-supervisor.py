@@ -84,7 +84,10 @@ def start_driver(env, child, ports, cancellation):
             break
         try:
             with status_deadline(min(1, remaining)), opener.open(url + '/status', timeout=1) as response:
-                payload = json.load(response) if response.status == 200 else None
+                try:
+                    payload = json.load(response) if response.status == 200 else None
+                except RecursionError:
+                    payload = None
                 value = payload.get('value') if isinstance(payload, dict) else None
                 ready = isinstance(value, dict) and value.get('ready') is True
         except (OSError, ValueError, http.client.HTTPException):

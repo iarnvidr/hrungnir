@@ -202,6 +202,8 @@ def main():
         signal.signal(signal.SIGTERM, cancel)
         signal.signal(signal.SIGINT, cancel)
         worker = None
+        wrapper_status = None
+        forced = False
         profiles = directory / 'profiles'
         try:
             profiles.mkdir(mode=0o700)
@@ -212,7 +214,7 @@ def main():
                                            'HRUNGNIR_LIBRARY_RUN_DIR': str(directory)})
             while not cancelled:
                 try:
-                    status = worker.wait(timeout=.2)
+                    status = wrapper_status = worker.wait(timeout=.2)
                     break
                 except subprocess.TimeoutExpired:
                     pass
@@ -231,19 +233,24 @@ def main():
                 # while its WebDrivers are still alive. The namespace is the fallback.
                 try:
                     (directory / '.cancelled').touch()
-                    worker.wait(timeout=10)
+                    wrapper_status = worker.wait(timeout=10)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
             if worker is not None and worker.poll() is None:
+                forced = True
                 worker.terminate()
                 try:
                     worker.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     worker.kill()
                     worker.wait()
-            # A forced namespace stop can bypass the supervisor's TemporaryDirectory.
             if profiles.exists():
-                shutil.rmtree(profiles)
+                # Normal unshare return waits for namespace PID 1. Killing the
+                # wrapper only initiates teardown, so do not race its descendants.
+                if worker is None or (not forced and wrapper_status is not None and wrapper_status >= 0):
+                    shutil.rmtree(profiles)
+                else:
+                    print(f'Namespace exit unconfirmed; preserving scratch at {profiles}', file=sys.stderr)
             if not committing or cancelled or status != 0:
                 (directory / '.result.tmp').unlink(missing_ok=True)
         # Publish last, after all fallible cleanup.
