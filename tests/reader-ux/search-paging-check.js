@@ -34,9 +34,20 @@ async (page) => {
   const nativePageCount = await page.evaluate(() => window.__ux.search.searchPageCalls.length);
   await page.evaluate(() => { window.__ux.search.searchPage = {cursor:'fedcba9876543210fedcba9876543210', exhausted:false}; window.__ux.search.holdSearchPage = true; });
   await page.locator('#cache-search-input').fill('held native search');
+  await page.evaluate(() => {
+    document.querySelector('#search-smart').checked = false;
+  });
   await page.locator('#header-search-submit').click();
   await page.waitForFunction(() => !document.querySelector('#header-search-submit').disabled);
   const heldInitial = await page.evaluate(() => window.__ux.calls.findLast(call => call.command === 'search_reddit').args);
+  assert(heldInitial.query === 'held native search' && heldInitial.subreddit === null && heldInitial.smart === false,
+    'held search did not capture a non-default native specification');
+  // Set a different draft without firing change handlers that would submit a new search.
+  await page.evaluate(() => {
+    document.querySelector('#cache-search-input').value = 'different live draft';
+    document.querySelector('#search-scope').value = 'subreddit';
+    document.querySelector('#search-smart').checked = true;
+  });
   await page.locator('#listing-load-more').click();
   await page.waitForFunction(() => typeof window.__ux.search.releaseSearchPage === 'function');
   const count = await page.locator('.thread-item').count();

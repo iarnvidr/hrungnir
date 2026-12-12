@@ -100,7 +100,7 @@
       }
       if (command === 'search_saved_library') return libraryFocus ? [{ id: 't3_article', comment_id: 't1_reply' }] : [];
       if (command === 'save_position') {
-        if (libraryFocus && args.anchor === 't1_reply') {
+        if ((libraryFocus && args.anchor === 't1_reply') || args.anchor === search.holdPositionAnchor) {
           if (search.holdSavePosition) await new Promise(resolve => { search.releaseSavePosition = resolve; });
         }
         search.completedPosition = args.anchor;
@@ -229,13 +229,14 @@
         }
         if (args.refresh) {
           const focusedOwners = [...search.focusedCommentIds];
+          const retainedComments = search.frozenRefreshComments;
           if (search.refreshHold) await new Promise(resolve => { search.releaseRefresh = resolve; });
           if (search.refreshNotLoaded) {
             const thread = { ...threads.find(t => t.id === args.id), comments_status: 'not_loaded', comments: [], missing: [] };
             return { snapshot: snap([thread]), media: [], cache: { comments_hit: false, media_hit: false } };
           }
           if (search.refreshError) throw new Error('Reddit comments are unavailable');
-          const thread = { ...threads.find(t => t.id === args.id), media_urls: search.refreshedMediaUrls || threads.find(t => t.id === args.id).media_urls, comment_count: 8, comments_status: 'partial_proxy', comments: search.refreshedComments || [
+          const thread = { ...threads.find(t => t.id === args.id), media_urls: search.refreshedMediaUrls || threads.find(t => t.id === args.id).media_urls, comment_count: 8, comments_status: 'partial_proxy', comments: retainedComments || search.refreshedComments || [
             { id: 't1_parent', parent_id: args.id, body: 'Updated parent comment.' },
             { id: 't1_reply', parent_id: 't1_parent', body: 'A newly downloaded reply.' },
           ] };

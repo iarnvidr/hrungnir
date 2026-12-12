@@ -72,7 +72,10 @@ def main(public_url=None):
         smoke.start_app([app_link(cold)])
         ready()
         smoke.wait(lambda: active('Cold shared post'))
-        assert smoke.execute("return !!document.querySelector('[data-comment-id=\"t1_appreply1\"].anchor-target')")
+        smoke.wait(lambda: smoke.execute("""
+            const anchor = document.querySelector('[data-comment-id="t1_appreply1"].anchor-target');
+            return !!anchor && anchor === document.activeElement && anchor.getClientRects().length > 0;
+        """))
         results['cold_start_and_comment_anchor'] = True
         smoke.execute("document.querySelector('#settings-open').click()")
         assert smoke.execute("return document.querySelector('#settings-dialog').open")

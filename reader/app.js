@@ -2466,14 +2466,16 @@
     reconcileArticleSlot(thread);
     refreshReaderMedia(thread.id);
     ui.view.append(renderDiscussion(thread));
-    if (focusedComment && !ui.readerPanel.hidden) {
+    if (!anchor && focusedComment && !ui.readerPanel.hidden) {
       const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
       (target?.getClientRects().length ? target : ui.view).focus({ preventScroll: true });
     }
-    if (anchor && anchor !== thread.id) requestAnimationFrame(() => {
+    const anchorTarget = anchor && anchor !== thread.id
+      ? ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`) : null;
+    if (anchorTarget) requestAnimationFrame(() => {
       if (ui.readerPanel.hidden || activeId !== thread.id) return;
-      const target = ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`);
-      if (target) {
+      const target = anchorTarget;
+      if (ui.view.contains(target)) {
         target.classList.add('anchor-target');
         target.scrollIntoView({ block: 'center', behavior: 'auto' });
         if (target.matches('.comment')) target.focus({ preventScroll: true });
@@ -4304,8 +4306,11 @@
       const thread = current ? current.thread : acceptThreadDownload(result, link.id, requestOwners);
       const media = current ? current.media : result.media;
       if (!current) mediaByThread.set(link.id, media);
+      const readerVisible = !ui.readerPanel.hidden;
+      const readerScroll = scrollView === `reader:${link.id}` ? window.scrollY : viewScrollPositions.get(`reader:${link.id}`) || 0;
       activeId = link.id;
       pendingId = null;
+      if (readerVisible) setTab('reader');
       const anchor = link.anchor || link.id;
       pendingAnchor = anchor;
       ensurePostTab(thread, anchor);
@@ -4314,6 +4319,7 @@
       // draw consumes pendingAnchor and highlights the rendered target on the next frame.
       void focusAnchor(link.id, anchor, null);
       draw();
+      if (readerVisible) window.scrollTo(0, readerScroll);
       setFeedback('');
       setStatus(`Opened shared post · ${media.length} local media item${media.length === 1 ? '' : 's'}`, 'ready');
     } catch (error) {

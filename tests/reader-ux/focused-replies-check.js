@@ -128,6 +128,11 @@ async (page) => {
   assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false', 'cached reply replay expanded the comment');
   assert(await page.locator('.comment-list > [data-comment-id="t1_sibling"]').count() === 1, 'persisted sibling branch was not reconciled');
   // The actual shared-link response omits owner IDs, rather than clearing them.
+  const sharedSaveCount = await page.evaluate(() => {
+    window.__ux.search.holdPositionAnchor = 't1_child';
+    window.__ux.search.holdSavePosition = true;
+    return window.__ux.calls.filter(call => call.command === 'save_position').length;
+  });
   await page.evaluate(() => {
     const thread = window.__ux.threads.find(thread => thread.id === 't3_article');
     window.__ux.search.appLinks = [{kind:'post', id:thread.id, subreddit:thread.subreddit, url:thread.permalink, sort:'hot', top_period:'all', anchor:'t1_child'}];
@@ -140,8 +145,9 @@ async (page) => {
     return target && target === document.activeElement && target.getClientRects().length > 0;
   });
   assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'true', 'shared comment link did not expand its cached ancestor');
-  const sharedPosition = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'save_position').at(-1)?.args);
-  assert(sharedPosition?.id === 't3_article' && sharedPosition.anchor === 't1_child', 'shared comment position omitted the linked ID');
+  const sharedPositions = await page.evaluate(count => window.__ux.calls.filter(call => call.command === 'save_position').slice(count).map(call => call.args), sharedSaveCount);
+  assert(sharedPositions.length === 1 && sharedPositions[0].id === 't3_article' && sharedPositions[0].anchor === 't1_child',
+    'shared link must save the exact comment once');
   // Capture owners before saving; the late refresh may update discussion but
   // must not reinstall the revoked action.
   await page.evaluate(() => {
@@ -156,10 +162,15 @@ async (page) => {
   await page.evaluate(() => window.__ux.search.releaseRefresh());
   await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'late refresh restored a revoked reply control');
-  // Refresh initiated after Keep forever must still update comments without enabling reply acquisition.
+  // An explicit refresh after Keep forever must retain the frozen comments and policy.
+  const retainedDiscussion = await page.locator('#discussion-comments .comment-list').innerText();
   const frozenRefreshCount = await page.evaluate(() => {
     const search = window.__ux.search;
     search.refreshHold = false;
+    search.frozenRefreshComments = [
+      {id:'t1_parent', parent_id:'t3_article', body:'Updated parent comment.'},
+      {id:'t1_reply', parent_id:'t1_parent', body:'A newly downloaded reply.'},
+    ];
     search.refreshedComments = [
       {id:'t1_parent', parent_id:'t3_article', body:'Refreshed after freezing'},
       {id:'t1_frozen_reply', parent_id:'t1_parent', body:'New reply after freezing'},
@@ -167,13 +178,21 @@ async (page) => {
     return window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.refresh).length;
   });
   await page.locator('.discussion-refresh').click();
-  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_frozen_reply"]') &&
-    document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  assert(await page.locator('#discussion-comments .comment-list').innerText() === retainedDiscussion &&
+    await page.locator('[data-comment-id="t1_frozen_reply"]').count() === 0, 'frozen refresh replaced the retained cached discussion');
   const frozenRefreshCalls = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.refresh));
   assert(frozenRefreshCalls.length === frozenRefreshCount + 1 &&
     JSON.stringify(frozenRefreshCalls.at(-1).args) === JSON.stringify({id:'t3_article', include_media:false, refresh:true}),
   'frozen discussion refresh sent the wrong fetch_thread payload');
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'frozen refresh re-enabled focused reply acquisition');
+  await page.locator('#tab-library').click();
+  await page.evaluate(() => {
+    window.__ux.search.holdSavePosition = false;
+    window.__ux.search.releaseSavePosition();
+  });
+  await page.waitForFunction(() => window.__ux.search.completedPosition === 't1_child');
+  assert(await page.locator('#library-panel').isVisible(), 'late shared position write reopened Reader');
   // Same media identity, but the newer native owner list is empty. A held reply
   // must not commit into this mounted discussion after the owner is revoked.
   await page.evaluate(() => localStorage.clear());
@@ -419,5 +438,27 @@ async (page) => {
   await waitAncestry('No new replies');
   assert(await page.locator(`${repairedSelector} > .comment-card .comment-body`).innerText() === 'Refreshed child' &&
     await page.locator('#discussion-comments .comment').count() === 5, 'reopen/replay failed to retain the repaired graph and refreshed text');
+  // Cross-post shared links retain separate scroll positions for post-only opens.
+  const openSharedPost = async id => {
+    await page.evaluate(postId => {
+      const thread = window.__ux.threads.find(item => item.id === postId);
+      thread.body = Array.from({length: 100}, (_, i) => `${postId} paragraph ${i}`).join('\n\n');
+      window.__ux.search.appLinks = [{kind:'post', id:postId, subreddit:thread.subreddit, url:thread.permalink, sort:'hot', top_period:'all', anchor:null}];
+      window.__ux.emit('hrungnir-app-links');
+    }, id);
+    await page.waitForFunction(postId => document.querySelector('.thread-body')?.textContent.includes(`${postId} paragraph 99`) &&
+      document.querySelector('#connection-status')?.textContent.startsWith('Opened shared post'), id);
+  };
+  await openSharedPost('t3_article');
+  await page.evaluate(() => window.scrollTo(0, 340));
+  assert(await page.evaluate(() => Math.abs(window.scrollY - 340) < 2), 'first shared fixture post must be scrollable');
+  await openSharedPost('t3_discussion');
+  assert(await page.evaluate(() => window.scrollY < 2), 'second shared post inherited the first post position');
+  await page.evaluate(() => window.scrollTo(0, 580));
+  assert(await page.evaluate(() => Math.abs(window.scrollY - 580) < 2), 'second shared fixture post must be scrollable');
+  await openSharedPost('t3_article');
+  assert(await page.evaluate(() => Math.abs(window.scrollY - 340) < 2), 'first shared post lost its scroll position');
+  await openSharedPost('t3_discussion');
+  assert(await page.evaluate(() => Math.abs(window.scrollY - 580) < 2), 'second shared post lost its scroll position');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }
