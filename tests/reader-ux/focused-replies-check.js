@@ -112,10 +112,11 @@ async (page) => {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const selection = await page.evaluate(before => ({
     focused: document.activeElement?.dataset.commentId,
+    marked: document.querySelector('.comment.anchor-target')?.dataset.commentId,
     tab: JSON.parse(localStorage.getItem('offline-reader.preferences.v1')).postTabs.find(tab => tab.id === 't3_article')?.anchor,
     writes: window.__ux.calls.filter(call => call.command === 'save_position').slice(before).map(call => call.args.anchor),
   }), beforeNewSelection);
-  assert(selection.focused === 't1_parent' && selection.tab === 't1_child' &&
+  assert(selection.focused === 't1_parent' && selection.marked === 't1_child' && selection.tab === 't1_child' &&
     selection.writes.length === 1 && selection.writes[0] === 't1_child', 'late tab restore overrode the newer comment selection');
   await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]').click());
   await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden && document.querySelector('[data-comment-id="t1_nested"]'));

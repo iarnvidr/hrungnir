@@ -2140,7 +2140,7 @@
       if (eligible.includes(commentId)) {
         if (!reply) actions.insertBefore(focusedReplyButton(id, commentId), actions.querySelector(`[data-testid="parent-${CSS.escape(commentId)}"]`));
       } else if (reply) {
-        if (document.activeElement === reply) comment.focus({ preventScroll: true });
+        if (document.activeElement === reply) restoreReaderFocus(comment);
         if (reply.nextElementSibling?.dataset.testid === `focused-replies-status-${commentId}`) reply.nextElementSibling.remove();
         reply.remove();
       }
@@ -2318,7 +2318,7 @@
           for (let hidden = target.closest('.children[hidden]'); hidden; hidden = target.closest('.children[hidden]')) {
             target = hidden.parentElement.querySelector(':scope > .comment-card .comment-actions > [data-testid^="collapse-"]') || hidden.parentElement;
           }
-          if (document.activeElement !== target) target.focus({ preventScroll: true });
+          if (document.activeElement !== target) restoreReaderFocus(target);
         }
         window.scrollTo(0, scrollPosition);
       }
@@ -2482,11 +2482,19 @@
     }
   }
 
+  function replaceDiscussion(thread, previous, keepMarker) {
+    const marked = keepMarker && previous?.querySelector('.comment.anchor-target')?.dataset.commentId;
+    const discussion = renderDiscussion(thread);
+    if (marked) discussion.querySelector(`[data-comment-id="${CSS.escape(marked)}"]`)?.classList.add('anchor-target');
+    return discussion;
+  }
+
   function openThread(thread, anchor = null, sharedAnchor = false) {
     const focusedComment = ui.view.contains(document.activeElement) ? document.activeElement.closest('.comment')?.dataset.commentId : null;
     ui.state.hidden = true;
     ui.view.hidden = false;
     releaseMediaWatchesWithin(ui.view);
+    const previousDiscussion = ui.view.querySelector('#discussion-comments');
     ui.view.replaceChildren();
     const topline = element('div', 'thread-topline');
     topline.append(subredditLink(thread.subreddit));
@@ -2506,7 +2514,7 @@
     ui.view.append(element('div', 'reader-media-slot'));
     reconcileArticleSlot(thread);
     refreshReaderMedia(thread.id);
-    ui.view.append(renderDiscussion(thread));
+    ui.view.append(replaceDiscussion(thread, previousDiscussion, !anchor && previousDiscussion?.dataset.threadId === thread.id));
     if (focusedComment && !ui.readerPanel.hidden) {
       // Do not refocus an old comment when the caller supplied a new position.
       const target = anchor ? null : ui.view.querySelector(`[data-comment-id="${CSS.escape(focusedComment)}"]`);
@@ -2863,6 +2871,7 @@
   function renderDiscussion(thread) {
     const section = element('section', 'discussion-comments');
     section.id = 'discussion-comments';
+    section.dataset.threadId = thread.id;
     const comments = Array.isArray(thread.comments) ? thread.comments : [];
     const isPartial = thread.comments_status === 'partial_browser' || thread.comments_status === 'partial_proxy';
     const totalComments = thread.comment_count;
@@ -2956,7 +2965,7 @@
       const focusedComment = document.activeElement.closest?.('.comment')?.dataset.commentId || null;
       const focusRefresh = document.activeElement.classList?.contains('discussion-refresh');
       const scrollPosition = window.scrollY;
-      currentSection.replaceWith(renderDiscussion(thread));
+      currentSection.replaceWith(replaceDiscussion(thread, currentSection, true));
       reconcileArticleSlot(thread);
       // Adopt new media hints/assets without interrupting an already mounted player.
       const mediaContent = ui.view.querySelector('.reader-media-slot')?.firstElementChild;
