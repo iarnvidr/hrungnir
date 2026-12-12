@@ -101,7 +101,16 @@
       if (command === 'search_saved_library') return libraryFocus ? [{ id: 't3_article', comment_id: 't1_reply' }] : [];
       if (command === 'save_position') {
         if ((libraryFocus && args.anchor === 't1_reply') || args.anchor === search.holdPositionAnchor) {
-          if (search.holdSavePosition) await new Promise(resolve => { search.releaseSavePosition = resolve; });
+          if (search.holdSavePosition) {
+            try {
+              await new Promise((resolve, reject) => {
+                search.releaseSavePosition = error => error ? reject(new Error(error)) : resolve();
+              });
+            } catch (error) {
+              search.rejectedPosition = args.anchor;
+              throw error;
+            }
+          }
         }
         search.completedPosition = args.anchor;
         return null;

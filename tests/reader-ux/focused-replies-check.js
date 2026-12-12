@@ -128,7 +128,20 @@ async (page) => {
   assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'false', 'cached reply replay expanded the comment');
   assert(await page.locator('.comment-list > [data-comment-id="t1_sibling"]').count() === 1, 'persisted sibling branch was not reconciled');
   // The actual shared-link response omits owner IDs, rather than clearing them.
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.refreshHold = true;
+    search.refreshedComments = search.comments;
+    document.querySelector('.discussion-refresh').click();
+  });
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRefresh === 'function');
   const sharedSaveCount = await page.evaluate(() => {
+    const schedule = window.requestAnimationFrame;
+    window.requestAnimationFrame = callback => {
+      window.requestAnimationFrame = schedule;
+      window.__sharedAnchorFrame = callback;
+      return 0;
+    };
     window.__ux.search.holdPositionAnchor = 't1_child';
     window.__ux.search.holdSavePosition = true;
     return window.__ux.calls.filter(call => call.command === 'save_position').length;
@@ -140,6 +153,19 @@ async (page) => {
   });
   await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.startsWith('Opened shared post'));
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 1, 'shared link erased an omitted owner list');
+  await page.evaluate(() => {
+    if (!window.__sharedAnchorFrame) throw new Error('shared comment did not schedule an anchor frame');
+    window.__beforeRefreshAnchor = document.querySelector('[data-comment-id="t1_child"]');
+    window.__ux.search.releaseRefresh();
+  });
+  await page.waitForFunction(() => {
+    const anchor = document.querySelector('[data-comment-id="t1_child"]');
+    return anchor && anchor !== window.__beforeRefreshAnchor;
+  });
+  await page.evaluate(() => {
+    window.__ux.search.refreshedComments = null;
+    window.__sharedAnchorFrame(performance.now());
+  });
   await page.waitForFunction(() => {
     const target = document.querySelector('[data-comment-id="t1_child"].anchor-target');
     return target && target === document.activeElement && target.getClientRects().length > 0;
@@ -213,10 +239,15 @@ async (page) => {
   await page.locator('#tab-library').click();
   await page.evaluate(() => {
     window.__ux.search.holdSavePosition = false;
-    window.__ux.search.releaseSavePosition();
+    window.__ux.search.releaseSavePosition('fixture: stale position rejected');
   });
-  await page.waitForFunction(() => window.__ux.search.completedPosition === 't1_child');
+  await page.waitForFunction(() => window.__ux.search.rejectedPosition === 't1_child');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
   assert(await page.locator('#library-panel').isVisible(), 'late shared position write reopened Reader');
+  assert(await page.evaluate(() => {
+    const toast = document.querySelector('#toast');
+    return toast.hidden || !toast.textContent.includes('stale position rejected');
+  }), 'late shared position rejection displayed a stale error');
   // Same media identity, but the newer native owner list is empty. A held reply
   // must not commit into this mounted discussion after the owner is revoked.
   await page.evaluate(() => localStorage.clear());
