@@ -1,5 +1,6 @@
 """Parser cases for the native smoke network guard; no network or app needed."""
 import importlib.util
+import io
 import pathlib
 import tempfile
 import unittest
@@ -114,10 +115,13 @@ class TraceTests(unittest.TestCase):
 
     def test_trace_reader_rejects_partial_final_record(self):
         trace = '41 connect(4, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16) = 0\n41 connec'
-        with mock.patch.object(guard.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
-                mock.patch.object(pathlib.Path, 'read_text', return_value=trace):
-            with self.assertRaisesRegex(ValueError, 'partial record'):
-                guard.trace(pathlib.Path('/unused'), ['probe'])
+        for suffix in ('', '\r'):
+            with self.subTest(suffix=suffix), \
+                    mock.patch.object(guard.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(pathlib.Path, 'open', return_value=io.StringIO(trace + suffix, newline='')) as opened:
+                with self.assertRaisesRegex(ValueError, 'partial record'):
+                    guard.trace(pathlib.Path('/unused'), ['probe'])
+                opened.assert_called_once_with(newline='')
 
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, 'Incomplete network trace'):

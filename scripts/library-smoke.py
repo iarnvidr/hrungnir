@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Native group/library/ZIP acceptance using isolated synthetic content."""
+import contextlib
 import importlib.util
 import json
 import os
@@ -30,6 +31,13 @@ def choose(window,path):
     smoke.dialog_key(window,'ctrl+l')
     subprocess.run(['xdotool','type','--clearmodifiers',str(path)],check=True)
     subprocess.run(['xdotool','key','Return'],check=True)
+
+def capture_failure(filename):
+    with contextlib.suppress(Exception):
+        print('Native library failure:',smoke.execute('return {library:document.querySelector("#library-status").textContent,group:document.querySelector("#group-status").textContent}'),flush=True)
+    with contextlib.suppress(Exception):
+        smoke.screenshot(OUTPUT/filename)
+
 
 def read_restored_discussion(archive):
     """Import into the second driver's fresh profile, then read after restart."""
@@ -69,11 +77,15 @@ def read_restored_discussion(archive):
         evidence={'session_before':before['logging']['session'], 'session_after':after['logging']['session'],
                   'proxy_before':smoke.proxy_requests(before), 'proxy_after_restart':smoke.proxy_requests(after),
                   'proxy_after_read':read_proxy}
-    finally:
-        try:
+    except Exception:
+        capture_failure('cold-failure.png')
+        with contextlib.suppress(Exception):
             smoke.stop_app()
-        finally:
-            smoke.WEBDRIVER=source_url
+        raise
+    else:
+        smoke.stop_app()
+    finally:
+        smoke.WEBDRIVER=source_url
     smoke.start_app();ready();click('#tab-library')
     return evidence
 
@@ -196,9 +208,11 @@ def main():
             results['status']='passed'
             (OUTPUT/'result.json').write_text(json.dumps(results,indent=2));print(json.dumps(results),flush=True)
     except Exception:
-        print('Native library failure:',smoke.execute('return {library:document.querySelector("#library-status").textContent,group:document.querySelector("#group-status").textContent}'),flush=True)
-        smoke.screenshot(OUTPUT/'failure.png')
+        capture_failure('failure.png')
+        with contextlib.suppress(Exception):
+            smoke.stop_app()
         raise
-    finally:smoke.stop_app()
+    else:
+        smoke.stop_app()
 
 if __name__=='__main__':main()

@@ -95,7 +95,8 @@ def trace(directory, command, env=None):
     log = directory / 'network.trace'
     result = subprocess.run(['strace', '-f', '-qq', '-v', '-s', '128', '-e', f'trace={SYSCALLS}',
                              '-o', str(log), *command], env=env, timeout=450)
-    text = log.read_text()
+    with log.open(newline="") as records:
+        text = records.read()
     if not text.strip():
         raise ValueError('Network trace is empty')
     if not text.endswith('\n'):
