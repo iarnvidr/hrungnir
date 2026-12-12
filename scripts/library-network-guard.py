@@ -176,6 +176,14 @@ def main():
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if worker is not None and worker.poll() is None and cancelled:
+                # The supervisor polls this private file and interrupts the journey
+                # while its WebDrivers are still alive. The namespace is the fallback.
+                try:
+                    (directory / '.cancelled').touch()
+                    worker.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if worker is not None and worker.poll() is None:
                 worker.terminate()
                 try:

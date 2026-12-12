@@ -84,6 +84,7 @@ def read_restored_discussion(archive):
             smoke.stop_app()
         raise
     finally:
+        smoke.session=None
         smoke.WEBDRIVER=source_url
     smoke.start_app();ready();click('#tab-library')
     return evidence

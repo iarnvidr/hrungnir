@@ -93,6 +93,26 @@ def stop(process):
     process.wait(timeout=2)
 
 
+def wait_for_journey(process, cancellation):
+    deadline = time.monotonic() + 300
+    while True:
+        if cancellation.exists():
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass  # The exit stack terminates any remaining process group.
+            return 130
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, 300)
+        try:
+            return process.wait(timeout=min(remaining, .2))
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def main():
     for name in ('xvfb-run', 'Xvfb', 'dbus-run-session', 'tauri-driver', 'xdotool'):
         if not shutil.which(name):
@@ -122,7 +142,10 @@ def main():
         env.update(WEBDRIVER_URL=source_url, HRUNGNIR_LIBRARY_SECOND_WEBDRIVER_URL=cold_url,
                    HRUNGNIR_LIBRARY_SECOND_XDG_DATA_HOME=cold_env['XDG_DATA_HOME'],
                    HRUNGNIR_LIBRARY_DEV_PROFILE='1')
-        return child([sys.executable, str(ROOT / 'scripts/library-smoke.py')], env).wait(timeout=300)
+        cancellation = pathlib.Path(env['HRUNGNIR_LIBRARY_RUN_DIR']) / '.cancelled'
+        if cancellation.exists():
+            return 130
+        return wait_for_journey(child([sys.executable, str(ROOT / 'scripts/library-smoke.py')], env), cancellation)
 
 
 if __name__ == '__main__':
