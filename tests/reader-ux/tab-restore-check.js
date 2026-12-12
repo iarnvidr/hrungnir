@@ -51,7 +51,7 @@ async (page) => {
       await opens() === 'open_cached_thread:t3_article', 'a non-last active tab was not restored');
     await restoredAnchor();
 
-    await reload({tab: 'browse', postTabs: []}, null, true);
+    await reload({tab: 'browse', postTabs: [{id: 't3_video', cachedOnly: true}]}, null, true);
     await startup();
     const libraryTab = page.locator('#tab-library');
     const browseTab = page.locator('#tab-browse');
@@ -67,15 +67,35 @@ async (page) => {
     await browseTab.click();
     await libraryTab.click();
     await page.evaluate(() => {
+      window.__ux.tabBeforeStaleReply = document.querySelector('.post-tab-open');
       window.__ux.search.holdCachedThread = false;
       window.__ux.search.releaseCachedThread();
     });
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
     assert(await page.evaluate(() => !document.querySelector('#library-panel').hidden &&
-      !document.querySelector('.post-tab-open') &&
+      window.__ux.tabBeforeStaleReply?.isConnected && document.querySelectorAll('.post-tab-open').length === 1 &&
       !document.querySelector('#library-status').textContent.toLowerCase().includes('opening')),
     'a stale cached open changed the newer Library visit or left pending status');
-    await page.waitForFunction(() => window.__ux.search.completedCachedOpens === 1);
+    await page.evaluate(() => {
+      window.__ux.search.holdCachedThread = true;
+      window.__ux.search.releaseCachedThread = null;
+      window.__ux.search.error = true;
+    });
+    await openSaved();
+    await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
+    const headerSearch = page.locator('#cache-search-input');
+    await headerSearch.fill('fixture search failure');
+    await headerSearch.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#connection-status').textContent === 'Reddit search failed');
+    await page.evaluate(() => {
+      window.__ux.search.holdCachedThread = false;
+      window.__ux.search.releaseCachedThread();
+    });
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+    assert(await page.evaluate(() => !document.querySelector('#library-panel').hidden &&
+      document.querySelector('#connection-status').textContent === 'Reddit search failed' &&
+      !document.querySelector('#library-status').textContent.includes('Opening')),
+    'the superseded open left its pending message or overwrote the search failure');
 
     await openSaved();
     const collapse = id => `[data-testid="collapse-${id}"]`;
@@ -95,7 +115,7 @@ async (page) => {
       document.querySelector('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'true' &&
       document.querySelector('[data-testid="collapse-t1_other"]').getAttribute('aria-expanded') === 'false'),
     'opening a nested comment did not expand only its ancestors');
-    assert(await opens() === Array(3).fill('open_cached_thread:t3_article').join(' ') && await page.evaluate(() => {
+    assert(await opens() === ['open_cached_thread:t3_video', ...Array(4).fill('open_cached_thread:t3_article')].join(' ') && await page.evaluate(() => {
       const saves = window.__ux.calls.filter(c => c.command === 'save_position' && c.args.anchor === 't1_reply');
       return saves.length === 1 && saves[0].args.id === 't3_article';
     }), 'opening the Library comment fetched source content or saved the wrong anchor');

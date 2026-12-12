@@ -1043,6 +1043,11 @@
     const visit = libraryVisitGeneration;
     const isCurrentOpen = () => transition === libraryItemOpenSequence && visit === libraryVisitGeneration &&
       operation === operationSequence;
+    const clearOpeningStatus = () => {
+      if (transition === libraryItemOpenSequence && ui.libraryStatus.textContent === LIBRARY_OPENING) {
+        ui.libraryStatus.textContent = libraryItemCountStatus();
+      }
+    };
     ui.libraryStatus.textContent = LIBRARY_OPENING;
     if (item.kind === 'post') {
       const id = item.id;
@@ -1051,9 +1056,9 @@
         return;
       }
       try {
-        const { result, requestOwners } = await readCachedThreadDownload(id);
+        const flight = await readCachedThreadDownload(id);
         if (!isCurrentOpen()) return;
-        const download = acceptCachedThreadDownload(result, id, requestOwners);
+        const download = acceptCachedThreadFlight(id, flight);
         librarySelectedId = id;
         activeId = id;
         pendingId = null;
@@ -1075,6 +1080,8 @@
           setFeedback(`Could not open this saved post from the local cache. ${explainError(error)}`, true);
           setStatus('Saved post unavailable', 'error');
         }
+      } finally {
+        clearOpeningStatus();
       }
       return;
     }
@@ -1092,7 +1099,8 @@
       }
     } catch (error) {
       if (isCurrentOpen()) ui.libraryStatus.textContent = `Could not open saved content from the local cache. ${explainError(error)}`;
-      return;
+    } finally {
+      clearOpeningStatus();
     }
   }
 
@@ -4076,18 +4084,19 @@
     return pending;
   }
 
-  function acceptCachedThreadDownload(result, id, requestOwners) {
+  function acceptCachedThreadFlight(id, flight) {
+    if (flight.accepted) return flight.accepted;
+    const { result, requestOwners } = flight;
     const current = currentDownloadIfSuperseded(result, id, requestOwners);
-    if (current) return current;
+    if (current) return (flight.accepted = current);
     const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
     const media = result.media;
     mediaByThread.set(id, media);
-    return { cached: true, thread, media };
+    return (flight.accepted = { cached: true, thread, media });
   }
 
   async function getCachedThreadDownload(id) {
-    const { result, requestOwners } = await readCachedThreadDownload(id);
-    return acceptCachedThreadDownload(result, id, requestOwners);
+    return acceptCachedThreadFlight(id, await readCachedThreadDownload(id));
   }
 
   function expandCommentAncestors(thread, anchor) {
