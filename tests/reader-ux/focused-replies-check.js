@@ -290,9 +290,12 @@ async (page) => {
   await page.waitForFunction(() => window.__ux.tabBeforeLibraryRefresh && !window.__ux.tabBeforeLibraryRefresh.isConnected);
   await libraryOpen.evaluate(node => {
     window.__ux.tabBeforeSecondLibraryOpen = document.querySelector('.post-tab-open');
+    window.__ux.tabModeBeforeSecondLibraryOpen = window.__ux.tabBeforeSecondLibraryOpen?.getAttribute('aria-selected');
     node.click();
   });
-  await page.waitForFunction(() => window.__ux.tabBeforeSecondLibraryOpen && !window.__ux.tabBeforeSecondLibraryOpen.isConnected);
+  assert(await page.evaluate(() => window.__ux.tabBeforeSecondLibraryOpen?.isConnected &&
+    window.__ux.tabBeforeSecondLibraryOpen.getAttribute('aria-selected') === window.__ux.tabModeBeforeSecondLibraryOpen),
+  'held cached response mutated the existing live post tab before acceptance');
   assert(await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'open_cached_thread').length === 1), 'Library opens did not coalesce');
   await page.evaluate(() => window.__ux.search.releaseCachedThread());
   await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened saved post'));

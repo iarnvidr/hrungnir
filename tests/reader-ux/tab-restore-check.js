@@ -33,9 +33,23 @@ async (page) => {
     await startup();
     const strip = await page.evaluate(() => [...document.querySelectorAll('.post-tab-open')]
       .map(node => ({label: node.getAttribute('aria-label'), selected: node.getAttribute('aria-selected')})));
+    const restoredAnchor = () => page.waitForFunction(() =>
+      document.activeElement.matches('.comment[data-comment-id="t1_parent"].anchor-target'));
     assert(strip.length === 31 && inactive.every(({id}, i) => strip[i].label === `Open ${id}` && strip[i].selected === 'false') &&
       strip[30].selected === 'true' && await opens() === 'open_cached_thread:t3_article',
     'the ordered 31-tab strip or its active cached-only tab was not restored');
+    await restoredAnchor();
+
+    const nonLastTabs = [
+      {id: 't3_article', anchor: 't1_parent', cachedOnly: true},
+      {id: 't3_inactive'},
+    ];
+    await reload({tab: 'reader', activePostId: 't3_article', postTabs: nonLastTabs});
+    await startup();
+    assert(await page.evaluate(() => Array.from(document.querySelectorAll('.post-tab-open'),
+      node => node.getAttribute('aria-selected')).join(' ') === 'true false') &&
+      await opens() === 'open_cached_thread:t3_article', 'a non-last active tab was not restored');
+    await restoredAnchor();
 
     await reload({tab: 'browse', postTabs: []}, null, true);
     await startup();
@@ -56,9 +70,12 @@ async (page) => {
       window.__ux.search.holdCachedThread = false;
       window.__ux.search.releaseCachedThread();
     });
-    await page.waitForFunction(() => window.__ux.search.completedCachedOpens === 1);
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
     assert(await page.evaluate(() => !document.querySelector('#library-panel').hidden &&
-      !document.querySelector('.post-tab-open')), 'a stale cached open changed the newer Library visit');
+      !document.querySelector('.post-tab-open') &&
+      !document.querySelector('#library-status').textContent.toLowerCase().includes('opening')),
+    'a stale cached open changed the newer Library visit or left pending status');
+    await page.waitForFunction(() => window.__ux.search.completedCachedOpens === 1);
 
     await openSaved();
     const collapse = id => `[data-testid="collapse-${id}"]`;
@@ -97,5 +114,5 @@ async (page) => {
       for (const key of ['offline-reader.preferences.v1', 'reader-ux.snapshot-position', 'reader-ux.library-focus']) localStorage.removeItem(key);
     });
   }
-  return {passed: ['explicit empty tabs', 'legacy native position', 'ordered 31-tab restore', 'cached Library comment focus', 'stale Library open and save do not override newer navigation']};
+  return {passed: ['explicit empty tabs', 'legacy native position', 'ordered 31-tab restore', 'non-last active tab restore', 'cached Library comment focus', 'stale Library open and save do not override newer navigation']};
 }

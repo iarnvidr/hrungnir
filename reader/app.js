@@ -4,6 +4,7 @@
   const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
   const PREFERENCES_KEY = 'offline-reader.preferences.v1';
   const LIBRARY_LOADING = 'Loading saved library…';
+  const LIBRARY_OPENING = 'Opening saved content from disk…';
   const LIBRARY_RESTORE_REFRESHING = 'Library bundle imported. Refreshing the library view…';
   const $ = (selector) => document.querySelector(selector);
   const ui = {
@@ -798,7 +799,10 @@
     const changed = scrollView !== nextView;
     if (changed) {
       searchVisitGeneration++;
-      if (active === 'library' || scrollView === 'library') libraryVisitGeneration++;
+      if (scrollView === 'library') {
+        libraryVisitGeneration++;
+        if (ui.libraryStatus.textContent === LIBRARY_OPENING) ui.libraryStatus.textContent = libraryItemCountStatus();
+      }
       if (pendingCommunityTransition) stopOperationProgress(pendingCommunityTransition.transition);
       retireSearchPageFlight();
       if (activeRedditSearchOperation?.restartVisit !== undefined) cancelRedditSearch();
@@ -1039,7 +1043,7 @@
     const visit = libraryVisitGeneration;
     const isCurrentOpen = () => transition === libraryItemOpenSequence && visit === libraryVisitGeneration &&
       operation === operationSequence;
-    ui.libraryStatus.textContent = 'Opening saved content from disk…';
+    ui.libraryStatus.textContent = LIBRARY_OPENING;
     if (item.kind === 'post') {
       const id = item.id;
       if (!/^t3_[A-Za-z0-9_]+$/.test(id)) {
@@ -1047,8 +1051,9 @@
         return;
       }
       try {
-        const download = await getCachedThreadDownload(id);
+        const { result, requestOwners } = await readCachedThreadDownload(id);
         if (!isCurrentOpen()) return;
+        const download = acceptCachedThreadDownload(result, id, requestOwners);
         librarySelectedId = id;
         activeId = id;
         pendingId = null;
@@ -4059,21 +4064,30 @@
     void getPostDownload(thread.id).then(() => renderPostTabs()).catch((error) => toast(`Could not load background post. ${explainError(error)}`));
   }
 
-  async function getCachedThreadDownload(id) {
+  function readCachedThreadDownload(id) {
     let pending = cachedThreadOpensInFlight.get(id);
     if (!pending) {
       const requestOwners = ownerGeneration(id);
-      pending = invoke('open_cached_thread', { id }).then((result) => {
-        const current = currentDownloadIfSuperseded(result, id, requestOwners);
-        if (current) return current;
-        const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
-        const media = result.media;
-        mediaByThread.set(id, media);
-        return { cached: true, thread, media };
-      }).finally(() => cachedThreadOpensInFlight.delete(id));
+      pending = invoke('open_cached_thread', { id })
+        .then((result) => ({ result, requestOwners }))
+        .finally(() => cachedThreadOpensInFlight.delete(id));
       cachedThreadOpensInFlight.set(id, pending);
     }
     return pending;
+  }
+
+  function acceptCachedThreadDownload(result, id, requestOwners) {
+    const current = currentDownloadIfSuperseded(result, id, requestOwners);
+    if (current) return current;
+    const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
+    const media = result.media;
+    mediaByThread.set(id, media);
+    return { cached: true, thread, media };
+  }
+
+  async function getCachedThreadDownload(id) {
+    const { result, requestOwners } = await readCachedThreadDownload(id);
+    return acceptCachedThreadDownload(result, id, requestOwners);
   }
 
   function expandCommentAncestors(thread, anchor) {
