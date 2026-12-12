@@ -41,7 +41,10 @@ def check_trace(text):
             continue
         pid, name = call.groups()
         if line.endswith('<unfinished ...>'):
-            pending[pid and pid.strip(), name] = line.removesuffix('<unfinished ...>')
+            key = (pid and pid.strip(), name)
+            if key in pending:
+                raise ValueError('Duplicate unfinished network syscall')
+            pending[key] = line.removesuffix('<unfinished ...>')
             continue
         # Match the outer argument list without interpreting quoted payloads.
         unquoted = QUOTED.sub('', line)
@@ -160,14 +163,13 @@ def main():
                     break
                 except subprocess.TimeoutExpired:
                     pass
-            # Linearization point: signals delivered after this transition
-            # cannot cancel publication; earlier signals veto it below.
+            # Cancellation is ordered by Python handler execution: handlers
+            # run before this transition can veto publication; later ones cannot.
             committing = True
             if cancelled:
                 return 130
             if status == 0:
                 (directory / '.result.tmp').replace(directory / 'result.json')
-                print(f'PASS: {directory / "result.json"}')
             return status
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)

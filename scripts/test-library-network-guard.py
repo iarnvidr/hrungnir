@@ -78,9 +78,18 @@ class TraceTests(unittest.TestCase):
                     mock.patch.object(guard.signal, 'signal', side_effect=handlers.__setitem__), \
                     mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
                     mock.patch.object(guard.subprocess, 'Popen', return_value=worker), \
-                    mock.patch.object(pathlib.Path, 'replace', replace), mock.patch('builtins.print'):
+                    mock.patch.object(pathlib.Path, 'replace', replace):
                 self.assertEqual(guard.main(), 0)
             self.assertEqual((directory / 'result.json').read_text(), '{}')
+
+    def test_duplicate_unfinished_call(self):
+        trace = (
+            '41 connect(4, {sa_family=AF_INET, sin_addr=inet_addr("192.0.2.1")}, 16 <unfinished ...>\n'
+            '41 connect(4, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16 <unfinished ...>\n'
+            '41 <... connect resumed>) = 0'
+        )
+        with self.assertRaisesRegex(ValueError, 'Duplicate unfinished network syscall'):
+            guard.check_trace(trace)
 
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, 'Incomplete network trace'):
