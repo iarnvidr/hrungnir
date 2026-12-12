@@ -27,6 +27,42 @@ def choose(window,path):
     subprocess.run(['xdotool','type','--clearmodifiers',str(path)],check=True)
     subprocess.run(['xdotool','key','Return'],check=True)
 
+def read_restored_discussion(archive):
+    """Import into the second driver's fresh profile, then read after restart."""
+    second_url=os.environ.get('HRUNGNIR_LIBRARY_SECOND_WEBDRIVER_URL')
+    second_home=os.environ.get('HRUNGNIR_LIBRARY_SECOND_XDG_DATA_HOME')
+    if not second_url and not second_home:
+        return False
+    assert second_url and second_home, 'The cold profile requires both supervisor settings'
+    second_data=pathlib.Path(second_home).resolve(strict=True)
+    assert second_data.is_relative_to(ROOT/'var') and second_data!=DATA
+    assert not any(second_data.iterdir()), 'Cold data root is not empty'
+    source_url=smoke.WEBDRIVER
+    assert second_url.rstrip('/')!=source_url, 'Cold profile requires a separate driver'
+    smoke.stop_app()
+    try:
+        smoke.WEBDRIVER=second_url.rstrip('/')
+        smoke.start_app();ready();click('#tab-library')
+        assert not smoke.invoke('library_state')['items'], 'The second driver is not using a fresh profile'
+        click('#library-import');choose(dialog('Import Hrungnir library'),archive)
+        smoke.wait(lambda:smoke.execute('return document.querySelector("#library-status").textContent.includes("Library bundle imported")'))
+        smoke.stop_app();smoke.start_app();ready();click('#tab-library')
+        value('#library-search','discussion needle')
+        smoke.wait(lambda:smoke.execute('return document.querySelector("[data-library-id=t3_librarytest]")?.textContent.includes("Comment match")'))
+        click('[data-library-id="t3_librarytest"] .button.secondary')
+        smoke.wait(lambda:smoke.execute('return !document.querySelector("#reader-panel").hidden && '
+                   'document.activeElement?.matches("[data-comment-id=t1_libraryreply].anchor-target") && '
+                   'document.activeElement.textContent.includes("A saved nested discussion needle.")'))
+        assert smoke.proxy_requests(smoke.invoke('app_diagnostics'))==0
+    finally:
+        try:
+            smoke.stop_app()
+        finally:
+            smoke.WEBDRIVER=source_url
+    smoke.start_app();ready();click('#tab-library')
+    return True
+
+
 def main():
     results={}
     try:
@@ -90,6 +126,8 @@ def main():
         assert imported['groups'][0]['name']=='Football'
         assert (restored/'media/t3_librarytest/media.mp4').read_bytes()==(directory/'media.mp4').read_bytes()
         results['headless_packaged_cli_restore']=True
+        if read_restored_discussion(archive):
+            results['second_profile_native_restore_reader_discussion']=True
         # Native import reuses identical media and preserves the existing protection.
         click('#library-import');window=dialog('Import Hrungnir library');choose(window,archive)
         time.sleep(.3)
