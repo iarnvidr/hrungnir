@@ -71,7 +71,9 @@ class TraceTests(unittest.TestCase):
             (directory / '.result.tmp').write_text('{}')
 
             def replace(staged, destination):
-                handlers[guard.signal.SIGTERM](guard.signal.SIGTERM, None)
+                disposition = handlers[guard.signal.SIGTERM]
+                if disposition != guard.signal.SIG_IGN:
+                    disposition(guard.signal.SIGTERM, None)
                 return original_replace(staged, destination)
 
             with mock.patch.object(guard.sys, 'argv', [guard.__file__]), \
