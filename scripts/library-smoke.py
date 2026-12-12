@@ -33,9 +33,9 @@ def choose(window,path):
     subprocess.run(['xdotool','key','Return'],check=True)
 
 def capture_failure(filename):
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception, KeyboardInterrupt):
         print('Native library failure:',smoke.execute('return {library:document.querySelector("#library-status").textContent,group:document.querySelector("#group-status").textContent}'),flush=True)
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception, KeyboardInterrupt):
         smoke.screenshot(OUTPUT/filename)
 
 
@@ -77,13 +77,12 @@ def read_restored_discussion(archive):
         evidence={'session_before':before['logging']['session'], 'session_after':after['logging']['session'],
                   'proxy_before':smoke.proxy_requests(before), 'proxy_after_restart':smoke.proxy_requests(after),
                   'proxy_after_read':read_proxy}
-    except Exception:
+        smoke.stop_app()
+    except (Exception, KeyboardInterrupt):
         capture_failure('cold-failure.png')
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception, KeyboardInterrupt):
             smoke.stop_app()
         raise
-    else:
-        smoke.stop_app()
     finally:
         smoke.WEBDRIVER=source_url
     smoke.start_app();ready();click('#tab-library')
@@ -207,12 +206,11 @@ def main():
         else:
             results['status']='passed'
             (OUTPUT/'result.json').write_text(json.dumps(results,indent=2));print(json.dumps(results),flush=True)
-    except Exception:
+        smoke.stop_app()
+    except (Exception, KeyboardInterrupt):
         capture_failure('failure.png')
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception, KeyboardInterrupt):
             smoke.stop_app()
         raise
-    else:
-        smoke.stop_app()
 
 if __name__=='__main__':main()
