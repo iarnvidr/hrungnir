@@ -15,6 +15,7 @@
   const calls = [], completed = [], posts = new Map(), articles = new Map();
   const articleDisk = new Map(), articleErrors = new Set(), articleCompleted = [];
   let library = { items: [], groups: [] };
+  const libraryImport = { mode: 'cancel', failRead: false, holdRead: false, releaseRead: null };
   const prefs = { tab: 'browse', theme: 'classified', lastSubreddit: 'popular', listings: { popular: threads.map(t => t.id) } };
   if (!localStorage.getItem('offline-reader.preferences.v1')) localStorage.setItem('offline-reader.preferences.v1', JSON.stringify(prefs));
   const hints = { t3_video: { kind: 'video', count: 1 } };
@@ -35,7 +36,7 @@
   const listingPages = new Map();
   const listingScope = ({ subreddit, sort, top_period }) =>
     `https://www.reddit.com/r/${subreddit}/${sort}/${sort === 'top' ? `?t=${top_period}` : ''}`;
-  window.__ux = { mediaHints: hints, calls, completed, posts, articles, articleDisk, articleErrors, articleCompleted, threads, popularThreads, updates, search,
+  window.__ux = { mediaHints: hints, calls, completed, posts, articles, articleDisk, articleErrors, articleCompleted, threads, popularThreads, updates, search, libraryImport,
     emit: (name, payload) => listeners.get(name)?.({payload}),
     releasePost: id => posts.get(id)?.(), releaseArticle: id => articles.get(id)?.() };
   const nativeCanPlayType = HTMLMediaElement.prototype.canPlayType;
@@ -109,7 +110,26 @@
         if (search.holdCachedThread) await new Promise(resolve => { search.releaseCachedThread = resolve; });
         return {snapshot, media: [], cache: {comments_hit: true, media_hit: true}};
       }
-      if (command === 'library_state') return library;
+      if (command === 'library_state') {
+        const { failRead } = libraryImport;
+        const state = library;
+        // Hold only the next reply, so a newer read can finish before it.
+        if (libraryImport.holdRead) {
+          libraryImport.holdRead = false;
+          await new Promise(resolve => { libraryImport.releaseRead = resolve; });
+          libraryImport.releaseRead = null;
+        }
+        if (failRead) throw 'Library view unavailable';
+        return state;
+      }
+      if (command === 'import_library_bundle') {
+        const { mode, id } = libraryImport;
+        if (mode === 'cancel') return null;
+        if (mode === 'fail') throw 'Invalid library ZIP';
+        const thread = threads.find(thread => thread.id === id);
+        library = { ...library, items: [{ id, kind: 'post', collection: 'Backup', keep_forever: true, thread, media: [] }] };
+        return mode === 'committed' ? { committed_refresh_error: 'Library view unavailable' } : library;
+      }
       if (command === 'get_cache_settings') return { post_cache_hours: 48 };
       if (command === 'set_cache_settings') return snap();
       if (command === 'take_app_links') return search.appLinks?.splice(0) || [];
