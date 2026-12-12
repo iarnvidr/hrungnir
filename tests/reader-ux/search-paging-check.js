@@ -20,6 +20,8 @@ async (page) => {
   assert(await page.locator('#listing-load-more').isVisible(), 'native search continuation button is not visible');
   const initial = await page.evaluate(() => window.__ux.calls.findLast(call => call.command === 'search_reddit'));
   assert(initial.args.query === 'title: space OR body: fixture', 'native search grammar was altered');
+  assert(initial.args.subreddit === null && initial.args.sort === 'relevance' && initial.args.period === 'all'
+    && initial.args.smart === true, 'initial search did not send the native command specification');
   await page.locator('#listing-load-more').focus();
   await page.locator('#listing-load-more').click();
   await page.waitForFunction(() => window.__ux.search.searchPageCalls.length === 1 && document.querySelectorAll('.thread-item').length === 3);
@@ -34,6 +36,7 @@ async (page) => {
   await page.locator('#cache-search-input').fill('held native search');
   await page.locator('#header-search-submit').click();
   await page.waitForFunction(() => !document.querySelector('#header-search-submit').disabled);
+  const heldInitial = await page.evaluate(() => window.__ux.calls.findLast(call => call.command === 'search_reddit').args);
   await page.locator('#listing-load-more').click();
   await page.waitForFunction(() => typeof window.__ux.search.releaseSearchPage === 'function');
   const count = await page.locator('.thread-item').count();
@@ -58,6 +61,7 @@ async (page) => {
   assert(await page.evaluate(countBefore => window.__ux.search.searchPageCalls.length === countBefore, nativePageCount + 1), 'paging started while replacement search owned the list');
   const restart = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').slice(-2).map(call => call.args));
   assert(JSON.stringify(restart[0]) === JSON.stringify(restart[1]), 'restart changed the native search specification');
+  assert(JSON.stringify(restart[1]) === JSON.stringify(heldInitial), 'restart payload did not match the originating native search specification');
   await page.evaluate(() => { window.__ux.search.hold = false; window.__ux.search.release(); });
   await page.waitForFunction(() => !document.querySelector('#header-search-submit').disabled && !document.querySelector('#thread-list')?.inert);
   await page.evaluate(() => { window.__ux.search.pageRows.push({id:'invalid'}); });

@@ -4306,12 +4306,14 @@
       if (!current) mediaByThread.set(link.id, media);
       activeId = link.id;
       pendingId = null;
-      pendingAnchor = link.anchor || link.id;
-      ensurePostTab(thread, pendingAnchor);
+      const anchor = link.anchor || link.id;
+      pendingAnchor = anchor;
+      ensurePostTab(thread, anchor);
+      expandCommentAncestors(thread, anchor);
       beginArticleVisit(link.id, false);
+      // draw consumes pendingAnchor and highlights the rendered target on the next frame.
+      void focusAnchor(link.id, anchor, null);
       draw();
-      await focusAnchor(link.id, pendingAnchor, null);
-      setTab('reader');
       setFeedback('');
       setStatus(`Opened shared post · ${media.length} local media item${media.length === 1 ? '' : 's'}`, 'ready');
     } catch (error) {

@@ -130,11 +130,18 @@ async (page) => {
   // The actual shared-link response omits owner IDs, rather than clearing them.
   await page.evaluate(() => {
     const thread = window.__ux.threads.find(thread => thread.id === 't3_article');
-    window.__ux.search.appLinks = [{kind:'post', id:thread.id, subreddit:thread.subreddit, url:thread.permalink, sort:'hot', top_period:'all', anchor:null}];
+    window.__ux.search.appLinks = [{kind:'post', id:thread.id, subreddit:thread.subreddit, url:thread.permalink, sort:'hot', top_period:'all', anchor:'t1_child'}];
     window.__ux.emit('hrungnir-app-links');
   });
   await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.startsWith('Opened shared post'));
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 1, 'shared link erased an omitted owner list');
+  await page.waitForFunction(() => {
+    const target = document.querySelector('[data-comment-id="t1_child"].anchor-target');
+    return target && target === document.activeElement && target.getClientRects().length > 0;
+  });
+  assert(await page.locator('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'true', 'shared comment link did not expand its cached ancestor');
+  const sharedPosition = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'save_position').at(-1)?.args);
+  assert(sharedPosition?.id === 't3_article' && sharedPosition.anchor === 't1_child', 'shared comment position omitted the linked ID');
   // Capture owners before saving; the late refresh may update discussion but
   // must not reinstall the revoked action.
   await page.evaluate(() => {
@@ -149,6 +156,24 @@ async (page) => {
   await page.evaluate(() => window.__ux.search.releaseRefresh());
   await page.waitForFunction(() => document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'late refresh restored a revoked reply control');
+  // Refresh initiated after Keep forever must still update comments without enabling reply acquisition.
+  const frozenRefreshCount = await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.refreshHold = false;
+    search.refreshedComments = [
+      {id:'t1_parent', parent_id:'t3_article', body:'Refreshed after freezing'},
+      {id:'t1_frozen_reply', parent_id:'t1_parent', body:'New reply after freezing'},
+    ];
+    return window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.refresh).length;
+  });
+  await page.locator('.discussion-refresh').click();
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_frozen_reply"]') &&
+    document.querySelector('.discussion-refresh-status')?.textContent.includes('Discussion updated'));
+  const frozenRefreshCalls = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'fetch_thread' && call.args.refresh));
+  assert(frozenRefreshCalls.length === frozenRefreshCount + 1 &&
+    JSON.stringify(frozenRefreshCalls.at(-1).args) === JSON.stringify({id:'t3_article', include_media:false, refresh:true}),
+  'frozen discussion refresh sent the wrong fetch_thread payload');
+  assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'frozen refresh re-enabled focused reply acquisition');
   // Same media identity, but the newer native owner list is empty. A held reply
   // must not commit into this mounted discussion after the owner is revoked.
   await page.evaluate(() => localStorage.clear());
