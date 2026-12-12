@@ -4,6 +4,7 @@
   const MAX_IMPORT_BYTES = 4 * 1024 * 1024;
   const PREFERENCES_KEY = 'offline-reader.preferences.v1';
   const LIBRARY_LOADING = 'Loading saved library…';
+  const LIBRARY_OPENING = 'Opening saved content from disk…';
   const LIBRARY_RESTORE_REFRESHING = 'Library bundle imported. Refreshing the library view…';
   const $ = (selector) => document.querySelector(selector);
   const ui = {
@@ -58,6 +59,7 @@
   let librarySelectedId = null;
   let libraryBusy = false;
   let libraryItemOpenSequence = 0;
+  let libraryVisitGeneration = 0;
   let libraryLoaded = false;
   let libraryLoadSequence = 0;
   // A committed restore stays confirmed until a fresh Library view is installed.
@@ -132,10 +134,13 @@
   const loadedThreadIds = new Set();
   const unavailableThreadIds = new Set();
 
+  let legacyPostTabsPreference = false;
   function loadPreferences() {
     const defaults = { tab: 'browse', subredditOrder: 'recent', postSort: 'hot', topPeriod: 'day', mediaPresentation: 'inline', readerTextScale: 100, readerUiScale: 100, theme: 'system', accent: 'blue', favorites: [], recent: [], lastSubreddit: 'soccer', listings: {}, postTabs: [], activePostId: null };
     try {
-      const saved = JSON.parse(localStorage.getItem(PREFERENCES_KEY) || '{}');
+      const savedValue = localStorage.getItem(PREFERENCES_KEY);
+      const saved = JSON.parse(savedValue || '{}');
+      legacyPostTabsPreference = !Object.prototype.hasOwnProperty.call(saved, 'postTabs');
       return {
         ...defaults,
         ...saved,
@@ -154,7 +159,7 @@
         favorites: Array.isArray(saved.favorites) ? saved.favorites.filter((name) => /^[a-z0-9_]{2,21}$/.test(name)) : [],
         recent: Array.isArray(saved.recent) ? saved.recent.filter((name) => /^[a-z0-9_]{2,21}$/.test(name)).slice(0, 30) : [],
         listings: saved.listings && typeof saved.listings === 'object' ? Object.fromEntries(Object.entries(saved.listings).filter(([name, ids]) => /^[a-z0-9_]{2,21}$/.test(name) && Array.isArray(ids)).slice(0, 30).map(([name, ids]) => [name, ids.filter((id) => /^t3_[A-Za-z0-9_]+$/.test(id)).slice(0, 2000)])) : {},
-        postTabs: Array.isArray(saved.postTabs) ? saved.postTabs.filter((tab) => tab && /^t3_[A-Za-z0-9_]+$/.test(tab.id)).slice(0, 30).map((tab) => ({ id: tab.id, anchor: typeof tab.anchor === 'string' ? tab.anchor.slice(0, 100) : tab.id, cachedOnly: tab.cachedOnly === true })) : [],
+        postTabs: Array.isArray(saved.postTabs) ? saved.postTabs.filter((tab) => tab && /^t3_[A-Za-z0-9_]+$/.test(tab.id)).map((tab) => ({ id: tab.id, anchor: typeof tab.anchor === 'string' ? tab.anchor.slice(0, 100) : tab.id, cachedOnly: tab.cachedOnly === true })) : [],
         activePostId: typeof saved.activePostId === 'string' && /^t3_[A-Za-z0-9_]+$/.test(saved.activePostId) ? saved.activePostId : null,
       };
     } catch (_) { return defaults; }
@@ -794,6 +799,10 @@
     const changed = scrollView !== nextView;
     if (changed) {
       searchVisitGeneration++;
+      if (scrollView === 'library') {
+        libraryVisitGeneration++;
+        if (ui.libraryStatus.textContent === LIBRARY_OPENING) ui.libraryStatus.textContent = libraryItemCountStatus();
+      }
       if (pendingCommunityTransition) stopOperationProgress(pendingCommunityTransition.transition);
       retireSearchPageFlight();
       if (activeRedditSearchOperation?.restartVisit !== undefined) cancelRedditSearch();
@@ -1031,50 +1040,54 @@
     if (!item || typeof item.id !== 'string') return;
     const operation = ++operationSequence;
     const transition = ++libraryItemOpenSequence;
-    ui.libraryStatus.textContent = 'Opening saved content from disk…';
+    const visit = libraryVisitGeneration;
+    const isCurrentOpen = () => transition === libraryItemOpenSequence && visit === libraryVisitGeneration &&
+      operation === operationSequence;
+    const clearOpeningStatus = () => {
+      if (transition === libraryItemOpenSequence && ui.libraryStatus.textContent === LIBRARY_OPENING) {
+        ui.libraryStatus.textContent = libraryItemCountStatus();
+      }
+    };
+    ui.libraryStatus.textContent = LIBRARY_OPENING;
     if (item.kind === 'post') {
       const id = item.id;
       if (!/^t3_[A-Za-z0-9_]+$/.test(id)) {
         ui.libraryStatus.textContent = 'This saved post has an invalid local identifier.';
         return;
       }
-      librarySelectedId = id;
-      unavailableThreadIds.delete(id);
-      if (!threadCache.has(id)) threadCache.set(id, item.thread);
-      // Do not change the mode of an existing tab until the cached open succeeds.
-      ensurePostTab(threadCache.get(id), id, { activate: false, cachedOnly: true });
-      pendingId = id;
-      setFeedback('Opening saved post from the local cache…');
-      setStatus('Opening saved post from the local cache…');
       try {
-        const download = await getCachedThreadDownload(id);
-        if (transition !== libraryItemOpenSequence || operation !== operationSequence) return;
+        const flight = await readCachedThreadDownload(id);
+        if (!isCurrentOpen()) return;
+        const download = acceptCachedThreadFlight(id, flight);
+        librarySelectedId = id;
         activeId = id;
         pendingId = null;
         const anchor = typeof commentId === 'string' && /^t1_[A-Za-z0-9_]+$/.test(commentId) ? commentId : id;
         pendingAnchor = anchor;
         ensurePostTab(download.thread, anchor, { cachedOnly: true });
         beginArticleVisit(id, true);
-        draw();
-        await focusAnchor(id, anchor, null);
-        if (operation !== operationSequence) return;
+        expandCommentAncestors(download.thread, anchor);
+        // Reveal the Reader before drawing the comment anchor.
         setTab('reader');
+        draw();
+        void focusAnchor(id, anchor, null);
         setFeedback('');
         setStatus('Opened saved post · no source fetch', 'ready');
         ui.libraryStatus.textContent = 'Opened saved post from the local cache.';
       } catch (error) {
-        if (transition === libraryItemOpenSequence && operation === operationSequence) {
-          pendingId = null;
+        if (isCurrentOpen()) {
           ui.libraryStatus.textContent = `Could not open saved post from the local cache. ${explainError(error)}`;
           setFeedback(`Could not open this saved post from the local cache. ${explainError(error)}`, true);
           setStatus('Saved post unavailable', 'error');
         }
+      } finally {
+        clearOpeningStatus();
       }
       return;
     }
     try {
       const download = await invoke('open_cached_thread', { id: item.id });
-      if (transition !== libraryItemOpenSequence || operation !== operationSequence) return;
+      if (!isCurrentOpen()) return;
       const thread = validateThreadDownload(download, item.id, { allowNotLoaded: true });
       librarySelectedId = item.id;
       mediaByThread.set(item.id, download.media);
@@ -1085,8 +1098,9 @@
         return;
       }
     } catch (error) {
-      if (transition === libraryItemOpenSequence) ui.libraryStatus.textContent = `Could not open saved content from the local cache. ${explainError(error)}`;
-      return;
+      if (isCurrentOpen()) ui.libraryStatus.textContent = `Could not open saved content from the local cache. ${explainError(error)}`;
+    } finally {
+      clearOpeningStatus();
     }
   }
 
@@ -4058,21 +4072,41 @@
     void getPostDownload(thread.id).then(() => renderPostTabs()).catch((error) => toast(`Could not load background post. ${explainError(error)}`));
   }
 
-  async function getCachedThreadDownload(id) {
+  function readCachedThreadDownload(id) {
     let pending = cachedThreadOpensInFlight.get(id);
     if (!pending) {
       const requestOwners = ownerGeneration(id);
-      pending = invoke('open_cached_thread', { id }).then((result) => {
-        const current = currentDownloadIfSuperseded(result, id, requestOwners);
-        if (current) return current;
-        const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
-        const media = result.media;
-        mediaByThread.set(id, media);
-        return { cached: true, thread, media };
-      }).finally(() => cachedThreadOpensInFlight.delete(id));
+      pending = invoke('open_cached_thread', { id })
+        .then((result) => ({ result, requestOwners }))
+        .finally(() => cachedThreadOpensInFlight.delete(id));
       cachedThreadOpensInFlight.set(id, pending);
     }
     return pending;
+  }
+
+  function acceptCachedThreadFlight(id, flight) {
+    if (flight.accepted) return flight.accepted;
+    const { result, requestOwners } = flight;
+    const current = currentDownloadIfSuperseded(result, id, requestOwners);
+    if (current) return (flight.accepted = current);
+    const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true, updateListings: false, fetchPreviews: false });
+    const media = result.media;
+    mediaByThread.set(id, media);
+    return (flight.accepted = { cached: true, thread, media });
+  }
+
+  async function getCachedThreadDownload(id) {
+    return acceptCachedThreadFlight(id, await readCachedThreadDownload(id));
+  }
+
+  function expandCommentAncestors(thread, anchor) {
+    if (!collapsedCommentIds.size || anchor === thread.id) return;
+    const parents = new Map((thread.comments || []).map((comment) => [comment.id, comment.parent_id]));
+    const seen = new Set([anchor]);
+    for (let id = parents.get(anchor); id && id !== thread.id && !seen.has(id); id = parents.get(id)) {
+      seen.add(id);
+      collapsedCommentIds.delete(`${thread.id}:${id}`);
+    }
   }
 
   async function openCachedSearchHit(hit) {
@@ -4946,7 +4980,7 @@
         const position = result.position;
         const persistedTab = preferences.postTabs.find((tab) => tab.id === preferences.activePostId)
           || (preferences.postTabs.length ? preferences.postTabs[preferences.postTabs.length - 1] : null);
-        const restoreId = persistedTab ? persistedTab.id : (position && position[0]);
+        const restoreId = persistedTab ? persistedTab.id : (legacyPostTabsPreference && position ? position[0] : null);
         if (restoreId) {
           const anchor = (persistedTab && persistedTab.anchor) || (position && position[0] === restoreId ? position[1] : restoreId);
           await selectThread(restoreId, anchor, preferences.tab === 'reader', persistedTab && persistedTab.cachedOnly ? 'restore' : 'normal');
