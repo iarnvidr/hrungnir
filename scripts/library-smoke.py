@@ -17,7 +17,9 @@ assert DATA.is_relative_to(ROOT/'var'), 'Use isolated app-owned test data'
 CONFIG_NAME='tauri.dev.conf.json' if os.environ.get('HRUNGNIR_LIBRARY_DEV_PROFILE')=='1' else 'tauri.conf.json'
 CONFIG=json.loads((ROOT/'src-tauri'/CONFIG_NAME).read_text())
 APP_DATA=DATA/CONFIG['identifier']
-OUTPUT=ROOT/'var/library-smoke';OUTPUT.mkdir(parents=True,exist_ok=True)
+RUN_DIR=os.environ.get('HRUNGNIR_LIBRARY_RUN_DIR')
+OUTPUT=pathlib.Path(RUN_DIR) if RUN_DIR else ROOT/'var/library-smoke'
+OUTPUT.mkdir(parents=True,exist_ok=True)
 
 def click(selector):smoke.execute('document.querySelector(arguments[0]).click()',[selector])
 def value(selector,value):smoke.execute('const el=document.querySelector(arguments[0]);el.value=arguments[1];el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));',[selector,value])
@@ -47,8 +49,13 @@ def read_restored_discussion(archive):
         assert (second_data/CONFIG['identifier']).is_dir(), 'Second driver is not using the expected dev data root'
         assert not smoke.invoke('library_state')['items'], 'The second driver is not using a fresh profile'
         click('#library-import');choose(dialog('Import Hrungnir library'),archive)
-        smoke.wait(lambda:smoke.execute('return document.querySelector("#library-status").textContent.includes("Library bundle imported")'))
+        smoke.wait(lambda:smoke.execute('return document.querySelector("#library-status").textContent === "Library bundle imported." && !!document.querySelector("[data-library-id=t3_librarytest]")'))
+        before=smoke.invoke('app_diagnostics')
+        assert before['logging']['session'] and smoke.proxy_requests(before)==0
         smoke.stop_app();smoke.start_app();ready();click('#tab-library')
+        after=smoke.invoke('app_diagnostics')
+        assert after['logging']['session'] and after['logging']['session']!=before['logging']['session']
+        assert smoke.proxy_requests(after)==0
         value('#library-search','discussion needle')
         smoke.wait(lambda:smoke.execute('return document.querySelector("[data-library-id=t3_librarytest]")?.textContent.includes("Comment match")'))
         click('[data-library-id="t3_librarytest"] .button.secondary')
@@ -74,7 +81,8 @@ def main():
         template=json.loads((ROOT/'fixtures/thread.json').read_text())
         for ident,title in [('t3_librarytest','Protected library post'),('t3_expiringtest','Old unsaved post')]:
             thread=dict(template,id=ident,title=title,subreddit='soccer',captured_at=int(time.time())-7200,
-                        comments=[{'id':'t1_libraryreply','parent_id':ident,'body':'A saved nested discussion needle.'}],missing=[],source='proxy',comments_status='partial_proxy',link_url='https://v.redd.it/clip123')
+                        comments=[{'id':'t1_libraryparent','parent_id':ident,'body':'Fixture parent.'},
+                                  {'id':'t1_libraryreply','parent_id':'t1_libraryparent','body':'A saved nested discussion needle.'}],missing=[],source='proxy',comments_status='partial_proxy',link_url='https://v.redd.it/clip123')
             smoke.invoke('import_json',{'json':json.dumps(thread)})
         directory=APP_DATA/'media/t3_librarytest';directory.mkdir(parents=True,exist_ok=True)
         shutil.copy2(ROOT/'var/compact-fixture.mp4',directory/'media.mp4')
@@ -170,8 +178,13 @@ def main():
             value('#library-kind-filter','')
         assert smoke.proxy_requests(smoke.invoke('app_diagnostics'))==0
         smoke.screenshot(OUTPUT/'library.png')
-        results.update(status='passed',platform='Linux Tauri/WebKitGTK; native Mac pending')
-        (OUTPUT/'result.json').write_text(json.dumps(results,indent=2));print(json.dumps(results),flush=True)
+        results.update(platform='Linux Tauri/WebKitGTK; native Mac pending')
+        if RUN_DIR:
+            assert results.get('second_profile_native_restore_reader_discussion')
+            (OUTPUT/'provisional.json').write_text(json.dumps(results,indent=2))
+        else:
+            results['status']='passed'
+            (OUTPUT/'result.json').write_text(json.dumps(results,indent=2));print(json.dumps(results),flush=True)
     except Exception:
         print('Native library failure:',smoke.execute('return {library:document.querySelector("#library-status").textContent,group:document.querySelector("#group-status").textContent}'),flush=True)
         smoke.screenshot(OUTPUT/'failure.png')

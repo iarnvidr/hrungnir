@@ -7,6 +7,7 @@ that reached a server. It does not monitor host services reached through Unix
 sockets; run in a disposable Linux environment without host service mounts.
 """
 import ipaddress
+import json
 import os
 import pathlib
 import re
@@ -20,7 +21,7 @@ CALL = re.compile(r'^\s*(\d+\s+)?(connect|sendto|sendmsg|sendmmsg)\(')
 RESUMED = re.compile(r'^\s*(\d+\s+)?<\.\.\. (\w+) resumed>(.*)$')
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 SOCKADDR = re.compile(r'\{sa_family=(AF_\w+)([^{}]*)\}')
-IP = re.compile(r'sin_addr=inet_addr\(("[0-9.]+")\)|sin6_addr=inet_pton\(AF_INET6, ("[0-9A-Fa-f:.]+")\)')
+IP = re.compile(r'sin_addr=inet_addr\(("[0-9.]+")\)|inet_pton\(AF_INET6, ("[0-9A-Fa-f:.]+")(?:, &sin6_addr)?\)')
 
 
 def check_trace(text):
@@ -45,6 +46,14 @@ def check_trace(text):
         addresses = list(SOCKADDR.finditer(structural))
         if structural.count('sa_family=') != len(addresses) or re.search(r'(?:\[|,)\s*\.\.\.(?:,|\])', structural):
             raise ValueError('Incomplete network syscall record')
+        if name in ('sendmsg', 'sendmmsg'):
+            destinations = re.findall(r'msg_name=(NULL|\{sa_family=\w+[^{}]*\})(?=,|\})', structural)
+            count = re.search(r'\],\s*(\d+),[^)]*\)\s+=', structural) if name == 'sendmmsg' else None
+            expected = 1 if name == 'sendmsg' else int(count[1]) if count else -1
+            if len(destinations) != expected or structural.count('msg_name=') != expected:
+                raise ValueError('Incomplete network message destinations')
+        elif not addresses and not (name == 'sendto' and re.search(r', NULL, 0\)\s+=', structural)):
+            raise ValueError('Undecoded network destination')
         for item in addresses:
             family, fields = item.groups()
             if family in ('AF_UNIX', 'AF_LOCAL', 'AF_UNSPEC', 'AF_NETLINK'):
@@ -61,10 +70,10 @@ def check_trace(text):
         raise ValueError('Incomplete network trace')
 
 
-def trace(directory, command):
+def trace(directory, command, env=None):
     log = directory / 'network.trace'
     result = subprocess.run(['strace', '-f', '-qq', '-v', '-s', '128', '-e', f'trace={SYSCALLS}',
-                             '-o', str(log), *command], timeout=360)
+                             '-o', str(log), *command], env=env, timeout=450)
     text = log.read_text()
     if not text.strip():
         raise ValueError('Network trace is empty')
@@ -106,7 +115,7 @@ def main():
     if sys.argv[1:] != ['--inside-namespace']:
         if sys.argv[1:]:
             raise SystemExit('Usage: python3 scripts/library-network-guard.py')
-        return subprocess.call(['unshare', '--user', '--map-root-user', '--net', '--',
+        return subprocess.call(['unshare', '--user', '--map-root-user', '--net', '--pid', '--fork', '--kill-child', '--mount-proc', '--',
                                 sys.executable, __file__, '--inside-namespace'],
                                env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace})
     parent = os.environ.get('HRUNGNIR_LIBRARY_PARENT_NETNS')
@@ -116,14 +125,24 @@ def main():
     names = {name for _, name in socket.if_nameindex()}
     if names != {'lo'}:
         raise ValueError(f'Expected a private loopback-only namespace, found {sorted(names)}')
-    with tempfile.TemporaryDirectory(prefix='library-network-') as work:
-        directory = pathlib.Path(work)
+    output_root = pathlib.Path(__file__).resolve().parents[1] / 'var/library-smoke'
+    output_root.mkdir(parents=True, exist_ok=True)
+    directory = pathlib.Path(tempfile.mkdtemp(prefix='guarded-', dir=output_root))
+    try:
         controls(directory)
-        status, output = trace(directory, [sys.executable, str(pathlib.Path(__file__).with_name('library-smoke-supervisor.py'))])
+        status, output = trace(directory, [sys.executable, str(pathlib.Path(__file__).with_name('library-smoke-supervisor.py'))],
+                               env={**os.environ, 'HRUNGNIR_LIBRARY_RUN_DIR': str(directory)})
         check_trace(output)
         if status == 0:
-            print('PASS: native library smoke; no traced non-loopback IP destination attempts')
+            result = json.loads((directory / 'provisional.json').read_text())
+            if result.get('second_profile_native_restore_reader_discussion') is not True:
+                raise ValueError('Missing cold-profile Reader evidence')
+            result.update(status='passed', external_ip_attempts=0)
+            (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+            print(f'PASS: {directory / "result.json"}')
         return status
+    finally:
+        (directory / 'provisional.json').unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

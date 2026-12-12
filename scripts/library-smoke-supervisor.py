@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Own the display, WebDrivers and development profiles for library-smoke."""
 import contextlib
+import json
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -13,6 +15,35 @@ import urllib.error
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def owned_ports(process_group):
+    inodes = set()
+    for child in pathlib.Path('/proc').iterdir():
+        if not child.name.isdecimal():
+            continue
+        try:
+            if os.getpgid(int(child.name)) != process_group:
+                continue
+            for fd in (child / 'fd').iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if target.startswith('socket:['):
+                    inodes.add(target[8:-1])
+        except OSError:
+            continue
+    ports = set()
+    for filename in ('tcp', 'tcp6'):
+        table = pathlib.Path('/proc/net') / filename
+        if not table.exists():
+            continue
+        for record in table.read_text().splitlines()[1:]:
+            fields = record.split()
+            if fields[3] == '0A' and fields[9] in inodes:
+                ports.add(int(fields[1].rsplit(':', 1)[1], 16))
+    return ports
 
 
 def start_driver(env, child, ports):
@@ -25,10 +56,12 @@ def start_driver(env, child, ports):
             break
         try:
             with opener.open(url + '/status', timeout=1) as response:
-                if response.status == 200 and process.poll() is None:
+                if (response.status == 200 and json.load(response).get('value', {}).get('ready') is True
+                        and process.poll() is None and set(ports) <= owned_ports(process.pid)):
                     return url
-        except (OSError, urllib.error.URLError):
-            time.sleep(.1)
+        except (OSError, ValueError):
+            pass
+        time.sleep(.1)
     raise RuntimeError(f'Owned tauri-driver not ready at {url}')
 
 
@@ -41,13 +74,23 @@ def allocate_ports():
 
 
 def stop(process):
-    if process.poll() is None:
-        process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    for sig, grace in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            process.poll()
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(.05)
+        else:
+            continue
+        break
+    process.wait(timeout=2)
 
 
 def main():
@@ -60,7 +103,7 @@ def main():
     (ROOT / 'var').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='library-profiles-', dir=ROOT / 'var') as work, contextlib.ExitStack() as stack:
         def child(command, env):
-            process = subprocess.Popen(command, env=env)
+            process = subprocess.Popen(command, env=env, start_new_session=True)
             stack.callback(stop, process)
             return process
 
@@ -78,7 +121,7 @@ def main():
         env.update(WEBDRIVER_URL=source_url, HRUNGNIR_LIBRARY_SECOND_WEBDRIVER_URL=cold_url,
                    HRUNGNIR_LIBRARY_SECOND_XDG_DATA_HOME=cold_env['XDG_DATA_HOME'],
                    HRUNGNIR_LIBRARY_DEV_PROFILE='1')
-        return subprocess.call([sys.executable, str(ROOT / 'scripts/library-smoke.py')], env=env, timeout=300)
+        return child([sys.executable, str(ROOT / 'scripts/library-smoke.py')], env).wait(timeout=300)
 
 
 if __name__ == '__main__':
