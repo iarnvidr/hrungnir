@@ -102,6 +102,9 @@ async (page) => {
   const beforeNewSelection = await page.evaluate(() => {
     const count = window.__ux.calls.filter(call => call.command === 'save_position').length;
     document.querySelector('[data-comment-id="t1_child"]').focus();
+    const parentAction = document.querySelector('[data-testid="collapse-t1_parent"]');
+    parentAction.focus();
+    if (document.activeElement !== parentAction) throw new Error('fixture did not focus the parent action');
     return count;
   });
   await page.evaluate(() => window.__ux.releasePost('t3_article'));
@@ -112,9 +115,9 @@ async (page) => {
     tab: JSON.parse(localStorage.getItem('offline-reader.preferences.v1')).postTabs.find(tab => tab.id === 't3_article')?.anchor,
     writes: window.__ux.calls.filter(call => call.command === 'save_position').slice(before).map(call => call.args.anchor),
   }), beforeNewSelection);
-  assert(selection.focused === 't1_child' && selection.tab === 't1_child' &&
+  assert(selection.focused === 't1_parent' && selection.tab === 't1_child' &&
     selection.writes.length === 1 && selection.writes[0] === 't1_child', 'late tab restore overrode the newer comment selection');
-  await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]').focus());
+  await page.evaluate(() => document.querySelector('[data-comment-id="t1_parent"]').click());
   await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden && document.querySelector('[data-comment-id="t1_nested"]'));
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert(await page.locator('#thread-view .comment').count() === 3, 'post tab did not restore reader comments');

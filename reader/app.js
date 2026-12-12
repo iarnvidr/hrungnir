@@ -105,6 +105,7 @@
   let positionSaveSequence = 0;
   let pendingPositionSaves = 0;
   let explicitAnchorGeneration = 0;
+  const restoringReaderFocus = new WeakSet();
   let diagnosticData = null;
   let trustCommandInFlight = false;
   let progressTimer = 0;
@@ -2113,7 +2114,7 @@
       void focusAnchor(thread.id, comment.id, section);
     });
     section.addEventListener('focusin', (event) => {
-      if (event.target !== section) return;
+      if (event.target !== section || restoringReaderFocus.has(section)) return;
       explicitAnchorGeneration++;
       void focusAnchor(thread.id, comment.id, section);
     });
@@ -2471,6 +2472,16 @@
     return section;
   }
 
+  function restoreReaderFocus(target) {
+    // Replacing a DOM node is not a new reading-position choice.
+    restoringReaderFocus.add(target);
+    try {
+      target.focus({ preventScroll: true });
+    } finally {
+      restoringReaderFocus.delete(target);
+    }
+  }
+
   function openThread(thread, anchor = null, sharedAnchor = false) {
     const focusedComment = ui.view.contains(document.activeElement) ? document.activeElement.closest('.comment')?.dataset.commentId : null;
     ui.state.hidden = true;
@@ -2499,7 +2510,7 @@
     if (focusedComment && !ui.readerPanel.hidden) {
       // Do not refocus an old comment when the caller supplied a new position.
       const target = anchor ? null : ui.view.querySelector(`[data-comment-id="${CSS.escape(focusedComment)}"]`);
-      (target?.getClientRects().length ? target : ui.view).focus({ preventScroll: true });
+      restoreReaderFocus(target?.getClientRects().length ? target : ui.view);
     }
     if (anchor) explicitAnchorGeneration++;
     const anchorGeneration = explicitAnchorGeneration;
@@ -2952,7 +2963,7 @@
       if (!mediaContent || mediaContent.classList.contains('reader-media-pending')) refreshReaderMedia(id);
       if (focusedComment) {
         const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
-        if (target) target.focus({ preventScroll: true });
+        restoreReaderFocus(target?.getClientRects().length ? target : ui.view);
       } else if (focusRefresh) ui.view.querySelector('.discussion-refresh')?.focus({ preventScroll: true });
       window.scrollTo(0, scrollPosition);
     } catch (error) {
