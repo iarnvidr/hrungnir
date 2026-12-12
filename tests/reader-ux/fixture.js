@@ -98,11 +98,12 @@
         if (search.searchPageExpired) throw new Error('Search cursor expired; start the search again');
         return { posts: structuredClone(search.pageRows || []), search_page: { cursor: null, exhausted: true } };
       }
-      if (command === 'search_saved_library') return libraryFocus ? [{ id: 't3_article', comment_id: 't1_parent' }] : [];
+      if (command === 'search_saved_library') return libraryFocus ? [{ id: 't3_article', comment_id: 't1_reply' }] : [];
       if (command === 'save_position') {
-        if (libraryFocus && args.anchor === 't1_parent') {
+        if (libraryFocus && args.anchor === 't1_reply') {
           if (search.holdSavePosition) await new Promise(resolve => { search.releaseSavePosition = resolve; });
         }
+        search.completedPosition = args.anchor;
         return null;
       }
       if (command === 'search_cache') {
@@ -114,8 +115,14 @@
       }
       if (command === 'open_cached_thread') {
         const thread = { ...threads.find(thread => thread.id === args.id), comments_status: 'partial_proxy', comments: [{id: 't1_parent', parent_id: args.id, body: 'A cached comment match.'}] };
+        if (libraryFocus && args.id === 't3_article') thread.comments.push(
+          {id: 't1_reply', parent_id: 't1_parent', body: 'The saved comment match.'},
+          {id: 't1_other', parent_id: args.id, body: 'An unrelated parent.'},
+          {id: 't1_other_reply', parent_id: 't1_other', body: 'An unrelated reply.'},
+        );
         const snapshot = snap([thread]);
         if (search.holdCachedThread) await new Promise(resolve => { search.releaseCachedThread = resolve; });
+        search.completedCachedOpens = (search.completedCachedOpens || 0) + 1;
         return {snapshot, media: [], cache: {comments_hit: true, media_hit: true}};
       }
       if (command === 'library_state') {

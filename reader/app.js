@@ -58,6 +58,7 @@
   let librarySelectedId = null;
   let libraryBusy = false;
   let libraryItemOpenSequence = 0;
+  let libraryVisitGeneration = 0;
   let libraryLoaded = false;
   let libraryLoadSequence = 0;
   // A committed restore stays confirmed until a fresh Library view is installed.
@@ -797,6 +798,7 @@
     const changed = scrollView !== nextView;
     if (changed) {
       searchVisitGeneration++;
+      if (active === 'library' || scrollView === 'library') libraryVisitGeneration++;
       if (pendingCommunityTransition) stopOperationProgress(pendingCommunityTransition.transition);
       retireSearchPageFlight();
       if (activeRedditSearchOperation?.restartVisit !== undefined) cancelRedditSearch();
@@ -1034,6 +1036,9 @@
     if (!item || typeof item.id !== 'string') return;
     const operation = ++operationSequence;
     const transition = ++libraryItemOpenSequence;
+    const visit = libraryVisitGeneration;
+    const isCurrentOpen = () => transition === libraryItemOpenSequence && visit === libraryVisitGeneration &&
+      operation === operationSequence;
     ui.libraryStatus.textContent = 'Opening saved content from disk…';
     if (item.kind === 'post') {
       const id = item.id;
@@ -1041,34 +1046,26 @@
         ui.libraryStatus.textContent = 'This saved post has an invalid local identifier.';
         return;
       }
-      librarySelectedId = id;
-      unavailableThreadIds.delete(id);
-      if (!threadCache.has(id)) threadCache.set(id, item.thread);
-      // Do not change the mode of an existing tab until the cached open succeeds.
-      ensurePostTab(threadCache.get(id), id, { activate: false, cachedOnly: true });
-      pendingId = id;
-      setFeedback('Opening saved post from the local cache…');
-      setStatus('Opening saved post from the local cache…');
       try {
         const download = await getCachedThreadDownload(id);
-        if (transition !== libraryItemOpenSequence || operation !== operationSequence) return;
+        if (!isCurrentOpen()) return;
+        librarySelectedId = id;
         activeId = id;
         pendingId = null;
         const anchor = typeof commentId === 'string' && /^t1_[A-Za-z0-9_]+$/.test(commentId) ? commentId : id;
         pendingAnchor = anchor;
         ensurePostTab(download.thread, anchor, { cachedOnly: true });
         beginArticleVisit(id, true);
+        expandCommentAncestors(download.thread, anchor);
         // Reveal the Reader before drawing the comment anchor.
         setTab('reader');
         draw();
-        await focusAnchor(id, anchor, null);
-        if (operation !== operationSequence) return;
+        void focusAnchor(id, anchor, null);
         setFeedback('');
         setStatus('Opened saved post · no source fetch', 'ready');
         ui.libraryStatus.textContent = 'Opened saved post from the local cache.';
       } catch (error) {
-        if (transition === libraryItemOpenSequence && operation === operationSequence) {
-          pendingId = null;
+        if (isCurrentOpen()) {
           ui.libraryStatus.textContent = `Could not open saved post from the local cache. ${explainError(error)}`;
           setFeedback(`Could not open this saved post from the local cache. ${explainError(error)}`, true);
           setStatus('Saved post unavailable', 'error');
@@ -1078,7 +1075,7 @@
     }
     try {
       const download = await invoke('open_cached_thread', { id: item.id });
-      if (transition !== libraryItemOpenSequence || operation !== operationSequence) return;
+      if (!isCurrentOpen()) return;
       const thread = validateThreadDownload(download, item.id, { allowNotLoaded: true });
       librarySelectedId = item.id;
       mediaByThread.set(item.id, download.media);
@@ -1089,7 +1086,7 @@
         return;
       }
     } catch (error) {
-      if (transition === libraryItemOpenSequence) ui.libraryStatus.textContent = `Could not open saved content from the local cache. ${explainError(error)}`;
+      if (isCurrentOpen()) ui.libraryStatus.textContent = `Could not open saved content from the local cache. ${explainError(error)}`;
       return;
     }
   }
@@ -4077,6 +4074,16 @@
       cachedThreadOpensInFlight.set(id, pending);
     }
     return pending;
+  }
+
+  function expandCommentAncestors(thread, anchor) {
+    if (!collapsedCommentIds.size || anchor === thread.id) return;
+    const parents = new Map((thread.comments || []).map((comment) => [comment.id, comment.parent_id]));
+    const seen = new Set([anchor]);
+    for (let id = parents.get(anchor); id && id !== thread.id && !seen.has(id); id = parents.get(id)) {
+      seen.add(id);
+      collapsedCommentIds.delete(`${thread.id}:${id}`);
+    }
   }
 
   async function openCachedSearchHit(hit) {

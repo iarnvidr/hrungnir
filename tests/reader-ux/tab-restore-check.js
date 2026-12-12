@@ -39,26 +39,63 @@ async (page) => {
 
     await reload({tab: 'browse', postTabs: []}, null, true);
     await startup();
-    await page.evaluate(() => { window.__ux.search.holdSavePosition = true; });
-    await page.locator('#tab-library').click();
-    await page.locator('#library-search').fill('cached comment');
+    const libraryTab = page.locator('#tab-library');
+    const browseTab = page.locator('#tab-browse');
     const open = '#library-items [data-library-id="t3_article"] .library-item-actions button.secondary';
-    await page.waitForFunction(selector => window.__ux.calls.some(c => c.command === 'search_saved_library') &&
-      document.querySelector(selector), open);
-    await page.locator(open).click();
+    const openSaved = async () => {
+      await page.waitForFunction(selector => document.querySelector(selector), open);
+      await page.locator(open).click();
+    };
+    await libraryTab.click();
+    await page.evaluate(() => { window.__ux.search.holdCachedThread = true; });
+    await openSaved();
+    await page.waitForFunction(() => typeof window.__ux.search.releaseCachedThread === 'function');
+    await browseTab.click();
+    await libraryTab.click();
+    await page.evaluate(() => {
+      window.__ux.search.holdCachedThread = false;
+      window.__ux.search.releaseCachedThread();
+    });
+    await page.waitForFunction(() => window.__ux.search.completedCachedOpens === 1);
+    assert(await page.evaluate(() => !document.querySelector('#library-panel').hidden &&
+      !document.querySelector('.post-tab-open')), 'a stale cached open changed the newer Library visit');
+
+    await openSaved();
+    const collapse = id => `[data-testid="collapse-${id}"]`;
+    await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden &&
+      document.querySelector('[data-testid="collapse-t1_parent"]'));
+    await page.locator(collapse('t1_parent')).click();
+    await page.locator(collapse('t1_other')).click();
+    await libraryTab.click();
+    await page.evaluate(() => { window.__ux.search.holdSavePosition = true; });
+    await page.locator('#library-search').fill('cached comment');
+    await page.waitForFunction(() => document.querySelector('#library-items .library-item-meta')?.textContent.includes('Comment match'));
+    await openSaved();
     await page.waitForFunction(() => typeof window.__ux.search.releaseSavePosition === 'function' &&
       !document.querySelector('#reader-panel').hidden &&
-      document.activeElement.matches('.comment[data-comment-id="t1_parent"].anchor-target'));
-    assert(await opens() === 'open_cached_thread:t3_article' && await page.evaluate(() => {
-      const saves = window.__ux.calls.filter(c => c.command === 'save_position');
-      return saves.length === 1 && saves[0].args.id === 't3_article' && saves[0].args.anchor === 't1_parent';
+      document.activeElement.matches('.comment[data-comment-id="t1_reply"].anchor-target'));
+    assert(await page.evaluate(() =>
+      document.querySelector('[data-testid="collapse-t1_parent"]').getAttribute('aria-expanded') === 'true' &&
+      document.querySelector('[data-testid="collapse-t1_other"]').getAttribute('aria-expanded') === 'false'),
+    'opening a nested comment did not expand only its ancestors');
+    assert(await opens() === Array(3).fill('open_cached_thread:t3_article').join(' ') && await page.evaluate(() => {
+      const saves = window.__ux.calls.filter(c => c.command === 'save_position' && c.args.anchor === 't1_reply');
+      return saves.length === 1 && saves[0].args.id === 't3_article';
     }), 'opening the Library comment fetched source content or saved the wrong anchor');
+    assert(await page.evaluate(() => document.querySelector('#library-status').textContent === 'Opened saved post from the local cache.'),
+      'cached open success waited for save_position');
+    await browseTab.click();
+    const state = () => page.evaluate(() => ({browse: !document.querySelector('#browse-panel').hidden,
+      activeId: document.activeElement.id, status: document.querySelector('#connection-status').textContent}));
+    const before = await state();
     await page.evaluate(() => { window.__ux.search.releaseSavePosition(); });
-    await page.waitForFunction(() => document.querySelector('#library-status').textContent === 'Opened saved post from the local cache.');
+    await page.waitForFunction(() => window.__ux.search.completedPosition === 't1_reply');
+    assert(before.browse && JSON.stringify(await state()) === JSON.stringify(before),
+      'a completed position save changed the newer Browse view');
   } finally {
     await page.evaluate(() => {
       for (const key of ['offline-reader.preferences.v1', 'reader-ux.snapshot-position', 'reader-ux.library-focus']) localStorage.removeItem(key);
     });
   }
-  return {passed: ['explicit empty tabs', 'legacy native position', 'ordered 31-tab restore', 'cached Library comment focus']};
+  return {passed: ['explicit empty tabs', 'legacy native position', 'ordered 31-tab restore', 'cached Library comment focus', 'stale Library open and save do not override newer navigation']};
 }
