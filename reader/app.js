@@ -46,9 +46,23 @@
   };
 
   const tauri = window.__TAURI__;
-  const invoke = tauri && tauri.core && typeof tauri.core.invoke === 'function'
+  const nativeInvoke = tauri && tauri.core && typeof tauri.core.invoke === 'function'
     ? tauri.core.invoke.bind(tauri.core)
     : null;
+  const positionReads = new WeakMap();
+  let positionReadSequence = 0;
+  let acceptedPositionRead = 0;
+  const invoke = nativeInvoke && (async (command, args) => {
+    const read = ++positionReadSequence;
+    const save = positionSaveSequence;
+    const startedDuringSave = pendingPositionSaves > 0;
+    const result = await nativeInvoke(command, args);
+    const incoming = result?.snapshot ?? result;
+    if (incoming && Array.isArray(incoming.threads) && Object.hasOwn(incoming, 'position')) {
+      positionReads.set(incoming, { read, save, startedDuringSave });
+    }
+    return result;
+  });
   let snapshot = null;
   let redditSearch = null;
   let redditSearchSequence = 0;
@@ -88,6 +102,10 @@
   let toastTimer = 0;
   let keyboardNavigationSequence = 0;
   let lastSavedPosition = null;
+  let positionSaveSequence = 0;
+  let pendingPositionSaves = 0;
+  let explicitAnchorGeneration = 0;
+  const restoringReaderFocus = new WeakSet();
   let diagnosticData = null;
   let trustCommandInFlight = false;
   let progressTimer = 0;
@@ -1977,15 +1995,25 @@
     document.querySelectorAll('.anchor-target').forEach((item) => item.classList.remove('anchor-target'));
     if (node) node.classList.add('anchor-target');
     const key = `${threadId}:${anchor}`;
-    if (lastSavedPosition === key) return;
-    lastSavedPosition = key;
     const tab = preferences.postTabs.find((item) => item.id === threadId);
-    if (tab) { tab.anchor = anchor; savePreferences(); }
+    if (tab && tab.anchor !== anchor) { tab.anchor = anchor; savePreferences(); }
+    if (lastSavedPosition === key) return;
+    const save = ++positionSaveSequence;
+    const visit = searchVisitGeneration;
+    const operation = operationSequence;
+    lastSavedPosition = key;
     try {
+      pendingPositionSaves++;
       await invoke('save_position', { id: threadId, anchor });
+      if (save === positionSaveSequence && snapshot) snapshot.position = [threadId, anchor];
     } catch (error) {
+      if (save !== positionSaveSequence || lastSavedPosition !== key) return;
       lastSavedPosition = null;
-      toast(`Could not save reading position: ${explainError(error)}`);
+      if (visit === searchVisitGeneration && operation === operationSequence) {
+        toast(`Could not save reading position: ${explainError(error)}`);
+      }
+    } finally {
+      pendingPositionSaves--;
     }
   }
 
@@ -2082,10 +2110,13 @@
     section.append(card, childList);
     section.addEventListener('click', (event) => {
       if (event.target.closest('button') || event.target.closest('.comment') !== section) return;
-      focusAnchor(thread.id, comment.id, section);
+      explicitAnchorGeneration++;
+      void focusAnchor(thread.id, comment.id, section);
     });
     section.addEventListener('focusin', (event) => {
-      if (event.target === section) focusAnchor(thread.id, comment.id, section);
+      if (event.target !== section || restoringReaderFocus.has(section)) return;
+      explicitAnchorGeneration++;
+      void focusAnchor(thread.id, comment.id, section);
     });
     return section;
   }
@@ -2109,7 +2140,7 @@
       if (eligible.includes(commentId)) {
         if (!reply) actions.insertBefore(focusedReplyButton(id, commentId), actions.querySelector(`[data-testid="parent-${CSS.escape(commentId)}"]`));
       } else if (reply) {
-        if (document.activeElement === reply) comment.focus({ preventScroll: true });
+        if (document.activeElement === reply) restoreReaderFocus(comment);
         if (reply.nextElementSibling?.dataset.testid === `focused-replies-status-${commentId}`) reply.nextElementSibling.remove();
         reply.remove();
       }
@@ -2287,7 +2318,7 @@
           for (let hidden = target.closest('.children[hidden]'); hidden; hidden = target.closest('.children[hidden]')) {
             target = hidden.parentElement.querySelector(':scope > .comment-card .comment-actions > [data-testid^="collapse-"]') || hidden.parentElement;
           }
-          if (document.activeElement !== target) target.focus({ preventScroll: true });
+          if (document.activeElement !== target) restoreReaderFocus(target);
         }
         window.scrollTo(0, scrollPosition);
       }
@@ -2441,11 +2472,29 @@
     return section;
   }
 
-  function openThread(thread, anchor = null) {
+  function restoreReaderFocus(target) {
+    // Replacing a DOM node is not a new reading-position choice.
+    restoringReaderFocus.add(target);
+    try {
+      target.focus({ preventScroll: true });
+    } finally {
+      restoringReaderFocus.delete(target);
+    }
+  }
+
+  function replaceDiscussion(thread, previous, keepMarker) {
+    const marked = keepMarker && previous?.querySelector('.comment.anchor-target')?.dataset.commentId;
+    const discussion = renderDiscussion(thread);
+    if (marked) discussion.querySelector(`[data-comment-id="${CSS.escape(marked)}"]`)?.classList.add('anchor-target');
+    return discussion;
+  }
+
+  function openThread(thread, anchor = null, sharedAnchor = false) {
     const focusedComment = ui.view.contains(document.activeElement) ? document.activeElement.closest('.comment')?.dataset.commentId : null;
     ui.state.hidden = true;
     ui.view.hidden = false;
     releaseMediaWatchesWithin(ui.view);
+    const previousDiscussion = ui.view.querySelector('#discussion-comments');
     ui.view.replaceChildren();
     const topline = element('div', 'thread-topline');
     topline.append(subredditLink(thread.subreddit));
@@ -2465,15 +2514,38 @@
     ui.view.append(element('div', 'reader-media-slot'));
     reconcileArticleSlot(thread);
     refreshReaderMedia(thread.id);
-    ui.view.append(renderDiscussion(thread));
+    ui.view.append(replaceDiscussion(thread, previousDiscussion, !anchor && previousDiscussion?.dataset.threadId === thread.id));
     if (focusedComment && !ui.readerPanel.hidden) {
-      const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
-      (target?.getClientRects().length ? target : ui.view).focus({ preventScroll: true });
+      // Do not refocus an old comment when the caller supplied a new position.
+      const target = anchor ? null : ui.view.querySelector(`[data-comment-id="${CSS.escape(focusedComment)}"]`);
+      restoreReaderFocus(target?.getClientRects().length ? target : ui.view);
     }
+    if (anchor) explicitAnchorGeneration++;
+    const anchorGeneration = explicitAnchorGeneration;
+    const visit = searchVisitGeneration;
+    const operation = operationSequence;
+    if (sharedAnchor && anchor === thread.id) ui.view.focus({ preventScroll: true });
     if (anchor && anchor !== thread.id) requestAnimationFrame(() => {
-      if (ui.readerPanel.hidden || activeId !== thread.id) return;
-      const target = ui.view.querySelector(`[data-comment-id="${CSS.escape(anchor)}"]`);
-      if (target) {
+      if (ui.readerPanel.hidden || ui.view.hidden || activeId !== thread.id || visit !== searchVisitGeneration ||
+          operation !== operationSequence || anchorGeneration !== explicitAnchorGeneration) return;
+      // Discussion refresh can replace the comment section within the same visit.
+      const selector = `[data-comment-id="${CSS.escape(anchor)}"]`;
+      let target = ui.view.querySelector(selector);
+      if (sharedAnchor && !target?.getClientRects().length) {
+        const current = currentThread();
+        const section = ui.view.querySelector('#discussion-comments');
+        if (section && current && findComment(current, anchor)) {
+          expandCommentAncestors(current, anchor);
+          section.replaceWith(renderDiscussion(current));
+          target = ui.view.querySelector(selector);
+        }
+        if (!target?.getClientRects().length) {
+          ui.view.focus({ preventScroll: true });
+          void focusAnchor(thread.id, thread.id, null);
+          return;
+        }
+      }
+      if (target?.getClientRects().length) {
         target.classList.add('anchor-target');
         target.scrollIntoView({ block: 'center', behavior: 'auto' });
         if (target.matches('.comment')) target.focus({ preventScroll: true });
@@ -2738,7 +2810,6 @@
         listingBySubreddit.set(subreddit, listing.map((item) => item.id === id ? thread : item));
       }
     }
-    lastSavedPosition = snapshot.position ? `${snapshot.position[0]}:${snapshot.position[1]}` : null;
     refreshDiagnostics(snapshot);
     renderPostTabs();
     if (fetchPreviews) requestLinkPreviews(result.snapshot.threads);
@@ -2763,7 +2834,16 @@
       previews[id] = { ...previous, ...preview };
       if (previous && previous.thumbnail && !(preview && preview.thumbnail)) previews[id].thumbnail = previous.thumbnail;
     }
-    return { ...(snapshot || {}), ...incoming, ...snapshotOverrides, link_previews: previews, media_hints: Object.fromEntries(mediaHintsByThread) };
+    // Reject positions from reads that overlapped a save or predate a newer accepted read.
+    let position = snapshot?.position ?? null;
+    const stamp = positionReads.get(incoming);
+    if (stamp && !stamp.startedDuringSave && !pendingPositionSaves &&
+        stamp.save === positionSaveSequence && stamp.read > acceptedPositionRead) {
+      acceptedPositionRead = stamp.read;
+      position = incoming.position;
+      lastSavedPosition = position ? `${position[0]}:${position[1]}` : null;
+    }
+    return { ...(snapshot || {}), ...incoming, ...snapshotOverrides, position, link_previews: previews, media_hints: Object.fromEntries(mediaHintsByThread) };
   }
 
   function isSubredditListingThread(thread) {
@@ -2791,6 +2871,7 @@
   function renderDiscussion(thread) {
     const section = element('section', 'discussion-comments');
     section.id = 'discussion-comments';
+    section.dataset.threadId = thread.id;
     const comments = Array.isArray(thread.comments) ? thread.comments : [];
     const isPartial = thread.comments_status === 'partial_browser' || thread.comments_status === 'partial_proxy';
     const totalComments = thread.comment_count;
@@ -2884,14 +2965,14 @@
       const focusedComment = document.activeElement.closest?.('.comment')?.dataset.commentId || null;
       const focusRefresh = document.activeElement.classList?.contains('discussion-refresh');
       const scrollPosition = window.scrollY;
-      currentSection.replaceWith(renderDiscussion(thread));
+      currentSection.replaceWith(replaceDiscussion(thread, currentSection, true));
       reconcileArticleSlot(thread);
       // Adopt new media hints/assets without interrupting an already mounted player.
       const mediaContent = ui.view.querySelector('.reader-media-slot')?.firstElementChild;
       if (!mediaContent || mediaContent.classList.contains('reader-media-pending')) refreshReaderMedia(id);
       if (focusedComment) {
         const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
-        if (target) target.focus({ preventScroll: true });
+        restoreReaderFocus(target?.getClientRects().length ? target : ui.view);
       } else if (focusRefresh) ui.view.querySelector('.discussion-refresh')?.focus({ preventScroll: true });
       window.scrollTo(0, scrollPosition);
     } catch (error) {
@@ -2909,7 +2990,7 @@
     }
   }
 
-  function draw() {
+  function draw({ sharedAnchor = false } = {}) {
     if (!snapshot || !Array.isArray(snapshot.threads)) {
       setReaderMessage('The native cache returned an invalid snapshot.', true);
       return;
@@ -2926,7 +3007,7 @@
     if (selected && loadedThreadIds.has(activeId)) {
       const anchor = pendingAnchor;
       pendingAnchor = null;
-      openThread(selected, anchor);
+      openThread(selected, anchor, sharedAnchor);
       return;
     }
     const threads = redditSearch ? redditSearch.threads : (listingBySubreddit.get(activeSubreddit) || []);
@@ -3069,7 +3150,6 @@
     activeId = selectedId && loadedThreadIds.has(selectedId) ? selectedId : null;
     if (articleVisit?.id !== activeId) articleVisit = null;
     pendingAnchor = selectedAnchor || null;
-    lastSavedPosition = result.position ? `${result.position[0]}:${result.position[1]}` : null;
     renderPostTabs();
     draw();
     requestLinkPreviews(snapshot.threads);
@@ -4001,6 +4081,7 @@
     pendingAnchor = anchor !== id ? anchor : null;
     if (switchToReader) setTab('reader');
     draw();
+    const openingAnchorGeneration = explicitAnchorGeneration;
     if (!ui.readerPanel.hidden) window.scrollTo(0, viewScrollPositions.get(`reader:${id}`) || 0);
     setFeedback('');
     setStatus('Opening post…');
@@ -4011,14 +4092,16 @@
       const downloadedThread = download.thread;
       pendingId = null;
       activeId = id;
-      pendingAnchor = anchor && anchor !== id ? anchor : null;
-      ensurePostTab(downloadedThread, anchor || id, { cachedOnly: Boolean(cachedOnly) });
+      // A newer comment choice owns the tab even while its discussion loads.
+      const replayAnchor = explicitAnchorGeneration === openingAnchorGeneration;
+      pendingAnchor = replayAnchor && anchor !== id ? anchor : null;
+      ensurePostTab(downloadedThread, replayAnchor ? anchor || id : null, { cachedOnly });
       const renderStartedAt = performance.now();
       const readerScroll = window.scrollY;
       draw();
       if (!ui.readerPanel.hidden) window.scrollTo(0, readerScroll);
       recordClientEvent('reader_render', performance.now() - renderStartedAt, downloadedThread.comments.length + download.media.length);
-      await focusAnchor(id, anchor, null);
+      if (replayAnchor) void focusAnchor(id, anchor, null);
       setFeedback('');
       const elapsed = performance.now() - startedAt;
       recordClientEvent('post_fetch', elapsed, downloadedThread.comments.length + download.media.length);
@@ -4132,7 +4215,7 @@
       ensurePostTab(thread, anchor, { cachedOnly: true });
       beginArticleVisit(id, true);
       draw();
-      await focusAnchor(id, anchor, null);
+      void focusAnchor(id, anchor, null);
       setFeedback('');
       recordClientEvent('cache_search_open', performance.now() - startedAt, media.length);
       setStatus('Opened cached post · no source fetch', 'ready');
@@ -4304,14 +4387,19 @@
       const thread = current ? current.thread : acceptThreadDownload(result, link.id, requestOwners);
       const media = current ? current.media : result.media;
       if (!current) mediaByThread.set(link.id, media);
+      const readerVisible = !ui.readerPanel.hidden;
+      const readerScroll = scrollView === `reader:${link.id}` ? window.scrollY : viewScrollPositions.get(`reader:${link.id}`) || 0;
       activeId = link.id;
       pendingId = null;
-      pendingAnchor = link.anchor || link.id;
-      ensurePostTab(thread, pendingAnchor);
+      if (readerVisible) setTab('reader');
+      const anchor = link.anchor && findComment(thread, link.anchor) ? link.anchor : link.id;
+      pendingAnchor = anchor;
+      ensurePostTab(thread, anchor);
+      expandCommentAncestors(thread, anchor);
       beginArticleVisit(link.id, false);
-      draw();
-      await focusAnchor(link.id, pendingAnchor, null);
-      setTab('reader');
+      void focusAnchor(link.id, anchor, null);
+      draw({ sharedAnchor: readerVisible });
+      if (readerVisible) window.scrollTo(0, readerScroll);
       setFeedback('');
       setStatus(`Opened shared post · ${media.length} local media item${media.length === 1 ? '' : 's'}`, 'ready');
     } catch (error) {
