@@ -186,6 +186,22 @@ async (page) => {
     JSON.stringify(frozenRefreshCalls.at(-1).args) === JSON.stringify({id:'t3_article', include_media:false, refresh:true}),
   'frozen discussion refresh sent the wrong fetch_thread payload');
   assert(await page.locator('[data-testid="focused-replies-t1_parent"]').count() === 0, 'frozen refresh re-enabled focused reply acquisition');
+  // A second queued link must be accepted while the first link's save is still held.
+  const openWithoutComment = async anchor => {
+    const count = await page.evaluate(target => {
+      const thread = window.__ux.threads.find(item => item.id === 't3_article');
+      document.querySelector('[data-comment-id="t1_parent"]').focus();
+      const calls = window.__ux.calls.filter(call => call.command === 'save_position').length;
+      window.__ux.search.appLinks = [{kind:'post', id:thread.id, subreddit:thread.subreddit, url:thread.permalink, sort:'hot', top_period:'all', anchor:target}];
+      window.__ux.emit('hrungnir-app-links');
+      return calls;
+    }, anchor);
+    await page.waitForFunction(() => document.activeElement === document.querySelector('#thread-view'));
+    const writes = await page.evaluate(before => window.__ux.calls.filter(call => call.command === 'save_position').slice(before).map(call => call.args.anchor), count);
+    assert(writes.length === 1 && writes[0] === (anchor || 't3_article'), 'shared focus fallback overwrote the new position');
+  };
+  await openWithoutComment(null);
+  await openWithoutComment('t1_missing');
   await page.locator('#tab-library').click();
   await page.evaluate(() => {
     window.__ux.search.holdSavePosition = false;

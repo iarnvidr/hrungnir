@@ -2466,8 +2466,9 @@
     reconcileArticleSlot(thread);
     refreshReaderMedia(thread.id);
     ui.view.append(renderDiscussion(thread));
-    if (!anchor && focusedComment && !ui.readerPanel.hidden) {
-      const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
+    if (focusedComment && !ui.readerPanel.hidden) {
+      // Do not refocus an old comment when the caller supplied a new position.
+      const target = anchor ? null : ui.view.querySelector(`[data-comment-id="${CSS.escape(focusedComment)}"]`);
       (target?.getClientRects().length ? target : ui.view).focus({ preventScroll: true });
     }
     const anchorTarget = anchor && anchor !== thread.id
