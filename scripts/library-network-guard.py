@@ -98,6 +98,8 @@ def trace(directory, command, env=None):
     text = log.read_text()
     if not text.strip():
         raise ValueError('Network trace is empty')
+    if not text.endswith('\n'):
+        raise ValueError('Network trace ends with a partial record')
     return result.returncode, text
 
 

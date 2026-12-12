@@ -112,6 +112,13 @@ class TraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate unfinished network syscall'):
             guard.check_trace(trace)
 
+    def test_trace_reader_rejects_partial_final_record(self):
+        trace = '41 connect(4, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16) = 0\n41 connec'
+        with mock.patch.object(guard.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                mock.patch.object(pathlib.Path, 'read_text', return_value=trace):
+            with self.assertRaisesRegex(ValueError, 'partial record'):
+                guard.trace(pathlib.Path('/unused'), ['probe'])
+
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, 'Incomplete network trace'):
             guard.check_trace('41 connect(4,  <unfinished ...>')
