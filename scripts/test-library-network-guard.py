@@ -86,6 +86,23 @@ class TraceTests(unittest.TestCase):
                 self.assertEqual(guard.main(), 0)
             self.assertEqual((directory / 'result.json').read_text(), '{}')
 
+    def test_cleanup_failure_prevents_publication(self):
+        worker = mock.Mock()
+        worker.wait.return_value = 0
+        worker.poll.side_effect = PermissionError('injected cleanup failure')
+        with tempfile.TemporaryDirectory() as work:
+            directory = pathlib.Path(work)
+            (directory / '.result.tmp').write_text('{}')
+            with mock.patch.object(guard.sys, 'argv', [guard.__file__]), \
+                    mock.patch.object(guard.signal, 'signal'), \
+                    mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
+                    mock.patch.object(guard.subprocess, 'Popen', return_value=worker), \
+                    mock.patch.object(pathlib.Path, 'replace') as publish:
+                with self.assertRaisesRegex(PermissionError, 'injected cleanup failure'):
+                    guard.main()
+                publish.assert_not_called()
+            self.assertFalse((directory / 'result.json').exists())
+
     def test_duplicate_unfinished_call(self):
         trace = (
             '41 connect(4, {sa_family=AF_INET, sin_addr=inet_addr("192.0.2.1")}, 16 <unfinished ...>\n'
