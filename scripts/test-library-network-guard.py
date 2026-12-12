@@ -1,7 +1,9 @@
 """Parser cases for the native smoke network guard; no network or app needed."""
 import importlib.util
 import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('guard', pathlib.Path(__file__).with_name('library-network-guard.py'))
 guard = importlib.util.module_from_spec(spec)
@@ -33,9 +35,31 @@ class TraceTests(unittest.TestCase):
     def test_requires_completed_call_and_loopback_evidence(self):
         for line in ('41 connect(4, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16',
                      '41 sendto(4, ") = 17 ", 7, 0, {sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, 16',
+                     '41 sendmsg(4, {msg_name={sa_family=AF_INET, sin_addr=inet_addr("127.0.0.1")}, msg_iov=[{iov_base=") = 17 ',
                      '41 --- SIGCHLD {si_signo=SIGCHLD} ---'):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 guard.check_trace(line)
+
+    def test_cancelled_successful_worker_cannot_publish(self):
+        handlers = {}
+        worker = mock.Mock()
+        worker.poll.return_value = 0
+        with tempfile.TemporaryDirectory() as work:
+            directory = pathlib.Path(work)
+
+            def wait(**_kwargs):
+                (directory / '.result.tmp').write_text('{}')
+                handlers[guard.signal.SIGTERM](guard.signal.SIGTERM, None)
+                return 0
+
+            worker.wait.side_effect = wait
+            with mock.patch.object(guard.sys, 'argv', [guard.__file__]), \
+                    mock.patch.object(guard.signal, 'signal', side_effect=handlers.__setitem__), \
+                    mock.patch.object(guard.tempfile, 'mkdtemp', return_value=work), \
+                    mock.patch.object(guard.subprocess, 'Popen', return_value=worker):
+                self.assertEqual(guard.main(), 130)
+            self.assertFalse((directory / 'result.json').exists())
+            self.assertFalse((directory / '.result.tmp').exists())
 
     def test_incomplete(self):
         with self.assertRaisesRegex(ValueError, 'Incomplete network trace'):

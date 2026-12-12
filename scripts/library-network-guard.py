@@ -44,7 +44,9 @@ def check_trace(text):
             pending[pid and pid.strip(), name] = line.removesuffix('<unfinished ...>')
             continue
         # Match the outer argument list without interpreting quoted payloads.
-        unquoted = QUOTED.sub('""', line)
+        unquoted = QUOTED.sub('', line)
+        if '"' in unquoted:
+            raise ValueError('Unterminated quoted network syscall payload')
         depth = 1
         tail = None
         for token in re.finditer(r'[()]', unquoted[call.end():]):
@@ -138,6 +140,9 @@ def main():
             nonlocal cancelled
             cancelled = True
 
+        output_root = pathlib.Path(__file__).resolve().parents[1] / 'var/library-smoke'
+        output_root.mkdir(parents=True, exist_ok=True)
+        directory = pathlib.Path(tempfile.mkdtemp(prefix='guarded-', dir=output_root))
         signal.signal(signal.SIGTERM, cancel)
         signal.signal(signal.SIGINT, cancel)
         worker = None
@@ -145,14 +150,23 @@ def main():
             worker = subprocess.Popen(['unshare', '--user', '--map-root-user', '--net', '--pid',
                                        '--fork', '--kill-child', '--mount-proc', '--',
                                        sys.executable, __file__, '--inside-namespace'],
-                                      env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace})
+                                      env={**os.environ, 'HRUNGNIR_LIBRARY_PARENT_NETNS': namespace,
+                                           'HRUNGNIR_LIBRARY_RUN_DIR': str(directory)})
             while not cancelled:
                 try:
                     status = worker.wait(timeout=.2)
-                    return 130 if cancelled else status
+                    break
                 except subprocess.TimeoutExpired:
                     pass
-            return 130
+            if cancelled:
+                return 130
+            if status == 0:
+                (directory / '.result.tmp').replace(directory / 'result.json')
+                if cancelled:
+                    (directory / 'result.json').unlink()
+                    return 130
+                print(f'PASS: {directory / "result.json"}')
+            return status
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -163,6 +177,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     worker.kill()
                     worker.wait()
+            (directory / '.result.tmp').unlink(missing_ok=True)
     parent = os.environ.get('HRUNGNIR_LIBRARY_PARENT_NETNS')
     if not parent or parent == namespace:
         raise ValueError('Network namespace was not isolated')
@@ -170,9 +185,7 @@ def main():
     names = {name for _, name in socket.if_nameindex()}
     if names != {'lo'}:
         raise ValueError(f'Expected a private loopback-only namespace, found {sorted(names)}')
-    output_root = pathlib.Path(__file__).resolve().parents[1] / 'var/library-smoke'
-    output_root.mkdir(parents=True, exist_ok=True)
-    directory = pathlib.Path(tempfile.mkdtemp(prefix='guarded-', dir=output_root))
+    directory = pathlib.Path(os.environ['HRUNGNIR_LIBRARY_RUN_DIR']).resolve(strict=True)
     try:
         controls(directory)
         status, output = trace(directory, [sys.executable, str(pathlib.Path(__file__).with_name('library-smoke-supervisor.py'))],
@@ -186,8 +199,6 @@ def main():
             staged = directory / '.result.tmp'
             staged.write_text(json.dumps(result, indent=2) + '\n')
             (directory / 'provisional.json').unlink()
-            staged.replace(directory / 'result.json')
-            print(f'PASS: {directory / "result.json"}')
         return status
     finally:
         (directory / 'provisional.json').unlink(missing_ok=True)
