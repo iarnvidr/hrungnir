@@ -14,7 +14,8 @@ spec=importlib.util.spec_from_file_location('support_smoke',ROOT/'scripts/suppor
 smoke=importlib.util.module_from_spec(spec);spec.loader.exec_module(smoke)
 DATA=pathlib.Path(os.environ['XDG_DATA_HOME']).resolve()
 assert DATA.is_relative_to(ROOT/'var'), 'Use isolated app-owned test data'
-CONFIG=json.loads((ROOT/'src-tauri/tauri.conf.json').read_text())
+CONFIG_NAME='tauri.dev.conf.json' if os.environ.get('HRUNGNIR_LIBRARY_DEV_PROFILE')=='1' else 'tauri.conf.json'
+CONFIG=json.loads((ROOT/'src-tauri'/CONFIG_NAME).read_text())
 APP_DATA=DATA/CONFIG['identifier']
 OUTPUT=ROOT/'var/library-smoke';OUTPUT.mkdir(parents=True,exist_ok=True)
 
@@ -43,6 +44,7 @@ def read_restored_discussion(archive):
     try:
         smoke.WEBDRIVER=second_url.rstrip('/')
         smoke.start_app();ready();click('#tab-library')
+        assert (second_data/CONFIG['identifier']).is_dir(), 'Second driver is not using the expected dev data root'
         assert not smoke.invoke('library_state')['items'], 'The second driver is not using a fresh profile'
         click('#library-import');choose(dialog('Import Hrungnir library'),archive)
         smoke.wait(lambda:smoke.execute('return document.querySelector("#library-status").textContent.includes("Library bundle imported")'))
@@ -67,6 +69,8 @@ def main():
     results={}
     try:
         smoke.start_app();ready()
+        if CONFIG_NAME=='tauri.dev.conf.json':
+            assert APP_DATA.is_dir(), 'Build the native smoke app using the dev configuration'
         template=json.loads((ROOT/'fixtures/thread.json').read_text())
         for ident,title in [('t3_librarytest','Protected library post'),('t3_expiringtest','Old unsaved post')]:
             thread=dict(template,id=ident,title=title,subreddit='soccer',captured_at=int(time.time())-7200,
