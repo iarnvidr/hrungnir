@@ -49,10 +49,10 @@ fn explicit_comment_markers_survive_without_borrowing_nested_reply_text() {
     let html = r#"<div class="thing link" data-fullname="t3_post"><a class="title" href="/r/soccer/comments/post/title/">Post</a><a class="comments" href="/r/soccer/comments/post/title/">5 comments</a></div>
 <div class="thing comment" data-fullname="t1_deleted"><div class="entry"><div class="usertext-body"><div class="md">[deleted]</div></div></div><div class="child"><div class="thing comment" data-fullname="t1_reply"><div class="entry"><div class="usertext-body"><div class="md">Reply text</div></div></div></div></div></div>
 <div class="thing comment" data-fullname="t1_removed"><div class="entry"><div class="usertext-body"><div class="md">[removed]</div></div></div></div>
-<div class="thing comment" data-fullname="t1_bodyless"><div class="entry"><div class="usertext-body"><div class="md"></div></div></div></div>"#;
+<div class="thing comment" data-fullname="t1_bodyless"><div class="entry"><div class="usertext-body"></div></div><div class="child"><div class="thing comment" data-fullname="t1_ownreply"><div class="entry"><div class="usertext-body"><div class="md">Own reply text</div></div></div></div></div></div>"#;
     let page = reddit_html::parse(response("/r/soccer/comments/post/title/", html)).unwrap();
     let post = &page.threads[0];
-    assert_eq!(post.comments.len(), 3);
+    assert_eq!(post.comments.len(), 4);
     assert_eq!(post.comment_count, Some(5));
     assert_eq!(post.comments_status.as_deref(), Some("partial_proxy"));
     let deleted = post.comments.iter().find(|c| c.id == "t1_deleted").unwrap();
@@ -66,6 +66,10 @@ fn explicit_comment_markers_survive_without_borrowing_nested_reply_text() {
     assert_eq!(removed.body, "[removed]");
     assert_eq!(removed.parent_id, "t3_post");
     assert!(!post.comments.iter().any(|c| c.id == "t1_bodyless"));
+    let nested_reply = post.comments.iter().find(|c| c.id == "t1_ownreply").unwrap();
+    assert_eq!(nested_reply.body, "Own reply text");
+    assert_eq!(nested_reply.parent_id, "t3_post");
+    assert_eq!(nested_reply.source_parent_id.as_deref(), Some("t1_bodyless"));
 }
 
 #[test]
