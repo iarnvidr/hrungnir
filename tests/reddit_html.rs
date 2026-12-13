@@ -45,6 +45,30 @@ fn classic_reply_retains_the_identity_of_its_bodyless_parent() {
 }
 
 #[test]
+fn explicit_comment_markers_survive_without_borrowing_nested_reply_text() {
+    let html = r#"<div class="thing link" data-fullname="t3_post"><a class="title" href="/r/soccer/comments/post/title/">Post</a><a class="comments" href="/r/soccer/comments/post/title/">5 comments</a></div>
+<div class="thing comment" data-fullname="t1_deleted"><div class="entry"><div class="usertext-body"><div class="md">[deleted]</div></div></div><div class="child"><div class="thing comment" data-fullname="t1_reply"><div class="entry"><div class="usertext-body"><div class="md">Reply text</div></div></div></div></div></div>
+<div class="thing comment" data-fullname="t1_removed"><div class="entry"><div class="usertext-body"><div class="md">[removed]</div></div></div></div>
+<div class="thing comment" data-fullname="t1_bodyless"><div class="entry"><div class="usertext-body"><div class="md"></div></div></div></div>"#;
+    let page = reddit_html::parse(response("/r/soccer/comments/post/title/", html)).unwrap();
+    let post = &page.threads[0];
+    assert_eq!(post.comments.len(), 3);
+    assert_eq!(post.comment_count, Some(5));
+    assert_eq!(post.comments_status.as_deref(), Some("partial_proxy"));
+    let deleted = post.comments.iter().find(|c| c.id == "t1_deleted").unwrap();
+    assert_eq!(deleted.body, "[deleted]");
+    assert_eq!(deleted.parent_id, "t3_post");
+    let reply = post.comments.iter().find(|c| c.id == "t1_reply").unwrap();
+    assert_eq!(reply.body, "Reply text");
+    assert_eq!(reply.parent_id, "t1_deleted");
+    assert_eq!(reply.source_parent_id, None);
+    let removed = post.comments.iter().find(|c| c.id == "t1_removed").unwrap();
+    assert_eq!(removed.body, "[removed]");
+    assert_eq!(removed.parent_id, "t3_post");
+    assert!(!post.comments.iter().any(|c| c.id == "t1_bodyless"));
+}
+
+#[test]
 fn listing_does_not_claim_comments_and_gzip_is_decoded() {
     let listing = reddit_html::parse(response("/r/soccer/top/?t=week", HTML)).unwrap();
     assert_eq!(listing.threads[0].comments.len(), 0);
