@@ -33,6 +33,14 @@ def choose(window,path):
     subprocess.run(['xdotool','type','--clearmodifiers',str(path)],check=True)
     subprocess.run(['xdotool','key','Return'],check=True)
 
+def import_bundle(path):
+    click('#library-import')
+    window=dialog('Import Hrungnir library')
+    choose(window,path)
+    time.sleep(.3)
+    if any(candidate==window for candidate,_ in smoke.visible_window_titles()):
+        smoke.dialog_key(window,'Return')
+
 def stop_after_interrupt():
     def expired(_signal, _frame):
         raise TimeoutError('Interrupted WebDriver cleanup deadline exceeded')
@@ -82,7 +90,7 @@ def read_restored_discussion(archive):
         smoke.start_app();ready();click('#tab-library')
         assert (second_data/CONFIG['identifier']).is_dir(), 'Second driver is not using the expected dev data root'
         assert not smoke.invoke('library_state')['items'], 'The second driver is not using a fresh profile'
-        click('#library-import');choose(dialog('Import Hrungnir library'),archive)
+        import_bundle(archive)
         smoke.wait(lambda:smoke.execute('return document.querySelector("#library-status").textContent === "Library bundle imported." && !!document.querySelector("[data-library-id=t3_librarytest]")'))
         before=smoke.invoke('app_diagnostics')
         assert before['logging']['session'] and smoke.proxy_requests(before)==0
@@ -94,7 +102,7 @@ def read_restored_discussion(archive):
         smoke.wait(lambda:smoke.execute('return document.querySelector("[data-library-id=t3_librarytest]")?.textContent.includes("Comment match")'))
         click('[data-library-id="t3_librarytest"] .button.secondary')
         smoke.wait(lambda:smoke.execute('return !document.querySelector("#reader-panel").hidden && '
-                   'document.activeElement?.matches("[data-comment-id=t1_libraryreply].anchor-target") && '
+                   'document.activeElement?.matches("#reader-panel [data-comment-id=t1_libraryparent] > .children > [data-comment-id=t1_libraryreply].anchor-target") && '
                    'document.activeElement.textContent.includes("A saved nested discussion needle.")'))
         read_proxy=smoke.proxy_requests(smoke.invoke('app_diagnostics'))
         assert read_proxy==0
@@ -189,9 +197,7 @@ def main():
             results['second_profile_native_restore_reader_discussion']=True
             results['cold_restore_diagnostics']=cold
         # Native import reuses identical media and preserves the existing protection.
-        click('#library-import');window=dialog('Import Hrungnir library');choose(window,archive)
-        time.sleep(.3)
-        if any(candidate==window for candidate,_ in smoke.visible_window_titles()):smoke.dialog_key(window,'Return')
+        import_bundle(archive)
         smoke.wait(lambda:smoke.execute('return document.querySelector("#library-status").textContent.includes("Library bundle imported")'))
         assert smoke.invoke('library_state')['items'][0]['keep_forever']
         results['native_zip_import']=True
@@ -205,9 +211,7 @@ def main():
         linked_bundle=os.environ.get('HRUNGNIR_LINKED_BUNDLE')
         if linked_bundle:
             value('#library-search','')
-            click('#library-import');window=dialog('Import Hrungnir library');choose(window,pathlib.Path(linked_bundle))
-            time.sleep(.3)
-            if any(candidate==window for candidate,_ in smoke.visible_window_titles()):smoke.dialog_key(window,'Return')
+            import_bundle(pathlib.Path(linked_bundle))
             smoke.wait(lambda:smoke.execute('return document.querySelector("#library-status").textContent.includes("Library bundle imported")'))
             linked={}
             for kind in ['article','image','video']:
