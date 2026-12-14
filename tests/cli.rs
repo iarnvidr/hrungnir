@@ -44,6 +44,25 @@ fn cli_media_status_is_read_only_inventory() {
         assert!(!root.exists());
     }
 
+    for args in [
+        &["--running", "media", "status"][..],
+        &["--data-dir", "unused", "media", "status"],
+        &["--unknown", "media", "status"],
+    ] {
+        assert!(!cli_media(&root, args).status.success());
+        assert!(!root.exists());
+    }
+    for value in ["--running", ""] {
+        let output = Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
+            .args(["--cli", "--data-dir", value, "media", "status"])
+            .env("HRUNGNIR_DATA_DIR", &root)
+            .current_dir(std::env::temp_dir())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!root.exists());
+    }
+
     let media = root.join("media");
     std::fs::create_dir_all(&media).unwrap();
     assert_eq!(

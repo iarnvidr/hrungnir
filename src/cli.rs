@@ -62,7 +62,7 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
         return Ok(());
     }
     let root = if args.first().map(String::as_str) == Some("--data-dir") {
-        if args.len() < 3 {
+        if args.len() < 3 || args[1].is_empty() || args[1].starts_with('-') {
             return Err(HELP.into());
         }
         let path = PathBuf::from(args.remove(1));
@@ -71,6 +71,9 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
     } else {
         default_root()?
     };
+    if args.first().is_some_and(|arg| arg.starts_with('-')) {
+        return Err(HELP.into());
+    }
     if args.first().map(String::as_str) == Some("media") {
         return match args.as_slice() {
             [_, action] if action == "status" => print_json(media_inventory(&root.join("media"))?),
