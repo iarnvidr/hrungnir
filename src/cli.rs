@@ -17,7 +17,7 @@ const HELP: &str = "Hrungnir --cli [--data-dir DIR] COMMAND\n\
   search QUERY | read ID | cache settings [HOURS] | doctor\n\
   fetch-reddit SUBREDDIT [--sort hot|new|top|rising] [--period PERIOD]\n\
   search-reddit QUERY [--subreddit NAME] [--sort relevance|new|top|comments] [--period PERIOD]\n\
-  media status\n\
+  media status [POST_ID]\n\
   diagnostics export FILE.zip\n\
 Live Reddit commands use the native Tauri/WKWebView worker; `search QUERY` stays local.\n\
 Saved library items default to keep forever. Downloads occur only for an explicit save-url.\n";
@@ -73,7 +73,12 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
     };
     if args.first().map(String::as_str) == Some("media") {
         return match args.as_slice() {
-            [_, action] if action == "status" => print_json(media_inventory(&root.join("media"))?),
+            [_, action] if action == "status" => {
+                print_json(media_inventory(&root.join("media"), None)?)
+            }
+            [_, action, id] if action == "status" && valid_media_id(id) => {
+                print_json(media_inventory(&root.join("media"), Some(id))?)
+            }
             _ => Err(HELP.into()),
         };
     }
@@ -166,41 +171,61 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
     print_json(value)
 }
 
-fn media_inventory(root: &Path) -> Result<serde_json::Value> {
-    match std::fs::symlink_metadata(root) {
-        Ok(metadata) if !metadata.is_dir() => return Err("media root is not a directory".into()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(serde_json::json!({"status": "missing", "file_count": 0, "logical_bytes": 0}));
-        }
-        Err(error) => return Err(error.into()),
-    }
+fn media_inventory(root: &Path, post_id: Option<&str>) -> Result<serde_json::Value> {
     let (mut file_count, mut logical_bytes) = (0_u64, 0_u64);
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if !name.to_str().is_some_and(valid_media_id) || !entry.file_type()?.is_dir() {
-            continue;
+    let exists = if !media_directory_exists(root, "media root is not a directory")? {
+        false
+    } else if let Some(id) = post_id {
+        let selected = root.join(id);
+        let exists = media_directory_exists(&selected, "selected media path is not a directory")?;
+        if exists {
+            count_media_files(&selected, &mut file_count, &mut logical_bytes)?;
         }
-        for child in std::fs::read_dir(entry.path())? {
-            let child = child?;
-            if child.file_name() == "complete.json" {
-                continue;
-            }
-            let metadata = std::fs::symlink_metadata(child.path())?;
-            if metadata.is_file() {
-                file_count = file_count.checked_add(1).ok_or("media file count overflow")?;
-                logical_bytes = logical_bytes
-                    .checked_add(metadata.len())
-                    .ok_or("media byte count overflow")?;
+        exists
+    } else {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(valid_media_id) && entry.file_type()?.is_dir() {
+                count_media_files(&entry.path(), &mut file_count, &mut logical_bytes)?;
             }
         }
-    }
-    Ok(serde_json::json!({
-        "status": "inventory",
+        true
+    };
+    let mut value = serde_json::json!({
+        "status": if exists { "inventory" } else { "missing" },
         "file_count": file_count,
         "logical_bytes": logical_bytes,
-    }))
+    });
+    if let Some(id) = post_id {
+        value["post_id"] = serde_json::json!(id);
+    }
+    Ok(value)
+}
+
+fn media_directory_exists(path: &Path, not_directory: &'static str) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(not_directory.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn count_media_files(path: &Path, file_count: &mut u64, logical_bytes: &mut u64) -> Result<()> {
+    for child in std::fs::read_dir(path)? {
+        let child = child?;
+        if child.file_name() == "complete.json" {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(child.path())?;
+        if metadata.is_file() {
+            *file_count = file_count.checked_add(1).ok_or("media file count overflow")?;
+            *logical_bytes = logical_bytes
+                .checked_add(metadata.len())
+                .ok_or("media byte count overflow")?;
+        }
+    }
+    Ok(())
 }
 
 fn valid_media_id(id: &str) -> bool {
