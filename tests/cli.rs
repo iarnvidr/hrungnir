@@ -131,6 +131,50 @@ fn cli_media_status_is_read_only_inventory() {
 }
 
 #[test]
+fn cli_media_status_can_inspect_one_id() {
+    let root = std::env::temp_dir().join(format!("reddit-cli-media-selected-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let selected = &["media", "status", "t3_selected"];
+    let missing = serde_json::json!({
+        "status": "missing", "post_id": "t3_selected", "file_count": 0, "logical_bytes": 0,
+    });
+    for id in ["t3_", "../t3_selected", "t3_selected/../other", "t3_selected\\other"] {
+        assert!(!cli_media(&root, &["media", "status", id]).status.success());
+    }
+    assert_eq!(media_json(cli_media(&root, selected)), missing);
+    assert!(!root.exists());
+
+    let other = root.join("media/t3_other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("asset.bin"), b"not selected").unwrap();
+    assert_eq!(media_json(cli_media(&root, selected)), missing);
+    let post = root.join("media/t3_selected");
+    std::fs::create_dir(&post).unwrap();
+    assert_eq!(
+        media_json(cli_media(&root, selected)),
+        serde_json::json!({
+            "status": "inventory", "post_id": "t3_selected", "file_count": 0, "logical_bytes": 0,
+        })
+    );
+    std::fs::write(post.join("partial.tmp"), b"partial").unwrap();
+    std::fs::write(post.join("complete.json"), b"marker").unwrap();
+    assert_eq!(
+        media_json(cli_media(&root, selected)),
+        serde_json::json!({
+            "status": "inventory", "post_id": "t3_selected", "file_count": 1, "logical_bytes": 7,
+        })
+    );
+    assert!(!root.join("cache.sqlite").exists());
+    assert_eq!(std::fs::read(post.join("partial.tmp")).unwrap(), b"partial");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&post, root.join("media/t3_link")).unwrap();
+        assert!(!cli_media(&root, &["media", "status", "t3_link"]).status.success());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn standalone_cli_accepts_single_dash_data_dir() {
     let root = std::env::temp_dir().join(format!("reddit-cli-single-dash-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -156,6 +200,7 @@ fn cli_media_status_rejects_symlinked_media_root() {
     std::fs::create_dir_all(&target).unwrap();
     std::os::unix::fs::symlink(&target, root.join("media")).unwrap();
     assert!(!cli_media(&root, &["media", "status"]).status.success());
+    assert!(!cli_media(&root, &["media", "status", "t3_selected"]).status.success());
     std::fs::remove_dir_all(parent).unwrap();
 }
 
