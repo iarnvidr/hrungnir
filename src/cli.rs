@@ -71,14 +71,19 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
     } else {
         default_root()?
     };
-    if args.first().is_some_and(|arg| arg.starts_with('-')) {
-        return Err(HELP.into());
-    }
     if args.first().map(String::as_str) == Some("media") {
         return match args.as_slice() {
             [_, action] if action == "status" => print_json(media_inventory(&root.join("media"))?),
             _ => Err(HELP.into()),
         };
+    }
+    // Reject unknown verbs before opening the writable cache. An omitted
+    // --data-dir value can otherwise shift a subcommand into this position.
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("library" | "import" | "groups" | "search" | "read" | "cache" | "doctor" | "diagnostics")
+    ) {
+        return Err(HELP.into());
     }
     std::fs::create_dir_all(&root)?;
     let strings: Vec<_> = args.iter().map(String::as_str).collect();

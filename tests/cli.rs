@@ -52,15 +52,19 @@ fn cli_media_status_is_read_only_inventory() {
         assert!(!cli_media(&root, args).status.success());
         assert!(!root.exists());
     }
-    for value in ["--running", ""] {
+    let working = parent.join("working");
+    std::fs::create_dir_all(&working).unwrap();
+    for value in ["--running", "", "media"] {
         let output = Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
-            .args(["--cli", "--data-dir", value, "media", "status"])
+            .args(["--cli", "--data-dir", value])
+            .args(if value == "media" { &["status"][..] } else { &["media", "status"][..] })
             .env("HRUNGNIR_DATA_DIR", &root)
-            .current_dir(std::env::temp_dir())
+            .current_dir(&working)
             .output()
             .unwrap();
         assert!(!output.status.success());
         assert!(!root.exists());
+        assert!(std::fs::read_dir(&working).unwrap().next().is_none());
     }
 
     let media = root.join("media");
