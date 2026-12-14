@@ -67,14 +67,6 @@ fn cli_media_status_is_read_only_inventory() {
         assert!(std::fs::read_dir(&working).unwrap().next().is_none());
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
-        .args(["--cli", "--data-dir", "-scratch", "doctor"])
-        .current_dir(&working)
-        .output()
-        .unwrap();
-    let _ = media_json(output);
-    assert!(working.join("-scratch/cache.sqlite").is_file());
-
     let media = root.join("media");
     std::fs::create_dir_all(&media).unwrap();
     assert_eq!(
@@ -111,6 +103,21 @@ fn cli_media_status_is_read_only_inventory() {
         entries
     };
     let before = (sorted_entries(&media), sorted_entries(&post));
+    let fixture_files = [
+        post.join("asset.bin"),
+        post.join("partial.tmp"),
+        post.join("complete.json"),
+        post.join("nested/ignored"),
+        media.join("invalid/ignored"),
+        media.join("t3_/ignored"),
+    ];
+    let contents = || {
+        fixture_files
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before_contents = contents();
     assert_eq!(
         media_json(cli_media(&root, status)),
         serde_json::json!({
@@ -118,8 +125,24 @@ fn cli_media_status_is_read_only_inventory() {
         })
     );
     assert_eq!((sorted_entries(&media), sorted_entries(&post)), before);
+    assert_eq!(contents(), before_contents);
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn standalone_cli_accepts_single_dash_data_dir() {
+    let root = std::env::temp_dir().join(format!("reddit-cli-single-dash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
+        .args(["--cli", "--data-dir", "-scratch", "doctor"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(root.join("-scratch/cache.sqlite").is_file());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
