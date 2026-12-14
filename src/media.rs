@@ -721,7 +721,7 @@ fn publish(root: &Path, staged: &Path, id: &str, now: i64) -> Result<(), String>
             directory_size(&entry.path())?,
         ));
     }
-    entries.sort_by_key(|(modified, _, _)| *modified);
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut total: u64 = entries.iter().map(|(_, _, size)| size).sum();
     let available: u64 = entries
         .iter()
