@@ -176,6 +176,36 @@ async fn actual_over_budget_evicts_only_oldest_necessary_and_cache_hits_refresh_
 }
 
 #[tokio::test]
+async fn equal_age_completed_media_eviction_uses_post_id_order() {
+    let store = TestStore::new();
+    for id in ["t3_zulu", "t3_alpha", "t3_middle", "t3_last"] {
+        store.resident(id, 128 * MIB);
+        old_directory(&store.media().join(id), 42);
+    }
+    let modified = std::fs::metadata(store.media().join("t3_zulu"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    for id in ["t3_alpha", "t3_middle", "t3_last"] {
+        assert_eq!(
+            std::fs::metadata(store.media().join(id))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified,
+            "all residents must have equal LRU timestamps"
+        );
+    }
+    media::download(store.media(), store.tools(MIB, true), &thread("t3_new"))
+        .await
+        .unwrap();
+    assert!(!store.media().join("t3_alpha").exists());
+    for id in ["t3_zulu", "t3_middle", "t3_last", "t3_new"] {
+        assert!(store.media().join(id).exists(), "{id}");
+    }
+}
+
+#[tokio::test]
 async fn failed_downloader_preserves_old_and_other_completed_media_and_cleans_staging() {
     let store = TestStore::new();
     let old = store.resident("t3_replace", MIB);

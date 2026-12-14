@@ -688,6 +688,13 @@ fn directory_size(directory: &Path) -> Result<u64, String> {
 
 static PUBLICATION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn eviction_order(
+    a: &(Option<std::time::SystemTime>, String, u64),
+    b: &(Option<std::time::SystemTime>, String, u64),
+) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+}
+
 fn publish(root: &Path, staged: &Path, id: &str, now: i64) -> Result<(), String> {
     let _guard = PUBLICATION_GATE.lock().map_err(|e| e.to_string())?;
     let directory = root.join(id);
@@ -721,7 +728,7 @@ fn publish(root: &Path, staged: &Path, id: &str, now: i64) -> Result<(), String>
             directory_size(&entry.path())?,
         ));
     }
-    entries.sort_by_key(|(modified, _, _)| *modified);
+    entries.sort_unstable_by(eviction_order);
     let mut total: u64 = entries.iter().map(|(_, _, size)| size).sum();
     let available: u64 = entries
         .iter()
@@ -999,6 +1006,31 @@ pub async fn download(
     }
     cached(&root.join(&thread.id), &sources(thread))
         .ok_or("Completed media became unavailable".into())
+}
+
+#[cfg(test)]
+mod eviction_order_tests {
+    use super::*;
+
+    #[test]
+    fn orders_by_timestamp_then_literal_id() {
+        let timestamp = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let older = std::time::UNIX_EPOCH + Duration::from_secs(99);
+        let mut entries = [
+            (Some(timestamp), "t3_z".to_string(), 1),
+            (Some(timestamp), "t3_a".to_string(), 1),
+        ];
+        entries.sort_unstable_by(eviction_order);
+        assert_eq!(entries[0].1, "t3_a");
+        assert_eq!(entries[1].1, "t3_z");
+
+        let mut entries = [
+            (Some(timestamp), "t3_a".to_string(), 1),
+            (Some(older), "t3_z".to_string(), 1),
+        ];
+        entries.sort_unstable_by(eviction_order);
+        assert_eq!(entries[0].1, "t3_z");
+    }
 }
 
 #[cfg(test)]
