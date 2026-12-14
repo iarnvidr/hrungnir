@@ -67,6 +67,14 @@ fn cli_media_status_is_read_only_inventory() {
         assert!(std::fs::read_dir(&working).unwrap().next().is_none());
     }
 
+    let output = Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
+        .args(["--cli", "--data-dir", "-scratch", "doctor"])
+        .current_dir(&working)
+        .output()
+        .unwrap();
+    let _ = media_json(output);
+    assert!(working.join("-scratch/cache.sqlite").is_file());
+
     let media = root.join("media");
     std::fs::create_dir_all(&media).unwrap();
     assert_eq!(
@@ -83,6 +91,8 @@ fn cli_media_status_is_read_only_inventory() {
     std::fs::write(post.join("nested/ignored"), b"nested").unwrap();
     std::fs::create_dir_all(media.join("invalid")).unwrap();
     std::fs::write(media.join("invalid/ignored"), b"invalid").unwrap();
+    std::fs::create_dir_all(media.join("t3_")).unwrap();
+    std::fs::write(media.join("t3_/ignored"), b"no suffix").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -92,12 +102,22 @@ fn cli_media_status_is_read_only_inventory() {
         symlink(outside.join("asset.bin"), post.join("link")).unwrap();
         symlink(&outside, media.join("t3_linked")).unwrap();
     }
+    let sorted_entries = |path: &std::path::Path| {
+        let mut entries: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let before = (sorted_entries(&media), sorted_entries(&post));
     assert_eq!(
         media_json(cli_media(&root, status)),
         serde_json::json!({
             "status": "inventory", "file_count": 2, "logical_bytes": 8,
         })
     );
+    assert_eq!((sorted_entries(&media), sorted_entries(&post)), before);
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     std::fs::remove_dir_all(parent).unwrap();
 }

@@ -62,7 +62,7 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
         return Ok(());
     }
     let root = if args.first().map(String::as_str) == Some("--data-dir") {
-        if args.len() < 3 || args[1].is_empty() || args[1].starts_with('-') {
+        if args.len() < 3 || args[1].is_empty() || args[1].starts_with("--") {
             return Err(HELP.into());
         }
         let path = PathBuf::from(args.remove(1));
@@ -205,6 +205,7 @@ fn media_inventory(root: &Path) -> Result<serde_json::Value> {
 
 fn valid_media_id(id: &str) -> bool {
     id.starts_with("t3_")
+        && id.len() > 3
         && id.len() <= 128
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
