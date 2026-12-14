@@ -8,6 +8,91 @@ fn run(db: &std::path::Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn cli_media(root: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_reddit-offline"))
+        .args(["--cli", "--data-dir"])
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn media_json(output: Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_media_status_is_read_only_inventory() {
+    let parent = std::env::temp_dir().join(format!("reddit-cli-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    let root = parent.join("data");
+    let status = &["media", "status"];
+    assert_eq!(
+        media_json(cli_media(&root, status)),
+        serde_json::json!({
+            "status": "missing", "file_count": 0, "logical_bytes": 0,
+        })
+    );
+    assert!(!root.exists());
+    for args in [&["media"][..], &["media", "invalid"], &["media", "status", "extra"]] {
+        assert!(!cli_media(&root, args).status.success());
+        assert!(!root.exists());
+    }
+
+    let media = root.join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    assert_eq!(
+        media_json(cli_media(&root, status)),
+        serde_json::json!({
+            "status": "inventory", "file_count": 0, "logical_bytes": 0,
+        })
+    );
+    let post = media.join("t3_fixture");
+    std::fs::create_dir_all(post.join("nested")).unwrap();
+    std::fs::write(post.join("asset.bin"), b"abc").unwrap();
+    std::fs::write(post.join("partial.tmp"), b"12345").unwrap();
+    std::fs::write(post.join("complete.json"), b"marker").unwrap();
+    std::fs::write(post.join("nested/ignored"), b"nested").unwrap();
+    std::fs::create_dir_all(media.join("invalid")).unwrap();
+    std::fs::write(media.join("invalid/ignored"), b"invalid").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = parent.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("asset.bin"), b"outside").unwrap();
+        symlink(outside.join("asset.bin"), post.join("link")).unwrap();
+        symlink(&outside, media.join("t3_linked")).unwrap();
+    }
+    assert_eq!(
+        media_json(cli_media(&root, status)),
+        serde_json::json!({
+            "status": "inventory", "file_count": 2, "logical_bytes": 8,
+        })
+    );
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_media_status_rejects_symlinked_media_root() {
+    let parent = std::env::temp_dir().join(format!("reddit-cli-media-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    let root = parent.join("data");
+    let target = parent.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("media")).unwrap();
+    assert!(!cli_media(&root, &["media", "status"]).status.success());
+    std::fs::remove_dir_all(parent).unwrap();
+}
+
 #[test]
 fn cli_import_restore_prune_and_cache_miss() {
     let db = std::env::temp_dir().join(format!("reddit-offline-cli-{}.sqlite", std::process::id()));

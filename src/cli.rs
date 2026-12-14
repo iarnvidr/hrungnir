@@ -17,6 +17,7 @@ const HELP: &str = "Hrungnir --cli [--data-dir DIR] COMMAND\n\
   search QUERY | read ID | cache settings [HOURS] | doctor\n\
   fetch-reddit SUBREDDIT [--sort hot|new|top|rising] [--period PERIOD]\n\
   search-reddit QUERY [--subreddit NAME] [--sort relevance|new|top|comments] [--period PERIOD]\n\
+  media status\n\
   diagnostics export FILE.zip\n\
 Live Reddit commands use the native Tauri/WKWebView worker; `search QUERY` stays local.\n\
 Saved library items default to keep forever. Downloads occur only for an explicit save-url.\n";
@@ -70,6 +71,12 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
     } else {
         default_root()?
     };
+    if args.first().map(String::as_str) == Some("media") {
+        return match args.as_slice() {
+            [_, action] if action == "status" => print_json(media_inventory(&root.join("media"))?),
+            _ => Err(HELP.into()),
+        };
+    }
     std::fs::create_dir_all(&root)?;
     let strings: Vec<_> = args.iter().map(String::as_str).collect();
     // ZIP handlers own preflight and open the cache without expiring it.
@@ -149,6 +156,49 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
         _ => return Err(HELP.into()),
     };
     print_json(value)
+}
+
+fn media_inventory(root: &Path) -> Result<serde_json::Value> {
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if !metadata.is_dir() => return Err("media root is not a directory".into()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({"status": "missing", "file_count": 0, "logical_bytes": 0}));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let (mut file_count, mut logical_bytes) = (0_u64, 0_u64);
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(valid_media_id) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        for child in std::fs::read_dir(entry.path())? {
+            let child = child?;
+            if child.file_name() == "complete.json" {
+                continue;
+            }
+            let metadata = std::fs::symlink_metadata(child.path())?;
+            if metadata.is_file() {
+                file_count = file_count.checked_add(1).ok_or("media file count overflow")?;
+                logical_bytes = logical_bytes
+                    .checked_add(metadata.len())
+                    .ok_or("media byte count overflow")?;
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "status": "inventory",
+        "file_count": file_count,
+        "logical_bytes": logical_bytes,
+    }))
+}
+
+fn valid_media_id(id: &str) -> bool {
+    id.starts_with("t3_")
+        && id.len() <= 128
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn print_json(value: serde_json::Value) -> Result<()> {
