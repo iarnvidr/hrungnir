@@ -619,6 +619,38 @@ fn post_page_reads_nested_comments_and_ignores_related_posts() {
 }
 
 #[test]
+fn post_page_preserves_explicit_comment_markers_and_nested_graph() {
+    let nested = comment("child", Some("t1_deleted"), "alice", 1, "child survives", "");
+    let deleted = comment("deleted", None, "[deleted]", 0, "[deleted]", &nested);
+    let removed = comment("removed", None, "bob", 0, "[removed]", "");
+    // The parent has no own body slot. Neither its author nor its descendant's
+    // body is evidence of a body for the parent.
+    let own_reply = comment("reply", Some("t1_bodyless"), "carol", 1, "reply owns this text", "");
+    let bodyless = format!(
+        r#"<shreddit-comment thingid="t1_bodyless" postid="t3_a1" author="[deleted]">{own_reply}</shreddit-comment>"#
+    );
+    let html = format!(
+        "{}<shreddit-comment-tree>{deleted}{removed}{bodyless}</shreddit-comment-tree>",
+        post("a1", "soccer", "text", "", "")
+    );
+    let page = reddit_html::parse(response("/r/soccer/comments/a1/story_a1/", &html)).unwrap();
+    let thread = &page.threads[0];
+    assert_eq!(thread.comment_count, Some(7));
+    assert_eq!(thread.comments.len(), 4);
+    assert_eq!(thread.comments_status.as_deref(), Some("partial_proxy"));
+    let comments: Vec<_> = thread.comments.iter().map(|comment| (
+        comment.id.as_str(), comment.parent_id.as_str(),
+        comment.source_parent_id.as_deref(), comment.body.as_str()
+    )).collect();
+    assert_eq!(comments, [
+        ("t1_deleted", "t3_a1", None, "[deleted]"),
+        ("t1_child", "t1_deleted", None, "child survives"),
+        ("t1_removed", "t3_a1", None, "[removed]"),
+        ("t1_reply", "t3_a1", Some("t1_bodyless"), "reply owns this text"),
+    ]);
+}
+
+#[test]
 fn post_page_keeps_the_comment_prefix_within_the_original_body_budget() {
     let body = "x".repeat(3000);
     let comments = (0..170)
