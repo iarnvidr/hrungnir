@@ -27,6 +27,7 @@ hrungnir --cli groups list
 hrungnir --cli groups put "$HOME/Desktop/football-group.json"
 hrungnir --cli cache settings 72
 hrungnir --cli doctor
+hrungnir --cli media status
 ```
 
 Replace example URLs/IDs with the chosen item. `library save` protects an already-cached post; `save-url` downloads one explicitly selected linked article/video/image. Saves default to forever. `library remove ID` releases library membership/protection without immediately deleting files. `groups delete ID` removes the policy and membership, returning those subreddits to global defaults.
@@ -50,6 +51,8 @@ Use JSON `null` instead of hours for forever. Each subreddit can belong to one g
 Before running either ZIP command (`library export` or `library import`), quit the desktop app and make sure no other process writes to the same data directory until the command finishes. Neither command takes a cross-process lock on the data directory. Export and import reject listed zero-byte media files; the import rule also applies to legacy schema-1 ZIPs. Linked articles with no images and metadata-only entries with no bundled media are still supported. See [Library import and export](LIBRARY.md#import-and-export) for details.
 
 Link imports accept an array of HTTPS URL strings or `{"items":[{"url":"https://example.org/story","title":"Story"}]}`, plus Netscape bookmark HTML. The optional collection applies to the imported list. These are bookmarks, not downloaded articles; import reports `downloads_started: 0`. JSON/HTML imports are limited to 4 MiB/10,000 entries.
+
+`media status` is a read-only standalone command (not available with `--running`). It returns `status`, `file_count`, and `logical_bytes` for the selected data directory’s `media` folder. A missing folder reports `"missing"` and zero counts; an existing folder reports `"inventory"`. Counts include direct regular files, even partial or stale ones, in directories named `t3_` plus a nonempty ASCII alphanumeric/underscore suffix, at most 128 bytes total (including matching linked saves), excluding `complete.json`, symlink entries, and nested files. A symlinked `media` folder is an error. This is not a playback-readiness check or a measure of total disk use. Quit the app and stop other writers before inspection; it is not an atomic snapshot. The command does not create directories or open SQLite. Standalone mode defaults to the production profile even in development builds; use `--data-dir DIR` or `HRUNGNIR_DATA_DIR` to inspect an isolated development profile.
 
 The default data directory is the installed app's existing identifier namespace. In running mode, the client uses the same default resolver as the desktop app, including the identifier compiled into that build (so development and production builds are separate). To select a nondefault running endpoint, pass `--data-dir DIR` or set `HRUNGNIR_DATA_DIR` to the data directory used by that app instance. `--data-dir` takes precedence over the environment variable. Both overrides also apply to local and live CLI commands. To work on an isolated library:
 
