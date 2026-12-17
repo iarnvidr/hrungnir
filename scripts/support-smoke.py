@@ -25,7 +25,7 @@ session = None
 LAST_INVOKE_MS = None
 
 
-def request(method, path, body=None):
+def request(method, path, body=None, *, timeout=30):
     request_body = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(
         WEBDRIVER + path,
@@ -34,7 +34,7 @@ def request(method, path, body=None):
         method=method,
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             payload = json.load(response)
             return payload.get("value", payload) if isinstance(payload, dict) else payload
     except urllib.error.HTTPError as error:
@@ -113,10 +113,10 @@ def start_app(args=None):
     )
 
 
-def stop_app():
+def stop_app(*, timeout=30):
     global session
     if session:
-        request("DELETE", f"/session/{session}")
+        request("DELETE", f"/session/{session}", timeout=timeout)
         session = None
 
 
