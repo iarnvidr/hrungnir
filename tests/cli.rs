@@ -141,6 +141,18 @@ fn cli_media_status_can_inspect_one_id() {
     for id in ["t3_", "../t3_selected", "t3_selected/../other", "t3_selected\\other"] {
         assert!(!cli_media(&root, &["media", "status", id]).status.success());
     }
+    assert!(!cli_media(&root, &["media", "status", "t3_one", "t3_two"])
+        .status
+        .success());
+    let max_id = format!("t3_{}", "a".repeat(125));
+    let too_long_id = format!("t3_{}", "a".repeat(126));
+    assert_eq!(max_id.len(), 128);
+    assert_eq!(too_long_id.len(), 129);
+    let report = media_json(cli_media(&root, &["media", "status", &max_id]));
+    assert_eq!(report["post_id"].as_str(), Some(max_id.as_str()));
+    assert!(!cli_media(&root, &["media", "status", &too_long_id])
+        .status
+        .success());
     assert_eq!(media_json(cli_media(&root, selected)), missing);
     assert!(!root.exists());
 
@@ -149,6 +161,9 @@ fn cli_media_status_can_inspect_one_id() {
     std::fs::write(other.join("asset.bin"), b"not selected").unwrap();
     assert_eq!(media_json(cli_media(&root, selected)), missing);
     let post = root.join("media/t3_selected");
+    std::fs::write(&post, b"not a directory").unwrap();
+    assert!(!cli_media(&root, selected).status.success());
+    std::fs::remove_file(&post).unwrap();
     std::fs::create_dir(&post).unwrap();
     assert_eq!(
         media_json(cli_media(&root, selected)),

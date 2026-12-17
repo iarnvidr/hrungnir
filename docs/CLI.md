@@ -27,7 +27,8 @@ hrungnir --cli groups list
 hrungnir --cli groups put "$HOME/Desktop/football-group.json"
 hrungnir --cli cache settings 72
 hrungnir --cli doctor
-hrungnir --cli media status [POST_ID]
+hrungnir --cli media status
+hrungnir --cli media status t3_example
 ```
 
 Replace example URLs/IDs with the chosen item. `library save` protects an already-cached post; `save-url` downloads one explicitly selected linked article/video/image. Saves default to forever. `library remove ID` releases library membership/protection without immediately deleting files. `groups delete ID` removes the policy and membership, returning those subreddits to global defaults.
