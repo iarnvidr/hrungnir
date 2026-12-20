@@ -4643,7 +4643,8 @@
       button.addEventListener('click', () => {
         activeSubreddit = name;
         ui.input.value = `/r/${name}`;
-        $('#search-scope').value = 'subreddit';
+        $('#search-scope').value = redditSearch?.feed ? 'feed' : 'subreddit';
+        $('#search-smart').disabled = Boolean(redditSearch?.feed);
         void submitHeaderSearch();
       });
       container.append(button);

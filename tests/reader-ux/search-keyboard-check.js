@@ -185,10 +185,13 @@ async (page) => {
     'live feed did not retain the selected community');
   await page.locator('#search-scope').selectOption('popular');
   await page.waitForFunction(() => document.querySelector('#thread-count').textContent === '2 of 53 posts');
+  await page.locator('#search-communities button[data-subreddit="soccer"]').click();
+  await page.waitForFunction(() => document.querySelector('#thread-count').textContent === '1 of 53 posts');
+  assert(await page.locator('#search-scope').inputValue() === 'feed', 'community refinement changed search provider');
   assert(await page.evaluate(() => window.__ux.calls.filter(c => c.command === 'search_reddit').length) === deniedCalls + 1,
     'scanning fresh posts retried Reddit search');
   await page.evaluate(() => { window.__ux.search.rows = []; });
-  await page.locator('#search-scope').selectOption('feed');
+  await page.locator('#search-scope').selectOption('popular');
   await page.waitForFunction(() => document.querySelector('#empty-state').textContent.includes('No matches in 53 live posts'));
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'live search controls overflow narrow window');
   return {passed: ['typing safety', 'focus without fetch', 'flair-filtered navigation', 'comment tree hjkl', 'redraw preserves comment state', 'subreddit hjkl', 'search-result navigation', 'search scopes and match modes', 'downloaded comment search without network', 'Escape preserves query', 'shortcut help', 'empty/error/retry states', 'narrow search layout']};
