@@ -4982,6 +4982,9 @@
       event.preventDefault();
       void submitHeaderSearch();
     });
+    $('.search-options').addEventListener('toggle', (event) => {
+      if (event.currentTarget.open) cancelCacheSearch({ hide: true });
+    });
     $('#search-web').addEventListener('click', () => {
       document.querySelector('.search-options').open = false;
       cancelCacheSearch({ hide: true });
