@@ -1,6 +1,6 @@
 # Apple Silicon build and acceptance
 
-Version 0.6.15 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
+Version 0.6.16 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
 
 Install in Applications to register `hrungnir://open?url=…` links. Direct delivery also uses `open -a Hrungnir 'https://www.reddit.com/r/soccer/'`; see [app links](APP_LINKS.md). Native Mac Launch Services, cold/running delivery and window focus remain acceptance items; Linux tests and packaged scheme metadata do not prove those Mac behaviors.
 
@@ -15,7 +15,7 @@ The user's 0.5.2 Mac screenshot and support ZIP now establish launch, local read
 The archive is ad-hoc signed, not Developer ID signed or notarized. Ad-hoc signing is not a Gatekeeper approval or notarization. The updater signature verifies update packages only; it is separate from the app's code signature and notarization. macOS may require approval in Privacy & Security. On the destination Mac:
 
 ```sh
-shasum -a 256 Hrungnir-0.6.15-macos-arm64.zip
+shasum -a 256 Hrungnir-0.6.16-macos-arm64.zip
 codesign --verify --deep --strict --verbose=2 'Hrungnir.app'
 open 'Hrungnir.app'
 ```

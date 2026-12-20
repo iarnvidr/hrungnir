@@ -143,11 +143,18 @@ async (page) => {
   await page.locator('#tab-browse').click();
   if (!(await page.evaluate(() => window.__ux.search.pageCalls.length))) await page.locator('#listing-load-more').click();
   await page.waitForFunction(() => typeof window.__ux.search.releasePage === 'function');
-  await page.evaluate(() => { window.scrollTo(0, 0); window.__ux.search.releasePage(); });
+  await page.evaluate(() => {
+    window.__ux.focusedRow = document.querySelector('.thread-item .thread-open');
+    window.__ux.focusedRow.focus({ preventScroll: true });
+    window.scrollTo(0, 120);
+    window.__ux.search.releasePage();
+  });
   await page.waitForFunction(() => document.querySelector('#listing-pagination-status').textContent.includes('Could not load more posts'));
+  assert((await page.locator('#listing-pagination-status').innerText()).includes('Reddit acquisition timed out'), 'missing continuation was reported as an exhausted listing');
+  assert(await page.evaluate(() => document.activeElement === window.__ux.focusedRow), 'pagination timeout lost focus on the existing row');
   assert(await page.locator('.thread-item').count() === 25, 'pagination failure removed existing posts');
   assert((await page.locator('#current-subreddit').innerText()).includes('Posts in r/space'), 'pagination failure changed the selected listing');
-  assert(await page.evaluate(() => window.scrollY) === 0, 'pagination failure changed the user scroll position');
+  assert(await page.evaluate(() => window.scrollY) === 120, 'pagination failure changed the user scroll position');
   assert(await page.locator('#listing-load-more').innerText() === 'Retry loading more posts', 'pagination failure has no retry action');
   await page.evaluate(() => { window.__ux.search.pageError = false; });
   await page.locator('#listing-load-more').click();

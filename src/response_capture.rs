@@ -40,6 +40,9 @@ pub struct CaptureFailure {
     pub generation: u64,
     pub error: String,
     pub retryable: bool,
+    /// Only the path is needed to associate a failed document with a navigation.
+    /// Never put request queries or response bodies into errors.
+    pub document_path: Option<String>,
 }
 
 #[derive(Default)]
@@ -53,8 +56,11 @@ pub struct CaptureStats {
     pub last_status: AtomicU64,
 }
 
-#[derive(Clone)]
-struct PublicDns;
+#[derive(Clone, Default)]
+struct PublicDns {
+    #[cfg(test)]
+    fixture: Option<SocketAddr>,
+}
 impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name> for PublicDns {
     type Response = std::vec::IntoIter<SocketAddr>;
     type Error = std::io::Error;
@@ -64,6 +70,12 @@ impl tower_service::Service<hyper_util::client::legacy::connect::dns::Name> for 
         Poll::Ready(Ok(()))
     }
     fn call(&mut self, name: hyper_util::client::legacy::connect::dns::Name) -> Self::Future {
+        #[cfg(test)]
+        if let Some(address) = self.fixture {
+            assert_eq!(name.as_str(), "www.reddit.com");
+            assert!(address.ip().is_loopback());
+            return Box::pin(async move { Ok(vec![address].into_iter()) });
+        }
         let host = name.as_str().to_owned();
         Box::pin(async move {
             let addresses: Vec<_> = tokio::net::lookup_host((host.as_str(), 0))
@@ -90,16 +102,28 @@ impl CaptureForwarder {
         sender: mpsc::Sender<CapturedResponse>,
         failures: mpsc::Sender<CaptureFailure>,
     ) -> std::io::Result<Self> {
+        Self::with_resolver(
+            sender,
+            failures,
+            PublicDns::default(),
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        )
+    }
+
+    fn with_resolver(
+        sender: mpsc::Sender<CapturedResponse>,
+        failures: mpsc::Sender<CaptureFailure>,
+        dns: PublicDns,
+        roots: rustls::RootCertStore,
+    ) -> std::io::Result<Self> {
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(std::io::Error::other)?
-        .with_root_certificates(rustls::RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        ))
+        .with_root_certificates(roots)
         .with_no_client_auth();
-        let mut http = HttpConnector::new_with_resolver(PublicDns);
+        let mut http = HttpConnector::new_with_resolver(dns);
         http.enforce_http(false);
         http.set_connect_timeout(Some(std::time::Duration::from_secs(15)));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
@@ -156,6 +180,7 @@ impl CaptureForwarder {
                         generation,
                         error: message.clone(),
                         retryable,
+                        document_path: None,
                     })
                     .is_ok();
                 crate::diagnostics::event(
@@ -187,7 +212,7 @@ impl CaptureForwarder {
     ) -> Result<Response<ResponseBody>, Infallible> {
         self.stats.requests.fetch_add(1, Ordering::Relaxed);
         let (mut parts, body) = request.into_parts();
-        let path = parts.uri.path();
+        let path = parts.uri.path().to_owned();
         let source_route = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         if !request_allowed(&parts.method, &parts.uri, search_target.as_deref()) {
             return Ok(error_response(
@@ -203,6 +228,8 @@ impl CaptureForwarder {
         );
         let target = format!("https://www.reddit.com{source_route}");
         let capture = parts.method == Method::GET;
+        let document = capture && !search_partial
+            && crate::browsing::public_content_path(parts.uri.path());
         strip_hop_headers(&mut parts.headers);
         parts.headers.insert(
             hyper::header::HOST,
@@ -240,6 +267,8 @@ impl CaptureForwarder {
                         generation,
                         "Reddit search continuation request failed",
                     );
+                } else if document {
+                    self.fail_document(generation, &path, "Reddit request failed before response headers");
                 }
                 crate::diagnostics::event(
                     "proxy.upstream_failed",
@@ -267,14 +296,10 @@ impl CaptureForwarder {
             .headers
             .get(hyper::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok());
-        let html = if search_partial {
-            accepts_search_fragment(parts.status, content_type)
-        } else {
-            content_type.is_some_and(|v| {
-                let v = v.to_ascii_lowercase();
-                v.contains("text/html") || v.contains("text/vnd.reddit.partial+html")
-            })
-        };
+        let html = accepts_html_response(parts.status, content_type);
+        if document && (parts.status.is_client_error() || parts.status.is_server_error()) {
+            self.fail_document(generation, &path, &format!("Reddit returned HTTP {}", parts.status));
+        }
         if search_partial && !html {
             // Do not hand WebKit redirects or non-HTML responses for this
             // exact-target load. Let the caller retry its original cursor.
@@ -308,7 +333,7 @@ impl CaptureForwarder {
             hyper::header::HeaderValue::from_static("no-store"),
         );
         let inner = body.map_err(|e| Box::new(e) as BoxError).boxed_unsync();
-        let body = if capture && html && parts.status == StatusCode::OK {
+        let body = if capture && html {
             let stats = self.stats.clone();
             let sender = self.sender.clone();
             TeeBody {
@@ -345,11 +370,21 @@ impl CaptureForwarder {
             generation,
             error: message.into(),
             retryable: false,
+            document_path: None,
+        });
+    }
+
+    fn fail_document(&self, generation: u64, path: &str, message: &str) {
+        let _ = self.failures.try_send(CaptureFailure {
+            generation,
+            error: format!("{message}; cached content is preserved"),
+            retryable: false,
+            document_path: Some(path.to_owned()),
         });
     }
 }
 
-fn accepts_search_fragment(status: StatusCode, content_type: Option<&str>) -> bool {
+fn accepts_html_response(status: StatusCode, content_type: Option<&str>) -> bool {
     status == StatusCode::OK
         && content_type.is_some_and(|value| {
             let mime = value.split(';').next().unwrap_or_default().trim();
@@ -486,6 +521,9 @@ impl Body for TeeBody {
 }
 
 #[cfg(test)]
+mod pipeline_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
@@ -528,12 +566,12 @@ mod tests {
         };
 
         let mime = "Text/Vnd.Reddit.Partial+HTML; charset=utf-8";
-        assert!(accepts_search_fragment(StatusCode::OK, Some(mime)));
-        assert!(accepts_search_fragment(StatusCode::OK, Some("text/html")));
-        assert!(!accepts_search_fragment(StatusCode::FOUND, Some(mime)));
-        assert!(!accepts_search_fragment(StatusCode::PARTIAL_CONTENT, Some(mime)));
-        assert!(!accepts_search_fragment(StatusCode::OK, Some("text/html-extra")));
-        assert!(!accepts_search_fragment(StatusCode::OK, None));
+        assert!(accepts_html_response(StatusCode::OK, Some(mime)));
+        assert!(accepts_html_response(StatusCode::OK, Some("text/html")));
+        assert!(!accepts_html_response(StatusCode::FOUND, Some(mime)));
+        assert!(!accepts_html_response(StatusCode::PARTIAL_CONTENT, Some(mime)));
+        assert!(!accepts_html_response(StatusCode::OK, Some("text/html-extra")));
+        assert!(!accepts_html_response(StatusCode::OK, None));
 
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(mime));

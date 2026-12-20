@@ -48,6 +48,7 @@ func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (
 		WithExec([]string{"cargo", "clippy", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--all-targets"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "local_api"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "browser_api"}).
+		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "browser::listing_"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "focused_comment_tests"}).
 		WithExec([]string{"cargo", "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "search_pages::tests"})
 

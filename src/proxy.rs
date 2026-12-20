@@ -1,6 +1,7 @@
 //! Per-launch loopback acquisition proxy. Public www Reddit HTML is captured
 //! from HTTPS responses; asset hosts remain bounded, uncaptured tunnels.
 use serde::Serialize;
+use crate::response_capture::{CaptureFailure, CaptureForwarder, CapturedResponse};
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -64,14 +65,21 @@ pub fn allowed_host(host: &str) -> bool {
 
 impl BrowserProxy {
     pub async fn start() -> std::io::Result<Self> {
-        Self::start_inner(None).await
+        Self::start_inner(None, CaptureForwarder::new).await
     }
 
     pub async fn start_capture(directory: &std::path::Path) -> std::io::Result<Self> {
-        Self::start_inner(Some(Arc::new(crate::ca::Ca::load_or_create(directory)?))).await
+        let ca = Arc::new(crate::ca::Ca::load_or_create(directory)?);
+        Self::start_inner(Some(ca), CaptureForwarder::new).await
     }
 
-    async fn start_inner(ca: Option<Arc<crate::ca::Ca>>) -> std::io::Result<Self> {
+    pub(crate) async fn start_inner(
+        ca: Option<Arc<crate::ca::Ca>>,
+        forwarder: impl FnOnce(
+            tokio::sync::mpsc::Sender<CapturedResponse>,
+            tokio::sync::mpsc::Sender<CaptureFailure>,
+        ) -> std::io::Result<CaptureForwarder>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let (acquisition, _) = watch::channel(Acquisition {
             generation: 0,
@@ -81,10 +89,7 @@ impl BrowserProxy {
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         let (failure_sender, failure_receiver) = tokio::sync::mpsc::channel(8);
         let forwarder = if ca.is_some() {
-            Some(Arc::new(crate::response_capture::CaptureForwarder::new(
-                sender,
-                failure_sender,
-            )?))
+            Some(Arc::new(forwarder(sender, failure_sender)?))
         } else {
             None
         };
