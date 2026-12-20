@@ -1808,7 +1808,13 @@ fn main() {
             app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
             app
         };
-        app.run(|_, _| {});
+        app.run(|_, event| {
+            // Worker teardown also happens between pages and before CLI output.
+            // Only the explicit app.exit(code) after printing should end the run.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+            }
+        });
         return;
     }
     app.run(|handle, event| {
