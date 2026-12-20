@@ -3626,7 +3626,17 @@
   }
 
   async function interactiveSearch(query, subreddit) {
-    try { await invoke('interactive_search', { query, subreddit }); }
+    if (!query) {
+      ui.cacheSearch.focus();
+      setFeedback('Enter words to search for on DuckDuckGo.', true);
+      return;
+    }
+    try {
+      const label = await invoke('interactive_search', { query, subreddit });
+      const back = $('#search-web-back');
+      back.dataset.window = label;
+      back.hidden = false;
+    }
     catch (error) { toast(`Could not open DuckDuckGo. ${explainError(error)}`); }
   }
 
@@ -3778,7 +3788,7 @@
             }
             const web = element('button', 'button secondary search-web', 'Search Reddit via DuckDuckGo');
             web.type = 'button';
-            web.addEventListener('click', () => searchWeb(normalizedQuery, subreddit));
+            web.addEventListener('click', () => void interactiveSearch(normalizedQuery, subreddit));
             ui.feedback.append(web);
           }
         }
@@ -4973,6 +4983,17 @@
       void submitHeaderSearch();
     });
     $('#search-web').addEventListener('click', () => {
+      document.querySelector('.search-options').open = false;
+      cancelCacheSearch({ hide: true });
+      void interactiveSearch(ui.cacheSearch.value.trim(), searchCommunity());
+    });
+    $('#search-web-back').addEventListener('click', async (event) => {
+      const back = event.currentTarget;
+      document.querySelector('.search-options').open = false;
+      try { await invoke('show_search_results', { label: back.dataset.window }); }
+      catch (error) { back.hidden = true; toast(explainError(error)); }
+    });
+    $('#search-web-inline').addEventListener('click', () => {
       document.querySelector('.search-options').open = false;
       cancelCacheSearch({ hide: true });
       searchWeb(ui.cacheSearch.value.trim(), searchCommunity());

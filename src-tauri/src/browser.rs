@@ -179,6 +179,7 @@ struct Progress {
     error: Option<String>,
     document_failure: Option<String>,
     corrected_listing_case: bool,
+    corrected_post_title: bool,
     rejected_path: Option<String>,
     captured: bool,
     native_capture_closed: bool,
@@ -226,6 +227,25 @@ fn receive_focused_capture(
 impl Progress {
     fn accepts_capture(&self, generation: u64) -> bool {
         self.generation == generation && !self.url.is_empty()
+    }
+
+    fn corrected_post_url(
+        &mut self,
+        generation: u64,
+        title: &reddit_offline::reddit_html::PostTitlePath,
+    ) -> Option<tauri::Url> {
+        if !self.accepts_capture(generation) || self.corrected_post_title || self.focused.is_some()
+            || self.captured || self.error.is_some() || self.native_capture_closed
+        {
+            return None;
+        }
+        let mut requested = tauri::Url::parse(&self.page_scope).ok()?;
+        if requested.path() != title.from || tauri::Url::parse(&self.url).ok()?.path() != title.from {
+            return None;
+        }
+        requested.set_path(&title.path);
+        self.corrected_post_title = true;
+        Some(requested)
     }
 
     fn corrected_listing_url(
@@ -593,17 +613,23 @@ impl Browser {
                             reddit_offline::reddit_html::parse_native(response)
                         };
                         if let Err(error) = &parsed {
-                            if let Some(spelling) = error.downcast_ref::<reddit_offline::reddit_html::ListingCase>() {
-                                let target = browser.progress.lock().unwrap_or_else(|e| e.into_inner())
-                                    .corrected_listing_url(generation, spelling);
-                                if let Some(target) = target {
-                                    if let Some(worker) = browser.app.get_webview_window(WORKER) {
-                                        if let Err(error) = worker.navigate(target) {
-                                            browser.fail_generation(generation, &error.to_string());
-                                        }
-                                    }
-                                    return;
+                            let target = {
+                                let mut progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(spelling) = error.downcast_ref::<reddit_offline::reddit_html::ListingCase>() {
+                                    progress.corrected_listing_url(generation, spelling)
+                                } else if let Some(title) = error.downcast_ref::<reddit_offline::reddit_html::PostTitlePath>() {
+                                    progress.corrected_post_url(generation, title)
+                                } else {
+                                    None
                                 }
+                            };
+                            if let Some(target) = target {
+                                if let Some(worker) = browser.app.get_webview_window(WORKER) {
+                                    if let Err(error) = worker.navigate(target) {
+                                        browser.fail_generation(generation, &error.to_string());
+                                    }
+                                }
+                                return;
                             }
                         }
                         let result = parsed
