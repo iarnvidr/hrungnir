@@ -3692,7 +3692,19 @@
         if (restartVisit !== undefined) {
           redditSearch.restartError = `Could not restart search. ${explainError(error)}`;
         } else {
-          setFeedback(`Could not search ${sourceLabel} for “${normalizedQuery}”. ${explainError(error)}${cached ? '' : sourceTrustFailureHint()}`, true, () => void searchReddit(normalizedQuery, validSort, validPeriod, smart, { subreddit, cached }));
+          const message = explainError(error);
+          const denied = !cached && /HTTP (403|429)\b/.test(message);
+          const fallback = denied ? {
+            label: 'Search all downloaded posts',
+            onClick: () => {
+              ui.cacheSearch.value = normalizedQuery;
+              $('#search-scope').value = 'cache';
+              $('#search-smart').disabled = true;
+              void searchReddit(normalizedQuery, 'relevance', 'all', false);
+            },
+          } : null;
+          setFeedback(`Could not search ${sourceLabel} for “${normalizedQuery}”. ${message}${cached || denied ? '' : sourceTrustFailureHint()}`, true,
+            () => void searchReddit(normalizedQuery, validSort, validPeriod, smart, { subreddit, cached }), fallback);
         }
         if (restartVisit === undefined) setStatus('Reddit search failed', 'error');
       }

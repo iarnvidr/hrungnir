@@ -87,7 +87,7 @@
       }
       if (command === 'search_reddit') {
         if (search.hold) await new Promise(resolve => { search.release = resolve; });
-        if (search.error) throw new Error('Search source unavailable');
+        if (search.error) throw new Error(typeof search.error === 'string' ? search.error : 'Search source unavailable');
         const snapshot = snap(args.subreddit ? search.rows.filter(thread => thread.subreddit === args.subreddit) : search.rows);
         return search.searchPage ? { ...snapshot, search_page: search.searchPage } : snapshot;
       }

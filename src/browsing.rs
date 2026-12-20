@@ -399,8 +399,10 @@ pub fn popular_feed_partial_path(path: &str, query: Option<&str>) -> bool {
                 | "cursor"
                 | "distance"
                 | "navigationSessionId"
+                | "referer"
                 | "sort"
-        ) || value.len() > 1024
+        ) || (key == "referer" && !value.is_empty())
+            || value.len() > 1024
             || value.chars().any(char::is_control)
             || fields.insert(key.into_owned(), value.into_owned()).is_some()
         {

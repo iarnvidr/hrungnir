@@ -123,6 +123,27 @@ mod listing_cursor_tests {
     use super::*;
 
     #[test]
+    fn spelling_correction_keeps_top_period_and_is_once_per_generation() {
+        let scope = "https://www.reddit.com/r/denmark/top/?t=week";
+        let mut progress = Progress {
+            generation: 4,
+            page_scope: scope.into(),
+            url: scope.trim_end_matches("?t=week").into(),
+            ..Progress::default()
+        };
+        let spelling = reddit_offline::reddit_html::ListingCase {
+            path: "/r/denmark/top/".into(),
+            name: "Denmark".into(),
+        };
+        assert!(progress.corrected_listing_url(3, &spelling).is_none());
+        assert_eq!(
+            progress.corrected_listing_url(4, &spelling).unwrap().as_str(),
+            "https://www.reddit.com/r/Denmark/top/?t=week"
+        );
+        assert!(progress.corrected_listing_url(4, &spelling).is_none());
+    }
+
+    #[test]
     fn listing_scope_and_cursor_are_bound_to_community_sort_and_period() {
         let scope = normalize_listing_scope("https://www.reddit.com/r/rust/top/?t=week").unwrap();
         assert_eq!(scope, "https://www.reddit.com/r/rust/top/?t=week");
@@ -157,6 +178,7 @@ struct Progress {
     revision: u64,
     error: Option<String>,
     document_failure: Option<String>,
+    corrected_listing_case: bool,
     rejected_path: Option<String>,
     captured: bool,
     native_capture_closed: bool,
@@ -204,6 +226,32 @@ fn receive_focused_capture(
 impl Progress {
     fn accepts_capture(&self, generation: u64) -> bool {
         self.generation == generation && !self.url.is_empty()
+    }
+
+    fn corrected_listing_url(
+        &mut self,
+        generation: u64,
+        spelling: &reddit_offline::reddit_html::ListingCase,
+    ) -> Option<tauri::Url> {
+        if !self.accepts_capture(generation) || self.corrected_listing_case
+            || self.captured || self.error.is_some() || self.native_capture_closed
+        {
+            return None;
+        }
+        let mut requested = tauri::Url::parse(&self.page_scope).ok()?;
+        if !has_listing_page_path(&self.page_scope)
+            || requested.path() != spelling.path
+            || tauri::Url::parse(&self.url).ok()?.path() != spelling.path
+            || !requested.path().split('/').nth(2)?.eq_ignore_ascii_case(&spelling.name)
+        {
+            return None;
+        }
+        // Keep the original host, sort, period, cursor and acquisition deadline.
+        let sort = requested.path().split('/').nth(3)?;
+        let path = format!("/r/{}/{sort}/", spelling.name);
+        requested.set_path(&path);
+        self.corrected_listing_case = true;
+        Some(requested)
     }
 
     fn awaits_listing_fragment(&self, target: &str) -> bool {
@@ -544,6 +592,20 @@ impl Browser {
                         } else {
                             reddit_offline::reddit_html::parse_native(response)
                         };
+                        if let Err(error) = &parsed {
+                            if let Some(spelling) = error.downcast_ref::<reddit_offline::reddit_html::ListingCase>() {
+                                let target = browser.progress.lock().unwrap_or_else(|e| e.into_inner())
+                                    .corrected_listing_url(generation, spelling);
+                                if let Some(target) = target {
+                                    if let Some(worker) = browser.app.get_webview_window(WORKER) {
+                                        if let Err(error) = worker.navigate(target) {
+                                            browser.fail_generation(generation, &error.to_string());
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
                         let result = parsed
                             .map_err(|error| error.to_string())
                             .and_then(|capture| {

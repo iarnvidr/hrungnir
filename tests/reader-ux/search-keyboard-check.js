@@ -159,5 +159,15 @@ async (page) => {
   assert(options.x >= 0 && options.x + options.width <= 500, 'search options extend outside the window');
   await page.locator('.search-options summary').click();
   await page.screenshot({path: '/tmp/hrungnir-search-keyboard.png'});
+  await page.evaluate(() => { window.__ux.search.error = 'Reddit returned HTTP 403 Forbidden'; });
+  await search.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#reader-feedback .feedback-action')?.textContent === 'Search all downloaded posts');
+  const deniedCalls = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').length);
+  await page.locator('#reader-feedback .feedback-action').click();
+  await page.waitForFunction(() => document.querySelectorAll('#thread-list .cache-search-hit').length === 1);
+  assert(await page.locator('#search-scope').inputValue() === 'cache', 'denied search did not switch to the chosen local scope');
+  assert(await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').length) === deniedCalls,
+    'local recovery retried the denied live request');
   return {passed: ['typing safety', 'focus without fetch', 'flair-filtered navigation', 'comment tree hjkl', 'redraw preserves comment state', 'subreddit hjkl', 'search-result navigation', 'search scopes and match modes', 'downloaded comment search without network', 'Escape preserves query', 'shortcut help', 'empty/error/retry states', 'narrow search layout']};
 }

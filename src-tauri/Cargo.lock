@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "offline-reader-desktop"
-version = "0.6.16"
+version = "0.6.17"
 dependencies = [
  "block2",
  "core-foundation 0.10.1",
@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "reddit-offline"
-version = "0.6.16"
+version = "0.6.17"
 dependencies = [
  "bytes",
  "flate2",
