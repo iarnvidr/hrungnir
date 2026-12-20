@@ -37,6 +37,40 @@ jobs:
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
           ditto -c -k --keepParent "$app" reader-dev.zip
+      - name: Monitor CLI visibility and activation
+        timeout-minutes: 5
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/monitor.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+          try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+          for command in [["search-web", "how to learn rust programming"], ["fetch-post", "https://www.reddit.com/r/rust/comments/134wzoz/what_is_the_best_way_to_learn_rust_from_a/"]] {
+              let child = Process()
+              child.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
+              child.arguments = ["--cli", "--data-dir", folder.path] + command
+              let file = folder.appendingPathComponent("output-" + command[0])
+              FileManager.default.createFile(atPath: file.path, contents: nil)
+              child.standardOutput = try FileHandle(forWritingTo: file)
+              try child.run()
+              let pid = child.processIdentifier
+              var samples = 0, visible = 0, active = 0, prohibited = 0
+              while child.isRunning {
+                  guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String:Any]] else { fatalError("no window server") }
+                  if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == pid }) { visible += 1 }
+                  if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { active += 1 }
+                  if NSRunningApplication(processIdentifier: pid)?.activationPolicy == .prohibited { prohibited += 1 }
+                  samples += 1
+                  RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.015))
+              }
+              child.waitUntilExit()
+              print(command[0], "samples", samples, "visible", visible, "active", active, "prohibited", prohibited, "exit", child.terminationStatus)
+              let output = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String:Any]
+              guard samples > 0, visible == 0, active == 0, output?["command"] as? String == command[0], output?["ok"] is Bool else { fatalError("interactive launch or invalid CLI output") }
+          }
+          SWIFT
+          xcrun swift "$RUNNER_TEMP/monitor.swift" "$PWD/Hrungnir Dev.app/Contents/MacOS/offline-reader-desktop"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: isolated-reader-cli
