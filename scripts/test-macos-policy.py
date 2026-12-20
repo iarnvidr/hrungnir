@@ -3,11 +3,13 @@
 import json
 import pathlib
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 
@@ -29,6 +31,26 @@ def assert_scoped_policy(test, info):
 
 
 class MacPolicyTests(unittest.TestCase):
+    def test_local_reader_commands_are_declared_registered_and_allowed(self):
+        tauri = ROOT / "src-tauri"
+        capability = json.loads((tauri / "capabilities/main.json").read_text())
+        self.assertEqual(capability["webviews"], ["main"])
+        self.assertNotIn("remote", capability)
+        self.assertIn("local-reader", capability["permissions"])
+        policy = tomllib.loads((tauri / "permissions/local-reader.toml").read_text())
+        permission, = [p for p in policy["permission"] if p["identifier"] == "local-reader"]
+        allowed = set(permission["commands"]["allow"])
+        build = (tauri / "build.rs").read_text().split(".commands(&[", 1)[1].split("]", 1)[0]
+        declared = set(re.findall(r'"([a-z0-9_]+)"', build))
+        main = (tauri / "src/main.rs").read_text().split("generate_handler![", 1)[1].split("]", 1)[0]
+        registered = {s.strip().split("::")[-1] for s in main.split(",") if s.strip()}
+        reader = (ROOT / "reader/app.js").read_text()
+        invoked = set(re.findall(r"""\binvoke\(\s*['"]([a-z0-9_]+)['"]""", reader))
+        self.assertTrue({"fetch_listing_page", "video_stream_candidate"} <= invoked)
+        self.assertEqual(invoked - allowed, set())
+        self.assertEqual(allowed, declared)
+        self.assertEqual(allowed, registered)
+
     def test_shared_policy_allows_custom_trust_for_only_the_exact_source_host(self):
         info = plistlib.loads((ROOT / "src-tauri/Info.plist").read_bytes())
         assert_scoped_policy(self, info)
