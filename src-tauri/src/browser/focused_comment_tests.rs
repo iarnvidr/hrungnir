@@ -476,7 +476,7 @@ fn native_detail_rejects_matching_capture_after_success_before_teardown() {
         ..Progress::default()
     };
     assert!(progress.accepts_native_page(&capture, false));
-    assert!(progress.complete_acquisition_if_ready(Instant::now()));
+    assert_eq!(progress.complete_acquisition_if_ready(Instant::now()), Some(Ok(())));
     assert_eq!(progress.generation, capture.generation());
     assert_eq!(progress.url, capture.page().url);
     assert!(progress.error.is_none());
@@ -523,7 +523,7 @@ fn native_listing_fragment_cannot_replace_detail_before_terminal_success() {
     );
     assert_eq!(fixture.cached(), before);
     assert_eq!(fixture.request(POST, FOCUS).unwrap().url(), TARGET);
-    assert!(progress.complete_acquisition_if_ready(Instant::now()));
+    assert_eq!(progress.complete_acquisition_if_ready(Instant::now()), Some(Ok(())));
     drop(progress);
 
     // The pre-rejection ticket still names the very same observation revision.
@@ -535,7 +535,32 @@ fn native_listing_fragment_cannot_replace_detail_before_terminal_success() {
 }
 
 #[test]
-fn native_listing_continuation_is_accepted_until_terminal_success() {
+fn document_failure_explains_only_the_matching_unresolved_acquisition() {
+    let mut progress = Progress {
+        generation: GENERATION,
+        url: DETAIL.into(),
+        ..Progress::default()
+    };
+    let path = "/r/soccer/comments/a1/cached_slug/";
+    progress.note_document_failure(GENERATION - 1, path, "stale".into());
+    progress.note_document_failure(GENERATION, "/r/soccer/", "unrelated".into());
+    assert!(progress.document_failure.is_none());
+    progress.note_document_failure(GENERATION, path, "HTTP 429".into());
+    assert_eq!(progress.complete_acquisition_if_ready(Instant::now()), None);
+    assert_eq!(progress.mark_acquisition_timeout(), "HTTP 429");
+
+    let mut recovered = Progress {
+        generation: GENERATION,
+        url: DETAIL.into(),
+        ..Progress::default()
+    };
+    recovered.note_document_failure(GENERATION, path, "HTTP 503".into());
+    recovered.captured = true;
+    assert_eq!(recovered.complete_acquisition_if_ready(Instant::now()), Some(Ok(())));
+}
+
+#[test]
+fn native_listing_wait_distinguishes_a_received_page_from_a_missing_response() {
     let listing = "https://www.reddit.com/r/soccer/hot/";
     let cursor = "/svc/shreddit/community-more-posts/hot?name=soccer&after=t3_a0";
     let capture = reddit_offline::reddit_html::parse_native_listing_partial(
@@ -546,8 +571,7 @@ fn native_listing_continuation_is_accepted_until_terminal_success() {
     .unwrap();
     let now = Instant::now();
     let until = now + Duration::from_secs(6);
-    // A continuation can finish by clearing the wait or letting it expire.
-    for (more_until, completed_at) in [(None, now), (Some(until), until)] {
+    for received in [true, false] {
         let mut progress = Progress {
             generation: GENERATION,
             url: listing.into(),
@@ -557,13 +581,28 @@ fn native_listing_continuation_is_accepted_until_terminal_success() {
             more_until: Some(until),
             ..Progress::default()
         };
-        assert!(!progress.complete_acquisition_if_ready(now));
+        assert_eq!(progress.complete_acquisition_if_ready(now), None);
+        let target = format!("https://www.reddit.com{cursor}");
+        assert!(progress.awaits_listing_fragment(&target));
+        assert!(!progress.awaits_listing_fragment(&target.replace("t3_a0", "t3_a1")));
+        assert!(!progress.awaits_listing_fragment(&target.replace("soccer", "rust")));
         assert!(progress.accepts_native_page(&capture, true));
         progress.page_scope = DETAIL.into(); // A detail acquisition redirected to a listing.
         assert!(!progress.accepts_native_page(&capture, true));
         progress.page_scope = listing.into();
-        progress.more_until = more_until;
-        assert!(progress.complete_acquisition_if_ready(completed_at));
+        if received {
+            // A received terminal page can have no new IDs.
+            progress.more_until = None;
+            assert_eq!(progress.complete_acquisition_if_ready(until), Some(Ok(())));
+        } else {
+            assert_eq!(
+                progress.complete_acquisition_if_ready(until),
+                Some(Err(ACQUISITION_TIMEOUT.into()))
+            );
+            assert_eq!(progress.error.as_deref(), Some(ACQUISITION_TIMEOUT));
+            assert_eq!(progress.requested_cursor.as_deref(), Some(cursor));
+        }
+        assert!(!progress.awaits_listing_fragment(&target));
         assert!(!progress.accepts_native_page(&capture, true));
     }
 }

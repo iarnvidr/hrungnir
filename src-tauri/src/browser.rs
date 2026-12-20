@@ -156,6 +156,7 @@ struct Progress {
     url: String,
     revision: u64,
     error: Option<String>,
+    document_failure: Option<String>,
     rejected_path: Option<String>,
     captured: bool,
     native_capture_closed: bool,
@@ -205,6 +206,14 @@ impl Progress {
         self.generation == generation && !self.url.is_empty()
     }
 
+    fn awaits_listing_fragment(&self, target: &str) -> bool {
+        self.error.is_none()
+            && self.more_until.is_some()
+            && self.requested_cursor.as_deref().is_some_and(|route| {
+                target.strip_prefix("https://www.reddit.com") == Some(route)
+            })
+    }
+
     fn accepts_native_page(&self, capture: &NativePage, partial: bool) -> bool {
         self.accepts_capture(capture.generation())
             && !self.native_capture_closed
@@ -215,7 +224,9 @@ impl Progress {
             // The parser attributes a listing fragment to the active URL.
             // Require both the requested and current pages to be listings.
             && (!partial
-                || (has_listing_page_path(&self.page_scope) && has_listing_page_path(&self.url)))
+                || (self.more_until.is_some()
+                    && has_listing_page_path(&self.page_scope)
+                    && has_listing_page_path(&self.url)))
     }
 
     // Called with the progress lock held through the cache write.
@@ -235,23 +246,43 @@ impl Progress {
         })
     }
 
-    fn complete_acquisition_if_ready(&mut self, now: Instant) -> bool {
-        if !self.captured
-            || self.error.is_some()
-            || self.more_until.is_some_and(|until| now < until)
-        {
-            return false;
+    fn complete_acquisition_if_ready(&mut self, now: Instant) -> Option<Result<(), String>> {
+        if let Some(error) = &self.error {
+            return Some(Err(error.clone()));
+        }
+        if !self.captured {
+            return None;
+        }
+        // The listing shell starts the fragment request. Only a received
+        // fragment clears the wait, even if it contains no unseen posts.
+        if let Some(until) = self.more_until {
+            if now < until {
+                return None;
+            }
+            return Some(Err(self.mark_acquisition_timeout()));
         }
         if self.focused.is_none() && self.search_fragment.is_none() {
             // Close native cache writes under the commit lock, before teardown.
             self.native_capture_closed = true;
         }
-        true
+        Some(Ok(()))
+    }
+
+    fn note_document_failure(&mut self, generation: u64, path: &str, message: String) {
+        // A worker can still navigate successfully after an intermediate
+        // response. Keep the cause for the deadline, never abort that recovery.
+        if self.accepts_capture(generation) && !self.captured && self.error.is_none()
+            && tauri::Url::parse(&self.url).is_ok_and(|url| url.path() == path)
+        {
+            self.document_failure = Some(message);
+        }
     }
 
     fn mark_acquisition_timeout(&mut self) -> String {
         self.error
-            .get_or_insert_with(|| ACQUISITION_TIMEOUT.into())
+            .get_or_insert_with(|| {
+                self.document_failure.take().unwrap_or_else(|| ACQUISITION_TIMEOUT.into())
+            })
             .clone()
     }
 
@@ -388,7 +419,10 @@ impl Browser {
                     let Some(browser) = weak.upgrade() else {
                         break;
                     };
-                    if failure.retryable {
+                    if let Some(path) = failure.document_path {
+                        browser.progress.lock().unwrap_or_else(|e| e.into_inner())
+                            .note_document_failure(failure.generation, &path, failure.error);
+                    } else if failure.retryable {
                         // WebKit may abandon a certificate-probe connection and
                         // reconnect after its trust challenge is accepted. A
                         // single socket EOF is not a failed page acquisition.
@@ -492,53 +526,36 @@ impl Browser {
                         }
                         let partial = reddit_offline::browsing::is_listing_partial_url(&response.url);
                         let parsed = if partial {
-                            let (listing, taken) = {
+                            let listing = {
                                 let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
-                                (progress.url.clone(), progress.ids.len())
+                                // The hidden page may fetch its own next chunk. Match
+                                // the exact request before parsing loses the source URL.
+                                if progress.generation != generation
+                                    || !progress.awaits_listing_fragment(&response.url)
+                                {
+                                    return;
+                                }
+                                progress.url.clone()
                             };
                             // Parse one whole source fragment. Up to 25 posts are
                             // returned; a 26th sentinel detects an oversized
                             // fragment instead of advancing past discarded posts.
-                            reddit_offline::reddit_html::parse_native_listing_partial(response, &listing, 26usize.saturating_sub(taken))
+                            reddit_offline::reddit_html::parse_native_listing_partial(response, &listing, 26)
                         } else {
                             reddit_offline::reddit_html::parse_native(response)
                         };
                         let result = parsed
                             .map_err(|error| error.to_string())
                             .and_then(|capture| {
-                                let page_more = capture.page().more_url.clone();
-                                let more = if partial {
-                                    page_more.clone()
-                                } else {
-                                    let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
-                                    progress.requested_cursor.clone().or_else(|| page_more.clone())
-                                };
-                                let count = browser.capture_page(capture, partial, more.is_some())?;
-                                let can_continue = {
-                                    let progress = browser.progress.lock().unwrap_or_else(|e| e.into_inner());
-                                    progress.generation == generation
-                                        && progress.ids.len() < 25
-                                        && progress.more_until.is_some()
-                                };
-                                if let Some(more) = more.filter(|_| can_continue) {
+                                if let Some(more) = browser.capture_page(capture, partial)? {
                                     browser.request_more(generation, &more);
                                 }
-                                Ok(count)
+                                Ok(())
                             });
                         if let Err(error) = result {
                             eprintln!("proxy capture rejected: {error}");
-                            if partial {
-                                let requested_page = browser.progress.lock().unwrap_or_else(|e| e.into_inner())
-                                    .requested_cursor.is_some();
-                                if requested_page {
-                                    browser.fail_generation(generation, &error);
-                                } else {
-                                    // The initial listing is useful even when its optional
-                                    // continuation cannot be read.
-                                    browser.stop_waiting_for_more(generation);
-                                }
-                            } else if error != "Expired acquisition request"
-                                && !reddit_offline::reddit_html::is_interim(&error)
+                            if error != "Expired acquisition request"
+                                && (partial || !reddit_offline::reddit_html::is_interim(&error))
                             {
                                 browser.fail_generation(generation,&error);
                             }
@@ -555,12 +572,12 @@ impl Browser {
         browser
     }
 
+    /// Return the route to fetch only after committing the listing shell.
     fn capture_page(
         &self,
         capture: NativePage,
         partial: bool,
-        more_expected: bool,
-    ) -> Result<usize, String> {
+    ) -> Result<Option<String>, String> {
         let page = capture.page();
         let generation = capture.generation();
         let actual = page.url.parse::<tauri::Url>().map_err(|e| e.to_string())?;
@@ -589,7 +606,7 @@ impl Browser {
         let layout = page.layout.clone();
         let layout_preference = page.layout_preference;
         let more_url = page.more_url.clone();
-        let count = progress.commit_native_page(&self.store, capture, partial)?;
+        progress.commit_native_page(&self.store, capture, partial)?;
         self.record_detail("cache_commit", "complete", started.elapsed().as_millis() as u64,None,serde_json::json!({"generation":generation,"posts":ids.len(),"comments":comments}));
         eprintln!(
             "source observation: layout={}, posts={}, classic_preference_present={}",
@@ -598,26 +615,21 @@ impl Browser {
             progress.preference_present
         );
         if partial {
-            for id in ids {
-                if !progress.ids.contains(&id) {
-                    progress.ids.push(id);
-                }
-            }
+            progress.ids = ids;
             progress.more_url = more_url;
             // One continuation request is one UI page. The next cursor is
             // returned immediately; chaining here could skip overflow posts.
             progress.more_until = None;
             self.ready.notify_one();
-            return Ok(count);
+            return Ok(None);
         }
         if !searching {
             progress.more_url = more_url;
         }
         // Initial listings return their server-rendered first chunk and cursor.
         // The UI requests the bounded continuation only when its scroll sentinel
-        // needs another page. A continuation acquisition can follow its own
-        // fragment chain, capped at 25 posts.
-        progress.more_until = (progress.requested_cursor.is_some() && more_expected)
+        // needs another page. Wait for exactly one requested fragment.
+        progress.more_until = progress.requested_cursor.is_some()
             .then(|| Instant::now() + Duration::from_secs(6));
         progress.ids = if progress.requested_cursor.is_some() {
             Vec::new()
@@ -628,10 +640,11 @@ impl Browser {
         if let Some(present) = layout_preference {
             progress.preference_present = present;
         }
+        progress.document_failure = None;
         progress.captured = ready;
         progress.revision += 1;
         self.ready.notify_one();
-        Ok(count)
+        Ok(progress.requested_cursor.clone())
     }
 
     fn close(&self) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
@@ -758,6 +771,9 @@ impl Browser {
                     actual = clean;
                 }
                 actual.set_fragment(None);
+                if progress.url != actual.as_str() {
+                    progress.document_failure = None;
+                }
                 progress.url = actual.to_string();
             }
             allowed
@@ -956,17 +972,6 @@ impl Browser {
         }
     }
 
-    fn stop_waiting_for_more(&self, generation: u64) {
-        let mut progress = self
-            .progress
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if progress.generation == generation {
-            progress.more_until = None;
-            self.ready.notify_one();
-        }
-    }
-
     fn preference_ready(&self, generation: u64) -> bool {
         let mut progress = self
             .progress
@@ -1059,37 +1064,30 @@ impl Browser {
             let mut deadline = started + Duration::from_secs(25);
             {
                 let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(error) = &progress.error {
-                    break Err(error.clone());
-                }
-                if is_focused && Instant::now() >= deadline {
+                let now = Instant::now();
+                if is_focused && now >= deadline {
                     break Err(progress.mark_acquisition_timeout());
                 }
                 // A response is published only after the complete body has
                 // been parsed. There is no DOM settling interval to wait for.
-                if progress.complete_acquisition_if_ready(Instant::now()) {
-                    break Ok(());
+                if let Some(result) = progress.complete_acquisition_if_ready(now) {
+                    break result;
+                }
+                if now >= deadline {
+                    break Err(progress.mark_acquisition_timeout());
                 }
                 // Only a pending listing continuation needs an extra wait.
                 if let Some(until) = progress.more_until.filter(|_| progress.captured) {
                     deadline = deadline.min(until);
                 }
             }
-            if tokio::time::timeout_at(
+            // Both a notification and a deadline require rechecking the
+            // capture under the commit lock before tearing down the worker.
+            let _ = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 self.ready.notified(),
             )
-            .await
-            .is_err()
-            {
-                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                if !is_focused && progress.captured && progress.error.is_none() {
-                    continue;
-                }
-                // Close the capture gate before teardown, while holding the
-                // same lock a parsed response needs in order to commit.
-                break Err(progress.mark_acquisition_timeout());
-            }
+            .await;
         };
         let cleanup = self.stop().await;
         let result = result.and(cleanup);

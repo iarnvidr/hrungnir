@@ -199,7 +199,7 @@
         if (!state || state.cursor !== args.cursor || (search.pageExpired && args.cursor === 'page-1')) {
           throw new Error('Listing cursor expired; refresh the listing.');
         }
-        if (search.pageError) throw new Error('Continuation source unavailable');
+        if (search.pageError) throw new Error('Reddit acquisition timed out; cached content is preserved');
         const { rows } = state;
         let result;
         if (args.cursor === 'page-1' || args.cursor === 'fresh-page-1') {
