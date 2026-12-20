@@ -66,11 +66,20 @@ jobs:
               }
               child.waitUntilExit()
               print(command[0], "samples", samples, "visible", visible, "active", active, "prohibited", prohibited, "exit", child.terminationStatus)
-              let output = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String:Any]
+              fflush(stdout)
+              let output = try? JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String:Any]
               guard samples > 0, visible == 0, active == 0, output?["command"] as? String == command[0], output?["ok"] is Bool else { fatalError("interactive launch or invalid CLI output") }
           }
           SWIFT
-          xcrun swift "$RUNNER_TEMP/monitor.swift" "$PWD/Hrungnir Dev.app/Contents/MacOS/offline-reader-desktop"
+          if ! xcrun swift "$RUNNER_TEMP/monitor.swift" "$PWD/Hrungnir Dev.app/Contents/MacOS/offline-reader-desktop"; then
+            sleep 7
+            for f in "$HOME"/Library/Logs/DiagnosticReports/offline-reader-desktop*.ips; do
+              if [ -f "$f" ]; then
+                tail -n +2 "$f" | jq -c '{exception,termination,asi,frames:[.threads[]|select(.triggered==true)|.frames[:15][].symbol]}'
+              fi
+            done
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: isolated-reader-cli
