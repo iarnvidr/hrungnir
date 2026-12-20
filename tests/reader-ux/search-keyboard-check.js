@@ -162,10 +162,9 @@ async (page) => {
   await page.evaluate(() => { window.__ux.search.error = 'Reddit returned HTTP 403 Forbidden'; });
   await search.focus();
   await page.keyboard.press('Enter');
-  const offline = page.getByRole('button', { name: 'Search all downloaded posts' });
-  await offline.waitFor();
+  await page.waitForFunction(() => document.querySelector('#reader-feedback .feedback-action')?.textContent === 'Search all downloaded posts');
   const deniedCalls = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').length);
-  await offline.click();
+  await page.locator('#reader-feedback .feedback-action').click();
   await page.waitForFunction(() => document.querySelectorAll('#thread-list .cache-search-hit').length === 1);
   assert(await page.locator('#search-scope').inputValue() === 'cache', 'denied search did not switch to the chosen local scope');
   assert(await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').length) === deniedCalls,
