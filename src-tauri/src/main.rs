@@ -1460,6 +1460,15 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
+fn launch_context(headless: bool) -> tauri::Context<tauri::Wry> {
+    let mut context = desktop_context();
+    // Tauri creates configured windows before setup. Hiding one there is too late.
+    if headless {
+        context.config_mut().app.windows.clear();
+    }
+    context
+}
+
 fn cli_argument_error(error: &str) -> ! {
     println!("{}", serde_json::json!({"ok":false,"error":error}));
     std::process::exit(2);
@@ -1492,6 +1501,11 @@ fn main() {
                     let _ = (data_dir, request);
                     cli_argument_error("--running is only supported on Unix");
                 }
+            }
+            Ok(native_cli::Mode::WebSearch { query, subreddit }) => {
+                std::process::exit(tauri::async_runtime::block_on(
+                    native_cli::search_web(query, subreddit),
+                ));
             }
             Ok(native_cli::Mode::Live(request)) => Some(request),
             Ok(native_cli::Mode::Legacy) => {
@@ -1529,16 +1543,28 @@ fn main() {
         || live_cli_request.is_some()
         || (cfg!(debug_assertions) && std::env::var_os("HRUNGNIR_NATIVE_PROBE").is_some());
     let browser_preview = !utility && arguments.iter().any(|arg| arg == "--browser-preview");
-    let mut builder = tauri::Builder::default().manage(PendingAppLinks::default());
+    let headless = live_cli_request.is_some();
+    let mut builder = tauri::Builder::default();
+    if headless {
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder
+                .enable_macos_default_menu(false)
+                .activate_ignoring_other_apps(false);
+        }
+    } else {
+        builder = builder
+            .manage(PendingAppLinks::default())
+            .plugin(tauri_plugin_dialog::init())
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .manage(updates::UpdateState::default());
+    }
     if !utility {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             open_app_links(app, args.iter().skip(1));
         }));
     }
     let app = builder
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(updates::UpdateState::default())
         .setup(move |app| {
             let mut live_cli_request = live_cli_request;
             #[cfg(debug_assertions)]
@@ -1609,13 +1635,17 @@ fn main() {
             )?;
             app.manage(store.clone());
             #[cfg(unix)]
-            match local_api::start(&directory, store.clone()) {
-                Ok(server) => {
-                    app.manage(server);
+            if !headless {
+                match local_api::start(&directory, store.clone()) {
+                    Ok(server) => {
+                        app.manage(server);
+                    }
+                    Err(error) => eprintln!("Hrungnir local API unavailable: {error}"),
                 }
-                Err(error) => eprintln!("Hrungnir local API unavailable: {error}"),
             }
-            app.manage(tauri::async_runtime::block_on(web_links::LinkStore::new(directory.clone()))?);
+            if !headless {
+                app.manage(tauri::async_runtime::block_on(web_links::LinkStore::new(directory.clone()))?);
+            }
             let store_identifier = browser::webview_store_identifier(
                 &directory,
                 live_cli_request.is_some() || probe_data_dir.is_some(),
@@ -1628,11 +1658,6 @@ fn main() {
                 store_identifier,
             );
             app.manage(browser.clone());
-            if live_cli_request.is_some() {
-                if let Some(window) = app.get_webview_window("main") {
-                    window.hide()?;
-                }
-            }
             let media_root = directory.join("media");
             if let Err(error) = reddit_offline::media_watch::sweep(
                 &media_root,
@@ -1650,6 +1675,14 @@ fn main() {
                 server,
                 gate: media_gate.clone(),
             });
+            if let Some(request) = live_cli_request.take() {
+                tauri::async_runtime::spawn(native_cli::run(
+                    app.handle().clone(),
+                    browser,
+                    request,
+                ));
+                return Ok(());
+            }
             tauri::async_runtime::spawn(async move {
                 let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
                 timer.tick().await;
@@ -1689,13 +1722,7 @@ fn main() {
                     Err(_) => eprintln!("Hrungnir browser preview unavailable"),
                 }
             }
-            if let Some(request) = live_cli_request.take() {
-                tauri::async_runtime::spawn(native_cli::run(
-                    app.handle().clone(),
-                    browser,
-                    request,
-                ));
-            } else {
+            {
                 #[cfg(debug_assertions)]
                 if let Some(output) = native_probe_output {
                 tauri::async_runtime::spawn(native_probe::run(
@@ -1771,8 +1798,25 @@ fn main() {
             import_library_bundle,
             validate_cached_media,
         ])
-        .build(desktop_context())
+        .build(launch_context(headless))
         .expect("could not start Hrungnir");
+    if headless {
+        // Set this before the event loop starts, before macOS can activate the process.
+        #[cfg(target_os = "macos")]
+        let app = {
+            let mut app = app;
+            app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+            app
+        };
+        app.run(|_, event| {
+            // Worker teardown also happens between pages and before CLI output.
+            // Only the explicit app.exit(code) after printing should end the run.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+            }
+        });
+        return;
+    }
     app.run(|handle, event| {
         if matches!(&event, tauri::RunEvent::Exit) {
             if let Some(server) = handle.try_state::<browser_api::Server>() {
@@ -1799,6 +1843,12 @@ fn main() {
 #[cfg(all(test, unix))]
 mod local_api_root_tests {
     use super::{app_data_root, desktop_context};
+
+    #[test]
+    fn live_cli_has_no_startup_windows_and_desktop_keeps_the_reader() {
+        assert!(super::launch_context(true).config().app.windows.is_empty());
+        assert!(super::launch_context(false).config().app.windows.iter().any(|w| w.label == "main"));
+    }
 
     #[test]
     fn default_root_uses_the_compiled_identifier_and_os_data_dir() {
