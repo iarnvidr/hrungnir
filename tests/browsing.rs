@@ -216,6 +216,10 @@ fn only_the_listing_continuation_is_allowed_beyond_public_pages() {
     assert!(listing_partial_path(ok, Some("after=x&t=DAY&name=soccer")));
     assert!(listing_partial_path("/svc/shreddit/community-more-posts/top/", Some("name=soccer")));
     assert!(listing_partial_path(popular, Some(popular_query)));
+    assert!(listing_partial_path(popular, Some(&format!("{popular_query}&referer="))));
+    for suffix in ["&referer=https%3A%2F%2Fexample.org", "&referer=&referer="] {
+        assert!(!listing_partial_path(popular, Some(&format!("{popular_query}{suffix}"))));
+    }
     assert!(listing_partial_path(
         popular,
         Some("cursor=next-page&navigationSessionId=abc123&sort=HOT")

@@ -426,6 +426,43 @@ pub fn parse_native(response: crate::response_capture::CapturedResponse) -> Resu
     parse_page(response, true)
 }
 
+/// A listing shell can advertise the community's canonical capitalization
+/// without serving any rows. Only the name, never a remote URL, is reused.
+#[derive(Debug)]
+pub struct ListingCase {
+    pub path: String,
+    pub name: String,
+}
+
+impl std::fmt::Display for ListingCase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reddit returned the canonical community spelling")
+    }
+}
+
+impl std::error::Error for ListingCase {}
+
+fn listing_case(document: &Html, base: &Url) -> Option<ListingCase> {
+    let segments: Vec<_> = base.path().trim_matches('/').split('/').collect();
+    if !matches!(segments.as_slice(), ["r", _, "hot" | "new" | "top" | "rising"])
+        || document.select(&selector("shreddit-post, .thing.link")).next().is_some()
+    {
+        return None;
+    }
+    let marker = document.select(&selector("#canonical-url-updater[value]")).next()?;
+    let target = base.join(marker.value().attr("value")?).ok()?;
+    if target.origin() != base.origin() || !crate::browsing::reddit_url(target.as_str())
+        || !target.path().eq_ignore_ascii_case(base.path())
+    {
+        return None;
+    }
+    let name = target.path().split('/').nth(2)?;
+    (name != segments[1]).then(|| ListingCase {
+        path: base.path().to_owned(),
+        name: name.to_owned(),
+    })
+}
+
 pub fn parse_native_listing_partial(
     response: crate::response_capture::CapturedResponse,
     listing_url: &str,
@@ -460,6 +497,11 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
     let document = Html::parse_document(&html);
     if let Some(waiting) = interim_page(&document, post_id.is_some()) {
         return Err(format!("{INTERIM}{waiting}").into());
+    }
+    if native && !searching && post_id.is_none() {
+        if let Some(spelling) = listing_case(&document, &base) {
+            return Err(Box::new(spelling));
+        }
     }
     if crate::reddit_modern::is_modern(&document) {
         let mut page =
