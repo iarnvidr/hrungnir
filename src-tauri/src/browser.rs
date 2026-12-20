@@ -1247,12 +1247,7 @@ impl Browser {
             .clone())
     }
 
-    pub fn listing_page_state(
-        &self,
-        scope: &str,
-        seen_ids: &[String],
-    ) -> Result<reddit_offline::desktop::ListingPageState, String> {
-        let scope = normalize_listing_scope(scope)?;
+    fn listing_continuation(&self, scope: &str) -> Result<Option<String>, String> {
         let (next, acquired_scope) = {
             let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
             (progress.more_url.clone(), progress.page_scope.clone())
@@ -1260,20 +1255,30 @@ impl Browser {
         if !acquired_scope.is_empty() && normalize_listing_scope(&acquired_scope)? != scope {
             return Err("Listing cursor scope does not match the completed acquisition".into());
         }
-        let Some(url) = next else {
+        let Some(url) = next else { return Ok(None) };
+        let url = format!("https://www.reddit.com{url}");
+        if !cursor_matches_scope(scope, &url) {
+            return Err("Source returned an unsupported listing continuation".into());
+        }
+        Ok(Some(url))
+    }
+
+    pub fn listing_page_state(
+        &self,
+        scope: &str,
+        seen_ids: &[String],
+    ) -> Result<reddit_offline::desktop::ListingPageState, String> {
+        let scope = normalize_listing_scope(scope)?;
+        let Some(url) = self.listing_continuation(&scope)? else {
             invalidate_listing_generation(
                 &mut self.listing_cursors.lock().unwrap_or_else(|e| e.into_inner()),
                 &scope,
             );
             return Ok(reddit_offline::desktop::ListingPageState { cursor: None, exhausted: true });
         };
-        if !cursor_matches_scope(&scope, &format!("https://www.reddit.com{url}")) {
-            return Err("Source returned an unsupported listing continuation".into());
-        }
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|error| format!("Could not create paging token: {error}"))?;
         let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let url = format!("https://www.reddit.com{url}");
         let mut cursors = self.listing_cursors.lock().unwrap_or_else(|e| e.into_inner());
         invalidate_listing_generation(&mut cursors, &scope);
         if cursors.len() >= 128 {
@@ -1286,6 +1291,51 @@ impl Browser {
             created_at: Instant::now(),
         });
         Ok(reddit_offline::desktop::ListingPageState { cursor: Some(token), exhausted: false })
+    }
+
+    async fn acquire_listing_continuation(
+        self: &Arc<Self>,
+        scope: &str,
+        url: &str,
+    ) -> Result<Vec<String>, String> {
+        let cursor_url = tauri::Url::parse(url).map_err(|_| "Invalid stored listing cursor")?;
+        let target = match cursor_url.query() {
+            Some(query) => format!("{}?{query}", cursor_url.path()),
+            None => cursor_url.path().to_owned(),
+        };
+        self.acquire_page(scope.to_owned(), Some(target), None).await?;
+        Ok(self.progress.lock().unwrap_or_else(|e| e.into_inner()).ids.clone())
+    }
+
+    /// Keep scan continuations private. Registering them as reader cursors
+    /// would expire the open feed's Load more button, even on a failed scan.
+    pub(crate) async fn scan_feed(
+        self: &Arc<Self>,
+        scope: String,
+        pages: usize,
+    ) -> Result<(Vec<String>, Vec<usize>), String> {
+        if !(1..=20).contains(&pages) {
+            return Err("Feed search requires 1–20 pages".into());
+        }
+        let scope = normalize_listing_scope(&scope)?;
+        let _guard = self.gate.lock().await;
+        let mut ids = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut counts = Vec::new();
+        for page in 0..pages {
+            let batch = if page == 0 {
+                self.listing_at_url(scope.clone()).await?
+            } else {
+                let Some(url) = self.listing_continuation(&scope)? else { break };
+                if !visited.insert(url.clone()) { break; }
+                self.acquire_listing_continuation(&scope, &url).await?
+            };
+            let before = ids.len();
+            ids.extend(batch.into_iter().filter(|id| seen.insert(id.clone())));
+            counts.push(ids.len() - before);
+        }
+        Ok((ids, counts))
     }
 
     pub async fn fetch_listing_page(
@@ -1303,13 +1353,7 @@ impl Browser {
         if !cursor_state_matches(&scope, &cursor.scope, &cursor.url) {
             return Err("Listing cursor does not match this scope".into());
         }
-        let cursor_url = tauri::Url::parse(&cursor.url).map_err(|_| "Invalid stored listing cursor")?;
-        let cursor_target = match cursor_url.query() {
-            Some(query) => format!("{}?{query}", cursor_url.path()),
-            None => cursor_url.path().to_owned(),
-        };
-        self.acquire_page(scope.clone(), Some(cursor_target), None).await?;
-        let ids = self.progress.lock().unwrap_or_else(|e| e.into_inner()).ids.clone();
+        let ids = self.acquire_listing_continuation(&scope, &cursor.url).await?;
         let seen = cursor.seen;
         let new_ids = unseen_page_ids(ids, &seen);
         let mut posts = self.store.listing_snapshot_for_ids(&new_ids).map_err(|e| e.to_string())?.threads;

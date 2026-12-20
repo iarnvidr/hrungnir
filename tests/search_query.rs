@@ -1,6 +1,20 @@
 use reddit_offline::{browsing::search_url, search_query::{discovery_query, discovery_score}};
 
 #[test]
+fn live_feed_search_is_literal_and_requires_every_term() {
+    use reddit_offline::search_query::FeedQuery;
+    let query = FeedQuery::new("   mål   FC    interview  ").unwrap();
+    assert!(query.matches("MÅL", "FC København", "Interview", "soccer"));
+    assert!(!query.matches("MÅL", "FC København", "", "soccer"));
+    assert!(FeedQuery::new("C++ rust").unwrap().matches("C++", "", "", "Rust"));
+    assert!(!FeedQuery::new("C++").unwrap().matches("C", "", "", ""));
+    for bad in ["  ", "x\ny", &"ø".repeat(257)] {
+        assert!(FeedQuery::new(bad).is_err());
+    }
+    assert!(FeedQuery::new(&"ø".repeat(256)).is_ok());
+}
+
+#[test]
 fn episode_discovery_includes_titles_without_episode_codes() {
     for query in ["gangs of london s02e08", "gangs of london 2x08", "gangs of london S02 E08", "gangs of london season 2 episode 8"] {
         assert_eq!(discovery_query(query).as_deref(), Some("\"gangs of london\""));

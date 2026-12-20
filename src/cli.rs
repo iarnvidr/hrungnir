@@ -15,7 +15,9 @@ const HELP: &str = "Hrungnir --cli [--data-dir DIR] COMMAND\n\
   import links FILE.json|FILE.html [COLLECTION]  (bookmarks only; no downloads)\n\
   groups list | put FILE.json | delete ID\n\
   search QUERY | read ID | cache settings [HOURS] | doctor\n\
-  fetch-reddit SUBREDDIT [--sort hot|new|top|rising] [--period PERIOD]\n\
+  fetch-reddit SUBREDDIT [--sort hot|new|top|rising] [--period PERIOD] [--pages N]\n\
+  search-feed QUERY [--subreddit NAME] [--sort hot|new|top|rising] [--period PERIOD] [--pages N]\n\
+    Match on-device across fresh listings (default: Popular, hot, 5 pages, max 20).\n\
   search-reddit QUERY [--subreddit NAME] [--sort relevance|new|top|comments] [--period PERIOD]\n\
   media status [POST_ID]\n\
   diagnostics export FILE.zip\n\

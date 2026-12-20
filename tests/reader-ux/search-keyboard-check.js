@@ -169,5 +169,30 @@ async (page) => {
   assert(await page.locator('#search-scope').inputValue() === 'cache', 'denied search did not switch to the chosen local scope');
   assert(await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').length) === deniedCalls,
     'local recovery retried the denied live request');
+  await page.locator('#search-scope').selectOption('subreddit');
+  await page.waitForFunction(() => document.querySelector('#reader-feedback .search-live-feed')?.textContent === 'Search live r/soccer feed');
+  assert(await page.evaluate(() => !window.__ux.calls.some(c => c.command === 'open_web_link' || c.command === 'search_feed')),
+    'a denied request automatically sent the query elsewhere');
+  await page.locator('#reader-feedback .search-web').click();
+  await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'open_web_link'));
+  assert(await page.evaluate(() => {
+    const url = new URL(window.__ux.calls.find(c => c.command === 'open_web_link').args.url);
+    return url.origin === 'https://duckduckgo.com' && url.searchParams.get('q') === 'site:reddit.com/r/soccer/comments/ gangs of london s02e08';
+  }), 'web search omitted the selected community or query');
+  await page.locator('#reader-feedback .search-live-feed').click();
+  await page.waitForFunction(() => document.querySelector('#thread-count').textContent === '1 of 53 posts');
+  assert(await page.evaluate(() => document.querySelector('.listing-controls').hidden && window.__ux.calls.filter(c => c.command === 'search_feed').at(-1).args.subreddit === 'soccer'),
+    'live feed did not retain the selected community');
+  await page.locator('#search-scope').selectOption('popular');
+  await page.waitForFunction(() => document.querySelector('#thread-count').textContent === '2 of 53 posts');
+  await page.locator('#search-communities button[data-subreddit="soccer"]').click();
+  await page.waitForFunction(() => document.querySelector('#thread-count').textContent === '1 of 53 posts');
+  assert(await page.locator('#search-scope').inputValue() === 'feed', 'community refinement changed search provider');
+  assert(await page.evaluate(() => window.__ux.calls.filter(c => c.command === 'search_reddit').length) === deniedCalls + 1,
+    'scanning fresh posts retried Reddit search');
+  await page.evaluate(() => { window.__ux.search.rows = []; });
+  await page.locator('#search-scope').selectOption('popular');
+  await page.waitForFunction(() => document.querySelector('#empty-state').textContent.includes('No matches in 53 live posts'));
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'live search controls overflow narrow window');
   return {passed: ['typing safety', 'focus without fetch', 'flair-filtered navigation', 'comment tree hjkl', 'redraw preserves comment state', 'subreddit hjkl', 'search-result navigation', 'search scopes and match modes', 'downloaded comment search without network', 'Escape preserves query', 'shortcut help', 'empty/error/retry states', 'narrow search layout']};
 }

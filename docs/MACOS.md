@@ -1,10 +1,16 @@
 # Apple Silicon build and acceptance
 
-Version 0.6.17 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
+Version 0.6.18 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
 
 Install in Applications to register `hrungnir://open?url=…` links. Direct delivery also uses `open -a Hrungnir 'https://www.reddit.com/r/soccer/'`; see [app links](APP_LINKS.md). Native Mac Launch Services, cold/running delivery and window focus remain acceptance items; Linux tests and packaged scheme metadata do not prove those Mac behaviors.
 
 The app bundles its reader, Rust/SQLite core, yt-dlp and FFmpeg. No Node, Python, Rust or Homebrew installation is needed to run the Mac app. Local media files supply playback. Site/download failures are shown with Retry and preserve the previous reader content.
+
+## Searching fresh posts
+
+Select **Live Popular** or **Live r/…** in **Search in**. The reader fetches up to five Hot pages and checks all query words locally against titles, the first 2,000 characters of post bodies, flairs and community names. Results retain feed order and show the number of posts examined. The normal feed cache also stores scanned posts. Downloaded search includes saved comments. For older posts, **Options → Search Reddit via DuckDuckGo** sends the query to DuckDuckGo on click and opens a separate web window.
+
+The native CLI supports the same scan with a choice of listing sort. For example, run `/Applications/Hrungnir.app/Contents/MacOS/offline-reader-desktop --cli search-feed "discussion" --subreddit soccer --sort hot --pages 5`. Omit the subreddit for Popular. The page limit is 1–20. Inspect `result.diagnostics.feed_scanned` and `listing_page_counts` alongside `thread_count`. This is a bounded search of fresh listings. It does not call Reddit’s search endpoint.
 
 ## Build verification versus native Mac verification
 
@@ -15,7 +21,7 @@ The user's 0.5.2 Mac screenshot and support ZIP now establish launch, local read
 The archive is ad-hoc signed, not Developer ID signed or notarized. Ad-hoc signing is not a Gatekeeper approval or notarization. The updater signature verifies update packages only; it is separate from the app's code signature and notarization. macOS may require approval in Privacy & Security. On the destination Mac:
 
 ```sh
-shasum -a 256 Hrungnir-0.6.17-macos-arm64.zip
+shasum -a 256 Hrungnir-0.6.18-macos-arm64.zip
 codesign --verify --deep --strict --verbose=2 'Hrungnir.app'
 open 'Hrungnir.app'
 ```

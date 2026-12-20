@@ -302,6 +302,44 @@ struct LiveSearchResponse {
     search_page: Option<browser::SearchPageState>,
 }
 
+async fn search_feed_operation(
+    browser: &Arc<browser::Browser>,
+    query: &str,
+    subreddit: &str,
+    sort: &str,
+    period: &str,
+    pages: usize,
+) -> Result<Snapshot, String> {
+    let query = reddit_offline::search_query::FeedQuery::new(query)?;
+    let scope = reddit_offline::browsing::listing_url(subreddit, sort, period)
+        .map_err(|error| error.to_string())?;
+    let (ids, counts) = browser.scan_feed(scope, pages).await?;
+    let mut snapshot = browser.store.listing_snapshot_for_ids(&ids).map_err(|e| e.to_string())?;
+    let mut threads = reddit_offline::browsing::select_listing_threads(snapshot.threads, subreddit, &ids);
+    snapshot.diagnostics["feed_scanned"] = serde_json::json!(threads.len());
+    snapshot.diagnostics["listing_page_counts"] = serde_json::json!(counts);
+    threads.retain(|post| query.matches(
+        &post.title, &post.body, post.flair.as_deref().unwrap_or_default(), &post.subreddit,
+    ));
+    let matches: std::collections::HashSet<_> = threads.iter().map(|t| t.id.as_str()).collect();
+    snapshot.media_hints.retain(|id, _| matches.contains(id.as_str()));
+    snapshot.link_previews.retain(|id, _| matches.contains(id.as_str()));
+    snapshot.threads = threads;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn search_feed(
+    browser: State<'_, Arc<browser::Browser>>,
+    links: State<'_, web_links::LinkStore>,
+    query: String,
+    subreddit: String,
+) -> Result<Snapshot, String> {
+    let mut snapshot = search_feed_operation(browser.inner(), &query, &subreddit, "hot", "day", 5).await?;
+    links.enrich(&mut snapshot);
+    Ok(snapshot)
+}
+
 async fn search_reddit_operation(
     browser: &Arc<browser::Browser>,
     links: Option<&web_links::LinkStore>,
@@ -1695,6 +1733,7 @@ fn main() {
             fetch_subreddit,
             fetch_listing_page,
             search_reddit,
+            search_feed,
             fetch_search_page,
             web_links::open_web_link,
             web_links::fetch_link_article,

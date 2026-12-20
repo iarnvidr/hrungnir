@@ -1,5 +1,28 @@
 //! Equivalent episode spellings for public and downloaded-post searches.
 
+/// Match only freshly listed post summaries. Never use comments or the cache
+/// search index, which could include posts outside the requested feed.
+pub struct FeedQuery {
+    terms: Vec<String>,
+}
+
+impl FeedQuery {
+    pub fn new(input: &str) -> Result<Self, String> {
+        let query = input.trim();
+        if query.is_empty() || query.chars().count() > 256 || query.chars().any(char::is_control) {
+            return Err("Enter a feed search of 1–256 characters".into());
+        }
+        Ok(Self {
+            terms: query.split_whitespace().map(str::to_lowercase).collect(),
+        })
+    }
+
+    pub fn matches(&self, title: &str, body: &str, flair: &str, subreddit: &str) -> bool {
+        let text = format!("{title}\n{body}\n{flair}\n{subreddit}").to_lowercase();
+        self.terms.iter().all(|term| text.contains(term))
+    }
+}
+
 fn episode(token: &str) -> Option<(u32, u32)> {
     let token = token.to_ascii_lowercase();
     let (season, episode) = if let Some(token) = token.strip_prefix('s') {

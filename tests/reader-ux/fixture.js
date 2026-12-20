@@ -85,6 +85,13 @@
         search.streamCandidateCalls.push({ ...args });
         return 'https://v.redd.it/fixture/HLSPlaylist.m3u8';
       }
+      if (command === 'open_web_link') return 'web-link-fixture';
+      if (command === 'search_feed') {
+        const rows = args.subreddit === 'popular' ? search.rows : search.rows.filter(t => t.subreddit === args.subreddit);
+        const result = snap(rows);
+        result.diagnostics.feed_scanned = 53;
+        return result;
+      }
       if (command === 'search_reddit') {
         if (search.hold) await new Promise(resolve => { search.release = resolve; });
         if (search.error) throw new Error(typeof search.error === 'string' ? search.error : 'Search source unavailable');

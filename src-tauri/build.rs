@@ -13,6 +13,7 @@ fn main() {
             "fetch_subreddit",
             "fetch_listing_page",
             "search_reddit",
+            "search_feed",
             "fetch_search_page",
             "open_web_link",
             "fetch_link_article",
