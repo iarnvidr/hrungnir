@@ -96,7 +96,7 @@ pub fn video_provider(url: &Url) -> bool {
     )
 }
 
-struct PublicDns;
+pub(crate) struct PublicDns;
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();

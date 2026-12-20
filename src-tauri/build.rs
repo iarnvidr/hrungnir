@@ -14,6 +14,8 @@ fn main() {
             "fetch_listing_page",
             "search_reddit",
             "search_feed",
+            "search_web",
+            "interactive_search",
             "fetch_search_page",
             "open_web_link",
             "fetch_link_article",
