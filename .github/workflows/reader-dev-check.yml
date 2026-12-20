@@ -1,0 +1,44 @@
+name: Isolated Mac reader for CLI checks
+on:
+  push:
+    branches: [codex/hrungnir-live-check]
+permissions:
+  contents: read
+jobs:
+  dev:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: src-tauri
+          shared-key: native-dev-cli
+      - name: Build development reader
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -eu
+          export TAURI_CONFIG="$(jq -c '.bundle.resources = []' src-tauri/tauri.dev.conf.json)"
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol
+          app="Hrungnir Dev.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp src-tauri/target/debug/offline-reader-desktop "$app/Contents/MacOS/"
+          info="$app/Contents/Info.plist"
+          cp src-tauri/Info.plist "$info"
+          plutil -remove CFBundleURLTypes "$info"
+          plutil -insert CFBundleExecutable -string offline-reader-desktop "$info"
+          plutil -insert CFBundleIdentifier -string io.github.iarnvidr.hrungnir.dev "$info"
+          plutil -insert CFBundleName -string "Hrungnir Dev" "$info"
+          plutil -insert CFBundlePackageType -string APPL "$info"
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" reader-dev.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: isolated-reader-cli
+          path: reader-dev.zip
+          retention-days: 1

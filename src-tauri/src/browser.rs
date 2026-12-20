@@ -494,8 +494,7 @@ impl Browser {
                                         "search_structure",
                                         reddit_offline::reddit_html::search_response_structure(&response),
                                     ))
-                                } else if url.path() == "/r/popular"
-                                    || url.path().starts_with("/r/popular/")
+                                } else if url.path().starts_with("/r/")
                                 {
                                     Some((
                                         "listing_structure",
@@ -506,6 +505,9 @@ impl Browser {
                                 }
                             });
                             if let Some((stage, result)) = structure {
+                                if let Ok(ref shape) = result {
+                                    eprintln!("dev-shape {}", shape);
+                                }
                                 match result {
                                 Ok(shape) => browser.record_detail(
                                     stage,
