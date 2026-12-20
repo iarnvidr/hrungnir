@@ -193,6 +193,7 @@ async (page) => {
   await page.locator('#reader-feedback .search-web').click();
   await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'interactive_search' && c.args.subreddit === 'soccer'));
   await page.locator('.search-options summary').click();
+  await page.waitForFunction(() => document.querySelector('#cache-search-results').hidden);
   await page.locator('#search-web-back').click();
   await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'show_search_results' && c.args.label === 'web-search-fixture'));
   await page.locator('.search-options summary').click();
