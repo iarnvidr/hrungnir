@@ -1521,18 +1521,21 @@
 
   function renderList({ appendOnly = false, appendedIds = null } = {}) {
     renderSearchCommunities(appendOnly);
-    document.querySelector('.listing-controls').hidden = Boolean(redditSearch?.cached);
+    document.querySelector('.listing-controls').hidden = Boolean(redditSearch?.cached || redditSearch?.feed || redditSearch?.web);
     const focusedId = ui.list.contains(document.activeElement) ? document.activeElement.closest('[data-thread-id]')?.dataset.threadId : null;
     $('#search-scope option[value="subreddit"]').textContent = `r/${activeSubreddit}`;
-    if (redditSearch?.cached) {
-      ui.currentSubreddit.textContent = `Downloaded results for “${redditSearch.query}”`;
+    $('#search-scope option[value="feed"]').textContent = `Live r/${activeSubreddit}`;
+    $('#search-scope option[value="feed"]').disabled = !activeSubreddit;
+    if (redditSearch?.cached || redditSearch?.web) {
+      const source = redditSearch.web ? `DuckDuckGo · ${redditSearch.subreddit ? 'r/' + redditSearch.subreddit : 'Reddit'}` : 'Downloaded';
+      ui.currentSubreddit.textContent = `${source} results for “${redditSearch.query}”`;
       ui.count.textContent = `${redditSearch.hits.length} ${redditSearch.hits.length === 1 ? 'post' : 'posts'}`;
       $('#flair-filter-wrap').hidden = true;
       ui.postSort.disabled = true;
       ui.topPeriod.disabled = true;
       ui.empty.hidden = true;
       releaseMediaWatchesWithin(ui.list);
-      renderCacheSearchResults(redditSearch.hits, redditSearch.query, ui.list);
+      renderCacheSearchResults(redditSearch.hits, redditSearch.query, ui.list, redditSearch.web);
       updateFetchAllMediaControl();
       restoreListingFocus(focusedId);
       updateListingPagination();
@@ -1555,6 +1558,10 @@
     const current = activeSubreddit || (threads.length ? threads[0].subreddit : '');
     ui.currentSubreddit.textContent = redditSearch ? `${redditSearch.subreddit ? `r/${redditSearch.subreddit}` : 'Reddit'} results for “${redditSearch.query}”` : (current ? `Posts in r/${current}` : 'Choose a subreddit');
     ui.count.textContent = `${threads.length} ${threads.length === 1 ? 'post' : 'posts'}`;
+    if (redditSearch?.feed) {
+      ui.currentSubreddit.textContent = `Live ${redditSearch.subreddit ? 'r/' + redditSearch.subreddit : 'Popular'} · Hot · “${redditSearch.query}”`;
+      ui.count.textContent = `${threads.length} of ${redditSearch.scanned} posts`;
+    }
     updateFetchAllMediaControl();
     if (!appendOnly) {
       releaseMediaWatchesWithin(ui.list);
@@ -1562,6 +1569,7 @@
     }
     ui.empty.hidden = threads.length > 0;
     ui.empty.textContent = redditSearch ? `No Reddit posts found for “${redditSearch.query}”. Try another query or sort.` : 'Fetch a subreddit above. Previously fetched posts remain available here.';
+    if (redditSearch?.feed) ui.empty.textContent = `No matches in ${redditSearch.scanned} live posts. Try fewer words or use Options to search Reddit via DuckDuckGo.`;
     threads.forEach((thread, index) => {
       if (appendOnly && (!appendedIds || !appendedIds.has(thread.id) || ui.list.querySelector(`[data-thread-id="${CSS.escape(thread.id)}"]`))) return;
       const card = element('article', 'thread-item');
@@ -3613,6 +3621,26 @@
     }
   }
 
+  function searchCommunity() {
+    return ['subreddit', 'feed'].includes($('#search-scope').value) ? activeSubreddit : null;
+  }
+
+  async function interactiveSearch(query, subreddit) {
+    try { await invoke('interactive_search', { query, subreddit }); }
+    catch (error) { toast(`Could not open DuckDuckGo. ${explainError(error)}`); }
+  }
+
+  async function searchWeb(query, subreddit) {
+    if (!query) {
+      ui.cacheSearch.focus();
+      setFeedback('Enter words to search for on DuckDuckGo.', true);
+      return;
+    }
+    if (activeRedditSearchOperation) return;
+    await searchReddit(query, 'relevance', 'all', false, { web: true, subreddit });
+    if (redditSearch?.web && redditSearch.query === query && !ui.browsePanel.hidden) focusFirstListing();
+  }
+
   async function searchReddit(query, sort, period, smart = $('#search-smart').checked, original = null) {
     const normalizedQuery = String(query || '').trim();
     if (!normalizedQuery) {
@@ -3622,11 +3650,21 @@
     }
     const validSort = ['relevance', 'new', 'top', 'comments'].includes(sort) ? sort : 'relevance';
     const validPeriod = ['hour', 'day', 'week', 'month', 'year', 'all'].includes(period) ? period : 'all';
-    const subreddit = original ? original.subreddit : $('#search-scope').value === 'subreddit' ? activeSubreddit : null;
+    const subreddit = original ? original.subreddit : searchCommunity();
+    const feed = original ? original.feed : ['feed', 'popular'].includes($('#search-scope').value);
+    if (feed && !subreddit && !original && $('#search-scope').value === 'feed') {
+      setFeedback('Choose a community before searching its live feed.', true);
+      return;
+    }
     const cached = original ? original.cached : $('#search-scope').value === 'cache';
+    const web = Boolean(original?.web);
+    const interactive = {
+      label: 'Open interactive DuckDuckGo',
+      onClick: () => void interactiveSearch(normalizedQuery, subreddit),
+    };
     const restartVisit = original?.restartVisit;
     const ownsVisit = () => restartVisit === undefined || (restartVisit === searchVisitGeneration && !ui.browsePanel.hidden);
-    const sourceLabel = cached ? 'downloaded posts' : 'Reddit';
+    const sourceLabel = web ? 'DuckDuckGo' : cached ? 'downloaded posts' : feed ? `live ${subreddit ? 'r/' + subreddit : 'Popular'} feed` : 'Reddit';
     cancelCacheSearch({ hide: true });
     retireSearchPageFlight();
     const transition = ++operationSequence;
@@ -3650,10 +3688,13 @@
     if (restartVisit === undefined) {
       setFeedback(`Searching ${sourceLabel} for “${normalizedQuery}”…`);
       setStatus(`Searching ${sourceLabel} · ${normalizedQuery}`);
-      startOperationProgress('Searching Reddit', transition);
+      startOperationProgress(`Searching ${sourceLabel}`, transition);
     }
     try {
-      const result = cached ? await invoke('search_cache', { query: normalizedQuery, subreddit: null, limit: 100 }) : await invoke('search_reddit', {
+      const result = web ? await invoke('search_web', { query: normalizedQuery, subreddit })
+        : cached ? await invoke('search_cache', { query: normalizedQuery, subreddit: null, limit: 100 })
+        : feed ? await invoke('search_feed', { query: normalizedQuery, subreddit: subreddit || 'popular' })
+        : await invoke('search_reddit', {
         query: normalizedQuery,
         subreddit,
         sort: validSort,
@@ -3661,15 +3702,27 @@
         smart,
       });
       if (request !== redditSearchSequence || transition !== operationSequence || !ownsVisit()) return;
-      if (cached) {
+      if (web) {
+        if (!Array.isArray(result)) throw new Error('Invalid DuckDuckGo results.');
+        const hits = result.map(row => {
+          const link = validateAppLink(row?.link);
+          if (link?.kind !== 'post' || (subreddit && link.subreddit !== subreddit.toLowerCase())) {
+            throw new Error('Invalid discussion in search results.');
+          }
+          return { ...row, link, id: link.id, subreddit: link.subreddit };
+        });
+        redditSearch = { web: true, query: normalizedQuery, subreddit, hits, threads: [], sort: 'relevance', period: 'all' };
+      } else if (cached) {
         if (!Array.isArray(result)) throw new Error('Native downloaded search returned an invalid result.');
         redditSearch = { query: normalizedQuery, cached: true, hits: result, threads: [], sort: 'relevance', period: 'all' };
       } else {
         if (!result || !Array.isArray(result.threads) || !result.diagnostics) throw new Error('Native Reddit search returned an invalid Snapshot.');
+        const scanned = result.diagnostics.feed_scanned;
+        if (feed && (!Number.isSafeInteger(scanned) || scanned < result.threads.length)) throw new Error('Invalid live feed count.');
         snapshot = mergeSnapshot(result);
         for (const thread of result.threads) unavailableThreadIds.delete(thread.id);
         rememberSnapshotThreads(result);
-        redditSearch = { query: normalizedQuery, subreddit, sort: validSort, period: validPeriod, smart, threads: result.threads.slice(), search_page: normalizeSearchPage(result.search_page), searchPageError: '' };
+        redditSearch = { query: normalizedQuery, subreddit, feed, scanned, sort: validSort, period: validPeriod, smart, threads: result.threads.slice(), search_page: normalizeSearchPage(result.search_page), searchPageError: '' };
       }
       const focusResults = restartVisit !== undefined && document.activeElement === ui.listingLoadMore && !redditSearch.search_page;
       pendingId = null;
@@ -3679,11 +3732,12 @@
       renderList();
       if (focusResults) $('#current-subreddit').focus({ preventScroll: true });
       renderPostTabs();
-      if (!cached) requestLinkPreviews(result.threads);
+      if (!cached && !web) requestLinkPreviews(result.threads);
       const elapsed = performance.now() - startedAt;
-      const count = cached ? result.length : result.threads.length;
+      const count = cached || web ? result.length : result.threads.length;
       recordClientEvent(cached ? 'cache_search' : 'source_fetch', elapsed, count);
-      setFeedback('');
+      if (web && !count) setFeedback('No matching Reddit discussions on this results page.', false, null, interactive);
+      else setFeedback('');
       if (!bulkMediaRun || bulkMediaRun.cancelled) ui.fetchAllMediaStatus.textContent = '';
       setStatus(`${sourceLabel} · ${count} posts · ${formatElapsed(elapsed)}`, 'ready');
     } catch (error) {
@@ -3692,7 +3746,41 @@
         if (restartVisit !== undefined) {
           redditSearch.restartError = `Could not restart search. ${explainError(error)}`;
         } else {
-          setFeedback(`Could not search ${sourceLabel} for “${normalizedQuery}”. ${explainError(error)}${cached ? '' : sourceTrustFailureHint()}`, true, () => void searchReddit(normalizedQuery, validSort, validPeriod, smart, { subreddit, cached }));
+          const message = explainError(error);
+          if (web) {
+            setFeedback(`Could not search DuckDuckGo. ${message}`, true, null, interactive);
+            setStatus('DuckDuckGo search unavailable', 'error');
+            return;
+          }
+          const denied = !cached && /HTTP (403|429)\b/.test(message);
+          const fallback = denied ? {
+            label: 'Search all downloaded posts',
+            onClick: () => {
+              ui.cacheSearch.value = normalizedQuery;
+              $('#search-scope').value = 'cache';
+              $('#search-smart').disabled = true;
+              void searchReddit(normalizedQuery, 'relevance', 'all', false);
+            },
+          } : null;
+          setFeedback(`Could not search ${sourceLabel} for “${normalizedQuery}”. ${message}${cached || denied ? '' : sourceTrustFailureHint()}`, true,
+            () => void searchReddit(normalizedQuery, validSort, validPeriod, smart, { subreddit, cached, feed }), fallback);
+          if (denied) {
+            if (!feed && /HTTP 403\b/.test(message)) {
+              const scan = element('button', 'button secondary search-live-feed', `Search live ${subreddit ? 'r/' + subreddit : 'Popular'} feed`);
+              scan.type = 'button';
+              scan.addEventListener('click', () => {
+                ui.cacheSearch.value = normalizedQuery;
+                $('#search-scope').value = subreddit ? 'feed' : 'popular';
+                $('#search-smart').disabled = true;
+                void searchReddit(normalizedQuery, 'relevance', 'all', false, { subreddit, cached: false, feed: true });
+              });
+              ui.feedback.append(scan);
+            }
+            const web = element('button', 'button secondary search-web', 'Search Reddit via DuckDuckGo');
+            web.type = 'button';
+            web.addEventListener('click', () => searchWeb(normalizedQuery, subreddit));
+            ui.feedback.append(web);
+          }
         }
         if (restartVisit === undefined) setStatus('Reddit search failed', 'error');
       }
@@ -3835,7 +3923,7 @@
     }
   }
 
-  function renderCacheSearchResults(rows, query, results = ui.cacheSearchResults) {
+  function renderCacheSearchResults(rows, query, results = ui.cacheSearchResults, web = false) {
     const suggestions = results === ui.cacheSearchResults;
     const target = suggestions ? ui.cacheSearchList : results;
     target.replaceChildren();
@@ -3852,7 +3940,7 @@
       return;
     }
     if (!rows.length) {
-      const message = `No downloaded matches for “${query}”. Try fewer words or search All Reddit.`;
+      const message = web ? 'Try fewer words or a broader community scope.' : `No downloaded matches for “${query}”. Try fewer words or search All Reddit.`;
       if (suggestions) {
         ui.cacheSearchStatus.textContent = message;
         ui.cacheSearchStatus.hidden = false;
@@ -3865,6 +3953,7 @@
     for (const row of rows.slice(0, results === ui.cacheSearchResults ? 50 : 100)) {
       if (!row || typeof row.id !== 'string' || !/^t3_[A-Za-z0-9_]+$/.test(row.id)) continue;
       const hit = element('button', 'cache-search-hit');
+      if (web) hit.classList.add('web-search-hit');
       hit.type = 'button';
       hit.dataset.threadId = row.id;
       if (typeof row.comment_id === 'string' && /^t1_[A-Za-z0-9_]+$/.test(row.comment_id)) hit.dataset.commentId = row.comment_id;
@@ -3872,10 +3961,12 @@
       const title = element('span', 'cache-search-title', typeof row.title === 'string' ? row.title : row.id);
       const metadata = element('span', 'cache-search-meta');
       metadata.append(element('span', 'cache-search-subreddit', `r/${typeof row.subreddit === 'string' ? row.subreddit : 'unknown'}`));
-      if (row.comment_id) metadata.append(element('span', 'cache-search-comment-hit', 'Comment match'));
+      if (web) metadata.append(element('span', 'cache-search-comment-hit', 'Open post and comments'));
+      else if (row.comment_id) metadata.append(element('span', 'cache-search-comment-hit', 'Comment match'));
       hit.append(title, metadata);
       if (typeof row.snippet === 'string' && row.snippet) hit.append(element('span', 'cache-search-snippet', row.snippet.slice(0, 320)));
-      hit.addEventListener('click', () => void openCachedSearchHit({
+      if (web) hit.addEventListener('click', () => void handleAppLink(row.link));
+      else hit.addEventListener('click', () => void openCachedSearchHit({
         id: row.id,
         comment_id: typeof row.comment_id === 'string' ? row.comment_id : null,
       }));
@@ -3934,7 +4025,7 @@
   function scheduleCacheSearch(delay = 150) {
     const query = ui.cacheSearch.value.trim();
     const scope = $('#search-scope').value;
-    const subreddit = scope === 'subreddit' ? activeSubreddit : null;
+    const subreddit = searchCommunity();
     const request = ++cacheSearchSequence;
     window.clearTimeout(cacheSearchTimer);
     ui.cacheSearchClear.disabled = !ui.cacheSearch.value;
@@ -4506,7 +4597,10 @@
 
   async function openKeyboardPost(button) {
     const sequence = keyboardNavigationSequence;
-    if (button.matches('.cache-search-hit')) {
+    if (button.matches('.web-search-hit')) {
+      const hit = redditSearch?.hits?.find(row => row.id === button.dataset.threadId);
+      if (hit?.link) await handleAppLink(hit.link);
+    } else if (button.matches('.cache-search-hit')) {
       await openCachedSearchHit({ id: button.dataset.threadId, comment_id: button.dataset.commentId || null });
     } else button.click();
     if (sequence === keyboardNavigationSequence && !ui.readerPanel.hidden) {
@@ -4582,7 +4676,8 @@
       button.addEventListener('click', () => {
         activeSubreddit = name;
         ui.input.value = `/r/${name}`;
-        $('#search-scope').value = 'subreddit';
+        $('#search-scope').value = redditSearch?.feed ? 'feed' : 'subreddit';
+        $('#search-smart').disabled = Boolean(redditSearch?.feed);
         void submitHeaderSearch();
       });
       container.append(button);
@@ -4877,8 +4972,13 @@
       event.preventDefault();
       void submitHeaderSearch();
     });
+    $('#search-web').addEventListener('click', () => {
+      document.querySelector('.search-options').open = false;
+      cancelCacheSearch({ hide: true });
+      searchWeb(ui.cacheSearch.value.trim(), searchCommunity());
+    });
     ['#search-scope', '#search-smart'].forEach((selector) => $(selector).addEventListener('change', () => {
-      $('#search-smart').disabled = $('#search-scope').value === 'cache';
+      $('#search-smart').disabled = !['all', 'subreddit'].includes($('#search-scope').value);
       cancelRedditSearch({ clearFeedback: true });
       cancelCacheSearch({ hide: true });
       if (redditSearch && ui.cacheSearch.value.trim()) void submitHeaderSearch();

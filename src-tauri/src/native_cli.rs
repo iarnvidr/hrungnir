@@ -3,9 +3,18 @@
 use crate::browser::Browser;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 pub enum Command {
+    WebSearch { query: String, subreddit: Option<String> },
+    FetchPost { url: String },
+    FeedSearch {
+        query: String,
+        subreddit: String,
+        sort: String,
+        period: String,
+        pages: usize,
+    },
     Listing {
         subreddit: String,
         sort: String,
@@ -104,7 +113,21 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
     let Some((verb, args)) = remaining.split_first() else {
         return Ok(Mode::Legacy);
     };
-    if !matches!(verb.as_str(), "fetch-reddit" | "search-reddit") {
+    if verb == "search-web" {
+        let (query, subreddit) = match args {
+            [q] => (q.clone(), None),
+            [q, flag, scope] if flag == "--subreddit" => (q.clone(), Some(scope.clone())),
+            _ => return Err("Usage: search-web QUERY [--subreddit NAME]".into()),
+        };
+        reddit_offline::web_search::search_url(&query, subreddit.as_deref(), false)?;
+        return Ok(Mode::Live(Request { data_dir, command: Command::WebSearch { query, subreddit } }));
+    }
+    if verb == "fetch-post" {
+        let [url] = args else { return Err("Usage: fetch-post REDDIT_POST_URL".into()) };
+        let link = reddit_offline::web_search::discussion(url, None).ok_or("Expected a Reddit post URL")?;
+        return Ok(Mode::Live(Request { data_dir, command: Command::FetchPost { url: link.url } }));
+    }
+    if !matches!(verb.as_str(), "fetch-reddit" | "search-reddit" | "search-feed") {
         return Ok(Mode::Legacy);
     }
     let positional = args
@@ -112,25 +135,26 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
         .filter(|value| !value.starts_with("--"))
         .cloned()
         .ok_or_else(|| format!("{verb} requires a subreddit or query"))?;
-    let mut sort = if verb == "fetch-reddit" {
+    let listing = verb != "search-reddit";
+    let mut sort = if listing {
         "hot".to_owned()
     } else {
         "relevance".to_owned()
     };
-    let mut period = if verb == "fetch-reddit" {
+    let mut period = if listing {
         "day".to_owned()
     } else {
         "all".to_owned()
     };
     let mut subreddit = None;
     let mut smart = true;
-    let mut pages = 1usize;
+    let mut pages = if verb == "search-feed" { 5usize } else { 1 };
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
             "--sort" => sort = take_value(args, &mut index, "--sort")?,
             "--period" => period = take_value(args, &mut index, "--period")?,
-            "--pages" if verb == "fetch-reddit" => {
+            "--pages" if listing => {
                 pages = take_value(args, &mut index, "--pages")?
                     .parse()
                     .map_err(|_| "--pages must be between 1 and 20")?;
@@ -138,7 +162,7 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
                     return Err("--pages must be between 1 and 20".into());
                 }
             }
-            "--subreddit" if verb == "search-reddit" => {
+            "--subreddit" if verb != "fetch-reddit" => {
                 subreddit = Some(take_value(args, &mut index, "--subreddit")?);
             }
             "--smart" if verb == "search-reddit" => {
@@ -158,15 +182,26 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
     ) {
         return Err("--period must be hour, day, week, month, year, or all".into());
     }
-    let command = if verb == "fetch-reddit" {
+    let command = if listing {
         if !matches!(sort.as_str(), "hot" | "new" | "top" | "rising") {
             return Err("--sort must be hot, new, top, or rising".into());
         }
-        Command::Listing {
-            subreddit: positional,
-            sort,
-            period,
-            pages,
+        if verb == "search-feed" {
+            reddit_offline::search_query::FeedQuery::new(&positional)?;
+            Command::FeedSearch {
+                query: positional,
+                subreddit: subreddit.unwrap_or_else(|| "popular".into()),
+                sort,
+                period,
+                pages,
+            }
+        } else {
+            Command::Listing {
+                subreddit: positional,
+                sort,
+                period,
+                pages,
+            }
         }
     } else {
         if !matches!(sort.as_str(), "relevance" | "new" | "top" | "comments") {
@@ -185,6 +220,31 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
 
 pub async fn run(app: AppHandle, browser: Arc<Browser>, request: Request) {
     let (verb, requested, result) = match request.command {
+        Command::WebSearch { query, subreddit } => {
+            let result = crate::search_web(query.clone(), subreddit.clone()).await;
+            let success = result.is_ok();
+            let requested = json!({"query":query,"subreddit":subreddit});
+            match result {
+                Ok(rows) => println!("{}", json!({"ok":true,"command":"search-web","requested":requested,"result":rows})),
+                Err(error) => println!("{}", error_output("search-web", requested, &error)),
+            }
+            app.exit(exit_code(success));
+            return;
+        }
+        Command::FetchPost { url } => {
+            let result = crate::open_link_post(app.state(), app.state(), url.clone()).await;
+            ("fetch-post", json!({"url":url}), result.map(|download| download.snapshot))
+        }
+        Command::FeedSearch { query, subreddit, sort, period, pages } => {
+            let result = crate::search_feed_operation(
+                &browser, &query, &subreddit, &sort, &period, pages,
+            ).await;
+            (
+                "search-feed",
+                json!({"query":query,"subreddit":subreddit,"sort":sort,"period":period,"pages":pages}),
+                result,
+            )
+        }
         Command::Listing {
             subreddit,
             sort,
@@ -366,6 +426,31 @@ mod tests {
         assert!(matches!(request.command, Command::Listing { pages: 2, .. }));
         for count in ["0", "21", "many"] {
             let args = ["fetch-reddit".into(), "soccer".into(), "--pages".into(), count.into()];
+            assert!(dispatch(&args, cfg!(unix)).is_err());
+        }
+    }
+
+    #[test]
+    fn web_search_and_post_cli_keep_scope_and_reject_non_discussions() {
+        let args = ["search-web", "learn", "--subreddit", "rust"].map(String::from);
+        assert!(matches!(live(&args).command, Command::WebSearch { subreddit: Some(s), .. } if s == "rust"));
+        let args = ["fetch-post", "https://reddit.com/r/rust/comments/abc123/"].map(String::from);
+        assert!(matches!(live(&args).command, Command::FetchPost { url } if url.contains("/comments/abc123/")));
+        let bad = ["fetch-post", "https://reddit.com/r/rust/"].map(String::from);
+        assert!(dispatch(&bad, cfg!(unix)).is_err());
+    }
+
+    #[test]
+    fn feed_search_defaults_to_popular_and_preserves_listing_options() {
+        let request = live(&["search-feed".into(), "goal".into()]);
+        assert!(matches!(request.command, Command::FeedSearch { subreddit, sort, pages: 5, .. }
+            if subreddit == "popular" && sort == "hot"));
+        let args = ["search-feed", "late goal", "--subreddit", "soccer", "--sort", "new", "--pages", "3"]
+            .map(String::from);
+        assert!(matches!(live(&args).command, Command::FeedSearch { query, subreddit, sort, pages: 3, .. }
+            if query == "late goal" && subreddit == "soccer" && sort == "new"));
+        for option in [["--pages", "21"], ["--sort", "comments"], ["--pages", "0"]] {
+            let args = ["search-feed", "goal", option[0], option[1]].map(String::from);
             assert!(dispatch(&args, cfg!(unix)).is_err());
         }
     }

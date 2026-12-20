@@ -398,13 +398,6 @@ pub fn popular_listing_response_structure(
     }
     Ok(serde_json::json!({
         "listing_path":base.path(),
-        "canonical":document.select(&selector("#canonical-url-updater, link[rel=canonical]")).take(4)
-            .filter_map(|el| el.value().attr("value").or_else(|| el.value().attr("href")))
-            .filter_map(|v| base.join(v).ok()).map(|u| u.path().to_string()).collect::<Vec<_>>(),
-        "titles":document.select(&selector("title")).take(2)
-            .map(|el| el.text().collect::<String>().chars().take(80).collect::<String>()).collect::<Vec<_>>(),
-        "tags":document.select(&selector("body > *")).take(24)
-            .map(|el| el.value().name()).collect::<Vec<_>>(),
         "html_bytes":html.len(),
         "server_rendered_posts":document.select(&selector("shreddit-post")).take(500).count(),
         "continuation_count":continuations.len(),

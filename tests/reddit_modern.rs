@@ -716,6 +716,24 @@ fn zero_comment_post_is_confirmed_empty() {
 }
 
 #[test]
+fn native_listing_shell_only_corrects_casing_of_the_same_public_listing() {
+    let shell = |target: &str| {
+        let body = format!(r#"<div id="canonical-url-updater" value="{target}"></div>"#);
+        reddit_html::parse_native(response("/r/denmark/new/", &body)).err()
+            .and_then(|error| error.downcast::<reddit_html::ListingCase>().ok())
+    };
+    let spelling = shell("https://www.reddit.com/r/Denmark/new/").unwrap();
+    assert_eq!(spelling.name, "Denmark");
+    assert_eq!(spelling.path, "/r/denmark/new/");
+    for rejected in [
+        "https://example.org/r/Denmark/new/", "/r/Denmark/top/", "/r/sweden/new/",
+        "/r/denmark/new/", "/r/Denmark/comments/a1/post/",
+    ] {
+        assert!(shell(rejected).is_none(), "{rejected}");
+    }
+}
+
+#[test]
 fn verification_page_and_unslugged_post_shell_are_interim() {
     let challenge = r#"<html><body><main></main><form hidden method="GET" action="/r/soccer/">
         <input type="hidden" name="solution" /><input type="hidden" name="js_challenge" value="1"/>
