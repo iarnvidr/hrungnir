@@ -303,14 +303,28 @@ pub async fn interactive_search(
         let name = s.trim().trim_matches('/');
         name.strip_prefix("r/").unwrap_or(name).to_owned()
     });
-    open_window(app, url.into(), Some(scope)).await
+    open_window(app, url.into(), Some(DiscussionSearch { scope })).await
+}
+
+struct DiscussionSearch {
+    scope: Option<String>,
+}
+
+#[tauri::command]
+pub fn show_search_results(app: tauri::AppHandle, label: String) -> Result<(), String> {
+    let window = label.strip_prefix("discussion-search-")
+        .and_then(|n| n.parse::<u64>().ok())
+        .and_then(|_| app.get_webview_window(&label))
+        .ok_or("The DuckDuckGo results window has closed.")?;
+    window.unminimize().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())
 }
 
 // Only an explicit interactive search can hand off discussions to the reader.
 // Normal external article windows keep their original navigation behavior.
-fn route_result(app: &tauri::AppHandle, url: &tauri::Url, search: &Option<Option<String>>) -> bool {
+fn route_result(app: &tauri::AppHandle, url: &tauri::Url, search: Option<&DiscussionSearch>) -> bool {
     let Some(scope) = search else { return false };
-    let Some(link) = reddit_offline::web_search::discussion(url.as_str(), scope.as_deref()) else {
+    let Some(link) = reddit_offline::web_search::discussion(url.as_str(), scope.scope.as_deref()) else {
         return false;
     };
     let handle = app.clone();
@@ -320,12 +334,14 @@ fn route_result(app: &tauri::AppHandle, url: &tauri::Url, search: &Option<Option
     true
 }
 
-async fn open_window(app: tauri::AppHandle, url: String, search: Option<Option<String>>) -> Result<String, String> {
+async fn open_window(app: tauri::AppHandle, url: String, search: Option<DiscussionSearch>) -> Result<String, String> {
     let mut target = reddit_offline::linked_content::public_url(&url)?;
     if let Ok(original) = tauri::Url::parse(&url) {
         target.set_fragment(original.fragment());
     }
-    let label = format!("web-link-{}", WINDOW_ID.fetch_add(1, Ordering::Relaxed));
+    let prefix = if search.is_some() { "discussion-search" } else { "web-link" };
+    let label = format!("{prefix}-{}", WINDOW_ID.fetch_add(1, Ordering::Relaxed));
+    let search = search.map(std::sync::Arc::new);
     let result = label.clone();
     let handle = app.clone();
     super::on_main(app, move || {
@@ -342,7 +358,7 @@ async fn open_window(app: tauri::AppHandle, url: String, search: Option<Option<S
             .min_inner_size(480.0, 360.0)
             .incognito(true)
             .on_navigation(move |url| {
-                !route_result(&nav_app, url, &nav_search)
+                !route_result(&nav_app, url, nav_search.as_deref())
                     && reddit_offline::linked_content::public_url(url.as_str()).is_ok()
             })
             .on_document_title_changed(|window, _| {
@@ -354,7 +370,7 @@ async fn open_window(app: tauri::AppHandle, url: String, search: Option<Option<S
                 }
             })
             .on_new_window(move |url, _| {
-                if !route_result(&popup_app, &url, &search)
+                if !route_result(&popup_app, &url, search.as_deref())
                     && reddit_offline::linked_content::public_url(url.as_str()).is_ok() {
                     let app = popup_app.clone();
                     let label = popup_label.clone();

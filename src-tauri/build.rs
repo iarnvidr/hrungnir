@@ -16,6 +16,7 @@ fn main() {
             "search_feed",
             "search_web",
             "interactive_search",
+            "show_search_results",
             "fetch_search_page",
             "open_web_link",
             "fetch_link_article",

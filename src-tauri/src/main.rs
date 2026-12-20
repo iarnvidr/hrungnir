@@ -1741,6 +1741,7 @@ fn main() {
             search_feed,
             search_web,
             web_links::interactive_search,
+            web_links::show_search_results,
             fetch_search_page,
             web_links::open_web_link,
             web_links::fetch_link_article,

@@ -426,6 +426,52 @@ pub fn parse_native(response: crate::response_capture::CapturedResponse) -> Resu
     parse_page(response, true)
 }
 
+/// A Reddit shell for an abbreviated discussion URL may specify a title slug.
+/// Only accept an ordinary thread on the same origin, community and post ID.
+#[derive(Debug)]
+pub struct PostTitlePath {
+    pub from: String,
+    pub path: String,
+}
+
+impl std::fmt::Display for PostTitlePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{INTERIM}post address redirect")
+    }
+}
+
+impl std::error::Error for PostTitlePath {}
+
+fn post_title_path(document: &Html, base: &Url) -> Option<PostTitlePath> {
+    let source = crate::app_links::parse(base.as_str())?;
+    if source.kind != "post" || source.anchor.is_some() { return None; }
+    let marker = document.select(&selector("#canonical-url-updater[value]")).next()?;
+    let target = base.join(marker.value().attr("value")?).ok()?;
+    let post = crate::app_links::parse(target.as_str())?;
+    if target.origin() != base.origin() || post.id != source.id
+        || post.subreddit != source.subreddit || post.anchor.is_some()
+        || target.path() == base.path() || target.path().trim_matches('/').split('/').count() != 5
+    {
+        return None;
+    }
+    Some(PostTitlePath { from: base.path().into(), path: target.path().into() })
+}
+
+#[test]
+fn post_title_updates_are_bound_to_the_initial_discussion() {
+    let base = Url::parse("https://www.reddit.com/r/rust/comments/abc123/").unwrap();
+    let update = |s: &str| post_title_path(&Html::parse_document(&format!(
+        r#"<div id="canonical-url-updater" value="{s}"></div>"#
+    )), &base);
+    assert_eq!(update("/r/Rust/comments/abc123/learn/?utm_source=test").unwrap().path,
+        "/r/Rust/comments/abc123/learn/");
+    for bad in ["https://evil.example/r/rust/comments/abc123/learn/",
+        "/r/rust/comments/different/learn/", "/r/other/comments/abc123/learn/",
+        "/r/rust/comments/abc123/learn/comment/"] {
+        assert!(update(bad).is_none());
+    }
+}
+
 /// A listing shell can advertise the community's canonical capitalization
 /// without serving any rows. Only the name, never a remote URL, is reused.
 #[derive(Debug)]
@@ -496,6 +542,11 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
     let html = decode(&response)?;
     let document = Html::parse_document(&html);
     if let Some(waiting) = interim_page(&document, post_id.is_some()) {
+        if native && waiting == "post address redirect" {
+            if let Some(title) = post_title_path(&document, &base) {
+                return Err(Box::new(title));
+            }
+        }
         return Err(format!("{INTERIM}{waiting}").into());
     }
     if native && !searching && post_id.is_none() {

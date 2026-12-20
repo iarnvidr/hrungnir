@@ -39,7 +39,9 @@
         <p class="small muted">Relevance search combines your original query with a series-name search, including discussions without an exact episode code. Quoted phrases and Reddit operators stay as typed. Downloaded posts match alternative episode spellings.</p>
         <p class="small muted">Live feeds check up to five pages of Hot posts on this Mac. All words must appear in the title, summary, flair or community name.</p>
         <button type="button" class="button secondary" id="search-web">Search Reddit via DuckDuckGo</button>
-        <p class="small muted">Sends your query and selected community to DuckDuckGo. Select a result here to fetch the post and available comments.</p>
+        <button type="button" class="button secondary" id="search-web-back" hidden>Back to DuckDuckGo results</button>
+        <p class="small muted">Sends your query and selected community to DuckDuckGo. Select a Reddit discussion in the results window to open it and fetch available comments here.</p>
+        <button type="button" class="button secondary" id="search-web-inline">Try inline DuckDuckGo results</button>
       </div></details>
       <div id="cache-search-results" class="cache-search-results" role="region" aria-label="Downloaded post search suggestions" hidden>
         <p id="cache-search-status" class="cache-search-status" role="status" aria-live="polite" hidden></p>
