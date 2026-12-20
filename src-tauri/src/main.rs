@@ -302,6 +302,11 @@ struct LiveSearchResponse {
     search_page: Option<browser::SearchPageState>,
 }
 
+#[tauri::command]
+async fn search_web(query: String, subreddit: Option<String>) -> Result<Vec<reddit_offline::web_search::Hit>, String> {
+    reddit_offline::web_search::search(&query, subreddit.as_deref()).await
+}
+
 async fn search_feed_operation(
     browser: &Arc<browser::Browser>,
     query: &str,
@@ -1734,6 +1739,9 @@ fn main() {
             fetch_listing_page,
             search_reddit,
             search_feed,
+            search_web,
+            web_links::interactive_search,
+            web_links::show_search_results,
             fetch_search_page,
             web_links::open_web_link,
             web_links::fetch_link_article,

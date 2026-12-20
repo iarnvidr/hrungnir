@@ -1,6 +1,6 @@
 # Apple Silicon build and acceptance
 
-Version 0.6.18 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
+Version 0.6.19 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing; press Enter for live Reddit results. Click a post; existing content opens immediately, while comments and media load independently. External article links offer inline text or a separate native webview. The bundle identifier is `io.github.iarnvidr.hrungnir`.
 
 Install in Applications to register `hrungnir://open?url=…` links. Direct delivery also uses `open -a Hrungnir 'https://www.reddit.com/r/soccer/'`; see [app links](APP_LINKS.md). Native Mac Launch Services, cold/running delivery and window focus remain acceptance items; Linux tests and packaged scheme metadata do not prove those Mac behaviors.
 
@@ -12,6 +12,14 @@ Select **Live Popular** or **Live r/…** in **Search in**. The reader fetches u
 
 The native CLI supports the same scan with a choice of listing sort. For example, run `/Applications/Hrungnir.app/Contents/MacOS/offline-reader-desktop --cli search-feed "discussion" --subreddit soccer --sort hot --pages 5`. Omit the subreddit for Popular. The page limit is 1–20. Inspect `result.diagnostics.feed_scanned` and `listing_page_counts` alongside `thread_count`. This is a bounded search of fresh listings. It does not call Reddit’s search endpoint.
 
+## Open a DuckDuckGo result
+
+Enter a query and choose **Options → Search Reddit via DuckDuckGo**. For a single community, first select it under **Search in**. Selecting a matching Reddit discussion opens a reader tab and fetches available comments. Use **Options → Back to DuckDuckGo results** to return to the last open search window. The results window has no local reader permissions. Only validated Reddit discussion URLs are handed to the native post loader.
+
+**Try inline DuckDuckGo results** and `--cli search-web QUERY [--subreddit NAME]` ask DuckDuckGo for HTML results. The service may request interactive verification. The CLI reports that as an error. In the reader, **Open interactive DuckDuckGo** starts an interactive request. Web searches are explicit and include the selected community when applicable.
+
+Pass a returned `result[].link.url` to `--cli fetch-post REDDIT_POST_URL`. Compare `result.threads[0].comments.length` with `comment_count` for the downloaded and reported totals. Use `--cli read POST_ID` in the same data directory to read the cached discussion offline.
+
 ## Build verification versus native Mac verification
 
 The app is cross-compiled from Linux, assembled as a native ARM bundle and ad-hoc signed. Structural checks cover main executable architecture/system dependencies and code/resource hashes; media helpers are independently signed before the bundle. These checks do not prove native Mac launch, WKWebView behavior, Apple's codesign assessment or Gatekeeper acceptance.
@@ -21,7 +29,7 @@ The user's 0.5.2 Mac screenshot and support ZIP now establish launch, local read
 The archive is ad-hoc signed, not Developer ID signed or notarized. Ad-hoc signing is not a Gatekeeper approval or notarization. The updater signature verifies update packages only; it is separate from the app's code signature and notarization. macOS may require approval in Privacy & Security. On the destination Mac:
 
 ```sh
-shasum -a 256 Hrungnir-0.6.18-macos-arm64.zip
+shasum -a 256 Hrungnir-0.6.19-macos-arm64.zip
 codesign --verify --deep --strict --verbose=2 'Hrungnir.app'
 open 'Hrungnir.app'
 ```

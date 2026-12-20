@@ -3,9 +3,11 @@
 use crate::browser::Browser;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 pub enum Command {
+    WebSearch { query: String, subreddit: Option<String> },
+    FetchPost { url: String },
     FeedSearch {
         query: String,
         subreddit: String,
@@ -111,6 +113,20 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
     let Some((verb, args)) = remaining.split_first() else {
         return Ok(Mode::Legacy);
     };
+    if verb == "search-web" {
+        let (query, subreddit) = match args {
+            [q] => (q.clone(), None),
+            [q, flag, scope] if flag == "--subreddit" => (q.clone(), Some(scope.clone())),
+            _ => return Err("Usage: search-web QUERY [--subreddit NAME]".into()),
+        };
+        reddit_offline::web_search::search_url(&query, subreddit.as_deref(), false)?;
+        return Ok(Mode::Live(Request { data_dir, command: Command::WebSearch { query, subreddit } }));
+    }
+    if verb == "fetch-post" {
+        let [url] = args else { return Err("Usage: fetch-post REDDIT_POST_URL".into()) };
+        let link = reddit_offline::web_search::discussion(url, None).ok_or("Expected a Reddit post URL")?;
+        return Ok(Mode::Live(Request { data_dir, command: Command::FetchPost { url: link.url } }));
+    }
     if !matches!(verb.as_str(), "fetch-reddit" | "search-reddit" | "search-feed") {
         return Ok(Mode::Legacy);
     }
@@ -204,6 +220,21 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
 
 pub async fn run(app: AppHandle, browser: Arc<Browser>, request: Request) {
     let (verb, requested, result) = match request.command {
+        Command::WebSearch { query, subreddit } => {
+            let result = crate::search_web(query.clone(), subreddit.clone()).await;
+            let success = result.is_ok();
+            let requested = json!({"query":query,"subreddit":subreddit});
+            match result {
+                Ok(rows) => println!("{}", json!({"ok":true,"command":"search-web","requested":requested,"result":rows})),
+                Err(error) => println!("{}", error_output("search-web", requested, &error)),
+            }
+            app.exit(exit_code(success));
+            return;
+        }
+        Command::FetchPost { url } => {
+            let result = crate::open_link_post(app.state(), app.state(), url.clone()).await;
+            ("fetch-post", json!({"url":url}), result.map(|download| download.snapshot))
+        }
         Command::FeedSearch { query, subreddit, sort, period, pages } => {
             let result = crate::search_feed_operation(
                 &browser, &query, &subreddit, &sort, &period, pages,
@@ -397,6 +428,16 @@ mod tests {
             let args = ["fetch-reddit".into(), "soccer".into(), "--pages".into(), count.into()];
             assert!(dispatch(&args, cfg!(unix)).is_err());
         }
+    }
+
+    #[test]
+    fn web_search_and_post_cli_keep_scope_and_reject_non_discussions() {
+        let args = ["search-web", "learn", "--subreddit", "rust"].map(String::from);
+        assert!(matches!(live(&args).command, Command::WebSearch { subreddit: Some(s), .. } if s == "rust"));
+        let args = ["fetch-post", "https://reddit.com/r/rust/comments/abc123/"].map(String::from);
+        assert!(matches!(live(&args).command, Command::FetchPost { url } if url.contains("/comments/abc123/")));
+        let bad = ["fetch-post", "https://reddit.com/r/rust/"].map(String::from);
+        assert!(dispatch(&bad, cfg!(unix)).is_err());
     }
 
     #[test]

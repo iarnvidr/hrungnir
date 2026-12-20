@@ -171,14 +171,8 @@ async (page) => {
     'local recovery retried the denied live request');
   await page.locator('#search-scope').selectOption('subreddit');
   await page.waitForFunction(() => document.querySelector('#reader-feedback .search-live-feed')?.textContent === 'Search live r/soccer feed');
-  assert(await page.evaluate(() => !window.__ux.calls.some(c => c.command === 'open_web_link' || c.command === 'search_feed')),
+  assert(await page.evaluate(() => !window.__ux.calls.some(c => ['open_web_link', 'search_feed', 'search_web', 'interactive_search'].includes(c.command))),
     'a denied request automatically sent the query elsewhere');
-  await page.locator('#reader-feedback .search-web').click();
-  await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'open_web_link'));
-  assert(await page.evaluate(() => {
-    const url = new URL(window.__ux.calls.find(c => c.command === 'open_web_link').args.url);
-    return url.origin === 'https://duckduckgo.com' && url.searchParams.get('q') === 'site:reddit.com/r/soccer/comments/ gangs of london s02e08';
-  }), 'web search omitted the selected community or query');
   await page.locator('#reader-feedback .search-live-feed').click();
   await page.waitForFunction(() => document.querySelector('#thread-count').textContent === '1 of 53 posts');
   assert(await page.evaluate(() => document.querySelector('.listing-controls').hidden && window.__ux.calls.filter(c => c.command === 'search_feed').at(-1).args.subreddit === 'soccer'),
@@ -194,5 +188,37 @@ async (page) => {
   await page.locator('#search-scope').selectOption('popular');
   await page.waitForFunction(() => document.querySelector('#empty-state').textContent.includes('No matches in 53 live posts'));
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'live search controls overflow narrow window');
+  await page.locator('#search-scope').selectOption('subreddit');
+  await page.waitForFunction(() => document.querySelector('#reader-feedback .search-web'));
+  await page.locator('#reader-feedback .search-web').click();
+  await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'interactive_search' && c.args.subreddit === 'soccer'));
+  await page.locator('.search-options summary').click();
+  await page.waitForFunction(() => document.querySelector('#cache-search-results').hidden);
+  await page.locator('#search-web-back').click();
+  await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'show_search_results' && c.args.label === 'web-search-fixture'));
+  await page.locator('.search-options summary').click();
+  await page.locator('#search-web-inline').click();
+  await page.waitForFunction(() => document.querySelectorAll('#thread-list .web-search-hit').length === 1);
+  assert(await page.evaluate(() => {
+    const args = window.__ux.calls.find(c => c.command === 'search_web').args;
+    return args.subreddit === 'soccer' && args.query === 'gangs of london s02e08'
+      && !document.querySelector('.web-search-hit b') && document.querySelector('.web-search-hit').textContent.includes('<b>');
+  }), 'web search omitted the selected community, query or safe rendering');
+  await page.evaluate(() => {
+    window.__ux.search.comments = [{id:'t1_webparent', parent_id:'t3_video', author:'Reader', body:'Comment from selected web result'}];
+  });
+  await page.locator('.web-search-hit').click();
+  await page.waitForFunction(() => !document.querySelector('#reader-panel').hidden &&
+    document.querySelector('#thread-view').textContent.includes('Comment from selected web result'));
+  assert(await page.evaluate(() => window.__ux.calls.filter(c => c.command === 'open_link_post').at(-1).args.url === window.__ux.threads[1].permalink),
+    'selected discussion was not acquired by the native reader');
+  await page.evaluate(() => { window.__ux.search.verifyWeb = true; });
+  await page.locator('.search-options summary').click();
+  await page.locator('#search-web-inline').click();
+  await page.waitForFunction(() => document.querySelector('#reader-feedback').textContent.includes('verification'));
+  assert(await page.evaluate(() => window.__ux.calls.filter(c => c.command === 'interactive_search').length === 1),
+    'interactive search started without an explicit request');
+  await page.locator('#reader-feedback .feedback-action').click();
+  await page.waitForFunction(() => window.__ux.calls.filter(c => c.command === 'interactive_search' && c.args.subreddit === 'soccer').length === 2);
   return {passed: ['typing safety', 'focus without fetch', 'flair-filtered navigation', 'comment tree hjkl', 'redraw preserves comment state', 'subreddit hjkl', 'search-result navigation', 'search scopes and match modes', 'downloaded comment search without network', 'Escape preserves query', 'shortcut help', 'empty/error/retry states', 'narrow search layout']};
 }

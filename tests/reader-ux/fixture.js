@@ -86,6 +86,15 @@
         return 'https://v.redd.it/fixture/HLSPlaylist.m3u8';
       }
       if (command === 'open_web_link') return 'web-link-fixture';
+      if (command === 'interactive_search') return 'web-search-fixture';
+      if (command === 'show_search_results') return null;
+      if (command === 'search_web') {
+        if (search.verifyWeb) throw new Error('DuckDuckGo requested verification.');
+        return threads.slice(0, 2).filter(t => !args.subreddit || t.subreddit === args.subreddit).map(t => ({
+          link: { kind: 'post', id: t.id, subreddit: t.subreddit, url: t.permalink, anchor: null, sort: 'hot', top_period: 'day' },
+          title: t.title, snippet: '<b>DuckDuckGo snippet</b>',
+        }));
+      }
       if (command === 'search_feed') {
         const rows = args.subreddit === 'popular' ? search.rows : search.rows.filter(t => t.subreddit === args.subreddit);
         const result = snap(rows);

@@ -10,6 +10,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub mod app_links;
 pub mod browsing;
 pub mod search_query;
+pub mod web_search;
 pub mod ca;
 pub mod comment_pages;
 pub mod cli;
