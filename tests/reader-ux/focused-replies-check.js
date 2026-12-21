@@ -58,7 +58,7 @@ async (page) => {
   assert(await page.locator('[data-comment-id="t1_nested"].depth-2').count() === 1, 'appended grandchild did not match its mounted depth');
   const summary = await page.locator('#discussion-comments .comments-header').evaluate(node => node.textContent);
   assert(summary.includes('3 downloaded'), `downloaded reply count was not updated: ${summary}`);
-  assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Load replies', 'reply action label changed');
+  assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Check for more replies', 'reply action must distinguish updates from local expansion');
   assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
   assert((await page.locator('[data-testid="collapse-t1_parent"]').innerText()).includes('hide 1 reply'), 'existing collapse state/count was not preserved');
   assert(await page.locator('#thread-view h1').count() === 1 && await page.locator('[data-comment-id="t1_child"]').count() === 1, 'existing reader nodes were replaced');
