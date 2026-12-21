@@ -50,6 +50,11 @@
     ? tauri.core.invoke.bind(tauri.core)
     : null;
   let tabSync = Promise.resolve();
+  const discussionWriters = new Set([
+    'fetch_listing_page', 'open_link_post', 'fetch_comment_page', 'fetch_thread',
+    'fetch_subreddit', 'search_feed', 'search_reddit', 'fetch_search_page',
+    'import_json', 'import_fixture', 'save_library_post'
+  ]);
   const positionReads = new WeakMap();
   let positionReadSequence = 0;
   let acceptedPositionRead = 0;
@@ -59,7 +64,7 @@
     const startedDuringSave = pendingPositionSaves > 0;
     // Opening a background tab can start a capture in the same event.
     // Publish tab protection before the capture can evict anything.
-    await tabSync;
+    if (discussionWriters.has(command)) await tabSync;
     const result = await nativeInvoke(command, args);
     const incoming = result?.snapshot ?? result;
     if (incoming && Array.isArray(incoming.threads) && Object.hasOwn(incoming, 'position')) {
