@@ -48,6 +48,10 @@ async (page) => {
     document.querySelector('.reader-article-slot .link-article-body')?.textContent.includes('Library article text'));
   calls = await articleCalls();
   assert(calls.length === 3 && calls[2].cached_only === true, 'Library disk hit triggered a live fetch');
+  await page.locator('.reader-article-slot .save-cached-article').click();
+  await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'save_cached_content' &&
+    c.args.content === 'article' && c.args.id === 't3_article' && c.args.collection === 'Articles'));
+  assert((await articleCalls()).length === 3, 'saving a cached article contacted its publisher again');
   await page.evaluate(() => window.__ux.articleDisk.delete('t3_article'));
 
   await workspace.click();

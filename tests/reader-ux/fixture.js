@@ -288,6 +288,7 @@
         articleCompleted.push(args.id);
         return { status: 'loaded', source, title: 'The next space mission', body: Array.from({length: 16}, (_, i) => `Paragraph ${i + 1}. A synthetic article used to check stable expansion, readable line length and shared article rendering. This content belongs in both the listing and the opened post.`).join('\n\n'), url: 'https://example.org/story', cached: false };
       }
+      if (command === 'save_cached_content') return library;
       if (command === 'save_library_post') {
         if (args.keep_forever) search.focusedCommentIds = [];
         const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: [], missing: [] };

@@ -38,6 +38,9 @@ async (page) => {
     assert(strip.length === 31 && inactive.every(({id}, i) => strip[i].label === `Open ${id}` && strip[i].selected === 'false') &&
       strip[30].selected === 'true' && await opens() === 'open_cached_thread:t3_article',
     'the ordered 31-tab strip or its active cached-only tab was not restored');
+    const protectedTabs = await page.evaluate(() => window.__ux.calls.filter(c => c.command === 'set_open_posts').at(-1)?.args.ids);
+    assert(protectedTabs?.length === 31 && protectedTabs.includes('t3_article') &&
+      inactive.every(tab => protectedTabs.includes(tab.id)), 'restored background tabs were left out of the protected set');
     await restoredAnchor();
 
     const nonLastTabs = [
