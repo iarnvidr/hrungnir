@@ -10,11 +10,12 @@ use std::{
 
 const HELP: &str = "Hrungnir --cli [--data-dir DIR] COMMAND\n\
   library list | search QUERY | save ID [COLLECTION] | remove ID\n\
+  library save-media ID [COLLECTION] | save-article ID [COLLECTION]  (offline copies)\n\
   library save-url URL article|video|image [COLLECTION]\n\
   library export FILE.zip | import FILE.zip | export-links FILE.json\n\
   import links FILE.json|FILE.html [COLLECTION]  (bookmarks only; no downloads)\n\
   groups list | put FILE.json | delete ID\n\
-  search QUERY | read ID | cache settings [HOURS] | doctor\n\
+  search QUERY | read ID | cache settings [HOURS] (linked content) | doctor\n\
   fetch-reddit SUBREDDIT [--sort hot|new|top|rising] [--period PERIOD] [--pages N]\n\
   search-feed QUERY [--subreddit NAME] [--sort hot|new|top|rising] [--period PERIOD] [--pages N]\n\
     Match on-device across fresh listings (default: Popular, hot, 5 pages, max 20).\n\
@@ -116,6 +117,13 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
         ["library", "save", id] | ["library", "save", id, _] => {
             let collection = strings.get(3).copied().unwrap_or("Library");
             serde_json::to_value(cache.save_item(id, "post", collection, true)?)?
+        }
+        ["library", action @ ("save-media" | "save-article"), id]
+        | ["library", action @ ("save-media" | "save-article"), id, _] => {
+            let (content, default) = if *action == "save-media" { ("media", "Media") } else { ("article", "Articles") };
+            let collection = strings.get(3).copied().unwrap_or(default);
+            let saved = crate::linked_content::save_cached(&root, id, content, collection)?;
+            serde_json::json!({"saved":saved,"keep_forever":true})
         }
         ["library", "remove", id] => {
             cache.remove_saved_item(id)?;

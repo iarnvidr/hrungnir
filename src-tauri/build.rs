@@ -42,6 +42,8 @@ fn main() {
             "save_library_post",
             "remove_library_item",
             "save_linked_content",
+            "save_cached_content",
+            "set_open_posts",
             "export_library_bundle",
             "import_library_bundle",
             "validate_cached_media",

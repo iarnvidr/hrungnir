@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_checks_source_permalink_and_expiry_with_witness_intact() {
+    fn preflight_checks_source_and_permalink_without_expiring_old_discussions() {
         let db_path = witness_db_path();
         let store = DesktopStore::new(db_path.clone());
         let cache = Cache::open(&db_path).unwrap();
@@ -412,18 +412,18 @@ mod tests {
             assert_eq!(changed, 1);
         };
 
-        for condition in ["source", "permalink", "expired"] {
+        for condition in ["source", "permalink", "old"] {
             assert!(preflight().is_some(), "before {condition}");
             let mut ineligible = cache.read("t3_a").unwrap().unwrap();
             match condition {
                 "source" => ineligible.source = None,
                 "permalink" => ineligible.permalink = Some(DETAIL.replace("/a/", "/b/")),
-                "expired" => ineligible.captured_at = 0,
+                "old" => ineligible.captured_at = 0,
                 _ => unreachable!(),
             }
             replace_row(&ineligible);
             assert!(witness_exists(), "before preflight: {condition}");
-            assert!(preflight().is_none(), "{condition}");
+            assert_eq!(preflight().is_some(), condition == "old", "{condition}");
             assert!(witness_exists(), "after preflight: {condition}");
             assert_eq!(cache.read("t3_a").unwrap().unwrap(), ineligible);
             replace_row(&original);

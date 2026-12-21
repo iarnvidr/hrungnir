@@ -16,10 +16,12 @@ fn temporary_saved_metadata_is_deleted_with_expired_pruned_or_budget_evicted_tex
         cache
             .put_group(&group("media", &["rust"], Some(1), None))
             .unwrap();
+        let mut temporary = thread("t3_temporary", "rust", 1);
+        if action == "expiry" { temporary.source = Some("linked".into()); }
         cache
             .import_batch(
                 &[
-                    thread("t3_temporary", "rust", 1),
+                    temporary,
                     thread("t3_protected", "rust", 1),
                 ],
                 100000,
@@ -213,7 +215,8 @@ fn saved_items_require_content_preserve_timestamp_and_remove_only_protection() {
     assert_eq!(s.cache().saved_items().unwrap(), [second]);
     assert!(cache.is_protected("t3_one").unwrap());
     assert_eq!(cache.media_policy("t3_one").unwrap(), None);
-    assert!(cache.save_item("t3_one", "audio", "Library", true).is_err());
+    assert!(cache.save_item("t3_one", "audio", "Library", true).is_ok());
+    assert!(cache.save_item("t3_one", "archive", "Library", true).is_err());
     assert!(cache.save_item("t3_one", "post", "\n", true).is_err());
     assert_eq!(cache.prune(i64::MAX).unwrap(), 0);
     cache
@@ -249,8 +252,8 @@ fn group_text_forever_and_saved_keep_survive_ttl_manual_prune_and_budget() {
         .import(&next, serde_json::to_string(&next).unwrap().len() as u64)
         .unwrap();
     assert_eq!(cache.list().unwrap().len(), 3);
-    assert_eq!(cache.expire_post_cache(1000000).unwrap(), 1);
-    assert_eq!(cache.prune(i64::MAX).unwrap(), 0);
+    assert_eq!(cache.expire_post_cache(1000000).unwrap(), 0);
+    assert_eq!(cache.prune(i64::MAX).unwrap(), 1);
     assert_eq!(cache.list().unwrap().len(), 2);
     assert_eq!(cache.media_policy("t3_group").unwrap(), Some(24));
     assert_eq!(cache.groups().unwrap().len(), 1);
@@ -286,10 +289,9 @@ fn group_hours_override_global_and_linked_sources_expire_but_fixtures_do_not() {
         )
         .unwrap();
     assert_eq!(cache.expire_post_cache(3601).unwrap(), 0); // Exact boundary is retained.
-    assert_eq!(cache.expire_post_cache(3602).unwrap(), 1);
-    assert!(cache.read("t3_default").unwrap().is_some());
-    assert_eq!(cache.expire_post_cache(172802).unwrap(), 3);
-    assert_eq!(cache.list().unwrap(), ["t3_fixture"]);
+    assert_eq!(cache.expire_post_cache(3602).unwrap(), 0);
+    assert_eq!(cache.expire_post_cache(172802).unwrap(), 2);
+    assert_eq!(cache.list().unwrap(), ["t3_default", "t3_fixture", "t3_short"]);
     cache.prune(i64::MAX).unwrap();
     assert_eq!(s.cache().groups().unwrap().len(), 1);
 }
@@ -307,7 +309,8 @@ fn media_forever_is_independent_of_text_and_survives_text_expiration() {
     assert_eq!(status.expires_at, None);
     assert_eq!(status.fully_watched_at, Some(10));
     assert!(!cache.is_protected("t3_one").unwrap());
-    assert_eq!(cache.expire_post_cache(100000).unwrap(), 1);
+    assert_eq!(cache.expire_post_cache(100000).unwrap(), 0);
+    assert_eq!(cache.prune(i64::MAX).unwrap(), 1);
     assert_eq!(s.cache().media_policy("t3_one").unwrap(), None);
     assert!(media_watch::sweep(&s.media(), 1000000).unwrap().is_empty());
     assert!(s.media().join("t3_one/clip.mp4").exists());

@@ -370,7 +370,7 @@ fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
 }
 
 #[test]
-fn comment_page_refresh_survives_expiry_at_original_capture_deadline() {
+fn both_discussions_survive_the_link_deadline_after_one_refreshes() {
     let mut cache = Cache::open(":memory:").unwrap();
     cache.set_post_cache_hours(1).unwrap();
     let thread = comment_page_thread();
@@ -393,10 +393,10 @@ fn comment_page_refresh_survives_expiry_at_original_capture_deadline() {
     assert_eq!(added, 1);
     assert_eq!(merged.captured_at, merge_at);
 
-    // Both rows were originally due to expire. Only the refreshed row survives.
+    // Neither the refreshed discussion nor the untouched peer has an age limit.
     let expiry_at = COMMENT_CAPTURED_AT + 3601;
-    assert_eq!(cache.expire_post_cache(expiry_at).unwrap(), 1);
-    assert!(cache.read(&peer.id).unwrap().is_none());
+    assert_eq!(cache.expire_post_cache(expiry_at).unwrap(), 0);
+    assert_eq!(cache.read(&peer.id).unwrap().unwrap(), peer);
     assert_eq!(cache.read(&thread.id).unwrap().unwrap(), merged);
 
     let (replayed_thread, replayed) = cache
@@ -589,11 +589,8 @@ fn comment_page_requires_exact_public_permalink_for_cached_post() {
 }
 
 #[test]
-fn comment_page_rejects_expired_and_keep_forever_targets_at_fixed_time() {
-    for (keep_forever, expected_error) in [
-        (false, "thread cache entry has expired"),
-        (true, "cannot merge comments into keep-forever thread"),
-    ] {
+fn old_discussions_still_merge_comments_unless_explicitly_frozen() {
+    for keep_forever in [false, true] {
         let mut cache = Cache::open(":memory:").unwrap();
         cache.set_post_cache_hours(1).unwrap();
         let thread = comment_page_thread();
@@ -601,20 +598,22 @@ fn comment_page_rejects_expired_and_keep_forever_targets_at_fixed_time() {
         if keep_forever {
             cache.save_item(&thread.id, "post", "Reading", true).unwrap();
         }
-        assert!(cache
-            .merge_comment_page(
-                &thread.id,
-                thread.permalink.as_deref().unwrap(),
-                "t1_parent",
-                vec![comment_page_reply("nevermerged")],
-                COMMENT_CAPTURED_AT + 3601,
-                PAYLOAD_BUDGET,
-            )
-            .unwrap_err()
-            .to_string()
-            .contains(expected_error));
-        assert_eq!(cache.read(&thread.id).unwrap().unwrap(), thread);
-        assert!(cache.search("nevermerged", None, 10).unwrap().is_empty());
+        let result = cache.merge_comment_page(
+            &thread.id,
+            thread.permalink.as_deref().unwrap(),
+            "t1_parent",
+            vec![comment_page_reply("latecomment")],
+            COMMENT_CAPTURED_AT + 3601,
+            PAYLOAD_BUDGET,
+        );
+        if keep_forever {
+            assert!(result.unwrap_err().to_string().contains("cannot merge comments into keep-forever thread"));
+            assert_eq!(cache.read(&thread.id).unwrap().unwrap(), thread);
+            assert!(cache.search("latecomment", None, 10).unwrap().is_empty());
+        } else {
+            result.unwrap();
+            assert!(!cache.search("latecomment", None, 10).unwrap().is_empty());
+        }
     }
 }
 

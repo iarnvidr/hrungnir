@@ -96,7 +96,7 @@
               <button id="file-import" data-testid="import-json" class="button" type="button">Import JSON file…</button>
               <input id="json-file" type="file" accept="application/json,.json" hidden>
               <button id="clear-cache" data-testid="clear-cache" class="button danger" type="button">Clear cached posts…</button>
-              <p class="small muted">JSON import limit: 4 MiB. Synthetic example import uses a fixed 10 MiB cache budget.</p>
+              <p class="small muted">JSON import limit: 4 MiB. Imported discussions share the 512 MiB post cache.</p>
             </div>
           </details>
         </details>
@@ -162,7 +162,7 @@
       <div class="library-filters">
         <label>Search library <input id="library-search" type="search" autocomplete="off" placeholder="Title or saved text"></label>
         <label>Collection <select id="library-collection-filter" class="select-control"><option value="">All collections</option></select></label>
-        <label>Type <select id="library-kind-filter" class="select-control"><option value="">All types</option><option value="post">Posts</option><option value="article">Articles</option><option value="video">Videos</option><option value="image">Images</option></select></label>
+        <label>Type <select id="library-kind-filter" class="select-control"><option value="">All types</option><option value="post">Posts</option><option value="article">Articles</option><option value="video">Videos</option><option value="image">Images</option><option value="audio">Audio</option></select></label>
       </div>
       <p id="library-status" class="small muted" role="status" aria-live="polite"></p>
       <div class="library-columns">
@@ -252,13 +252,14 @@
       <select id="media-presentation" class="select-control"><option value="inline">Inline</option><option value="collapsed">Collapsed</option></select>
       <p class="small muted">Media stays local. Inline players load on request and never autoplay.</p>
       <p class="small muted">Text size changes type independently. Element size changes controls and spacing. Inline media uses the available width, keeps its aspect ratio, and remains uncropped.</p>
-      <p class="small muted">Unwatched downloaded media follows the post lifetime. Videos watched to 95% expire after 24 hours by default; subreddit groups can override both lifetimes. Keep video protects its post and completed media.</p>
+      <p class="small muted">Use Save media or Save article text to keep a separate offline copy in the Library. Videos watched to 95% expire after 24 hours by default.</p>
     </fieldset>
     <fieldset class="settings-group">
-      <legend>Post cache</legend>
-      <label for="post-cache-hours">Post &amp; unwatched media lifetime (hours)</label>
+      <legend>Storage</legend>
+      <p class="small muted">Posts and comments stay until the 512 MiB cache fills. The oldest added discussions leave first. Open tabs and protected posts stay.</p>
+      <label for="post-cache-hours">Articles and unwatched media lifetime (hours)</label>
       <input id="post-cache-hours" class="select-control" type="number" min="1" max="8760" step="1" inputmode="numeric" aria-describedby="post-cache-help cache-settings-status">
-      <p id="post-cache-help" class="small muted">Starts when posts are captured and media finishes downloading. Fully watched videos use a separate 24-hour default. Keep video protects the post and completed media; storage pressure can still remove unprotected media sooner.</p>
+      <p id="post-cache-help" class="small muted">Starts when the article is fetched or media finishes downloading. Temporary links and bookmarks also use this lifetime.</p>
       <div class="settings-actions"><button id="post-cache-apply" class="button primary" type="button">Apply lifetime</button></div>
       <p id="cache-settings-status" class="small muted" role="status" aria-live="polite"></p>
     </fieldset>
@@ -270,9 +271,9 @@
       <input id="group-name" class="select-control" maxlength="80" autocomplete="off">
       <label for="group-subreddits">Subreddits</label>
       <textarea id="group-subreddits" class="select-control" rows="3" placeholder="soccer, cooking"></textarea>
-      <label for="group-post-hours">Post &amp; unwatched media lifetime (hours)</label>
+      <label for="group-post-hours">Articles and unwatched media lifetime (hours)</label>
       <input id="group-post-hours" class="select-control" type="number" min="1" max="8760" step="1" value="48" inputmode="numeric">
-      <label for="group-post-forever">Keep posts forever</label>
+      <label for="group-post-forever">Keep posts, articles and unwatched media indefinitely</label>
       <input id="group-post-forever" type="checkbox">
       <label for="group-media-hours">Watched media lifetime (hours)</label>
       <input id="group-media-hours" class="select-control" type="number" min="1" max="8760" step="1" value="24" inputmode="numeric">

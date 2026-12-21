@@ -31,7 +31,7 @@ These remove known unnecessary work. They do not establish native Mac speed; the
 
 ## Video download and retention
 
-From 0.6.2, unwatched downloaded media also expires: the global post/unwatched-media lifetime defaults to 48 hours after download completion, with subreddit-group overrides. Reopening, Fetch all media and generating a preview do not reset that age. Once a video reaches 95% actual coverage, its separate watched-media lifetime applies. Keep video protects its post/files forever and survives restart; protection can be removed in Library. Preview failures appear as `media.poster_failed`/`media.poster_error` in support logs.
+Unwatched media expires 48 hours after download by default. After 95% playback the watched-media lifetime applies. Group settings override both defaults. **Save media** and **Save article text** keep independent offline copies. Discussions use a separate 512 MiB FIFO cache. Run `--cli doctor` to see discussion usage and the budget.
 
 Recognized video pages and manifests use the bundled yt-dlp; direct image/MP4 URLs use HTTP. Streamin page links are supported from 0.5.4. yt-dlp downloads HLS/DASH with four concurrent fragments and one fragment retry. A complete local file is still required before display; large single-file clips therefore wait for their full transfer. Downloads of different posts are serialized, and post opening may first acquire comments.
 

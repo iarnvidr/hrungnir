@@ -115,7 +115,7 @@ pub(crate) fn validate_item(item: &SavedItem) -> Result<()> {
     if !item.id.starts_with("t3_")
         || item.id.len() <= 3
         || !safe_id(&item.id)
-        || !matches!(item.kind.as_str(), "post" | "article" | "video" | "image")
+        || !matches!(item.kind.as_str(), "post" | "article" | "video" | "image" | "audio")
         || !label(&item.collection)
         || !(0..=253_402_300_799).contains(&item.saved_at)
     {
@@ -409,7 +409,7 @@ fn root_media_policy(
             .map_err(|e| e.to_string())?
             .unwrap_or(default);
         if !(1..=8760).contains(&hours) {
-            return Err("Invalid post cache duration".into());
+            return Err("Invalid linked content lifetime".into());
         }
         return Ok(Some(hours));
     }

@@ -90,12 +90,13 @@ def main():
         smoke.wait(lambda: smoke.execute('return document.querySelector("#fetch-all-media").textContent === "Fetch all media"'))
         assert smoke.execute('return window.__retainedPlayer.isConnected'), 'Batch must preserve existing players'
         results['preserved_player'] = True
-        click('[data-thread-id=t3_batch0] .inline-media .keep-video-button')
-        smoke.wait(lambda: smoke.execute('return document.querySelector("[data-thread-id=t3_batch0] .inline-media .keep-video-button").textContent === "Kept forever"'))
+        click('[data-thread-id=t3_batch0] .inline-media .save-cached-media')
+        smoke.wait(lambda: smoke.execute('return document.querySelector("[data-thread-id=t3_batch0] .inline-media .save-cached-media").textContent === "Saved to Library"'))
         assert smoke.execute('return window.__retainedPlayer.isConnected')
         saved = smoke.invoke('library_state')['items']
-        assert any(item['id'] == 't3_batch0' and item['keep_forever'] for item in saved)
-        results['inline_keep_protects_post_and_player'] = True
+        assert any(item['kind'] == 'video' and item['keep_forever'] and item['media'] for item in saved)
+        assert not any(item['id'] == 't3_batch0' for item in saved)
+        results['inline_save_keeps_media_independently_and_preserves_player'] = True
         click('#settings-open')
         smoke.execute('for(const [id,value] of [["reader-text-scale",125],["reader-ui-scale",110]]){const e=document.getElementById(id);e.value=value;e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}));}')
         assert smoke.execute('return document.documentElement.style.getPropertyValue("--reader-text-scale")') == '1.25'

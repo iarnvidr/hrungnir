@@ -267,6 +267,29 @@ async fn fetch_listing_page_operation(
     browser.fetch_listing_page(scope, cursor).await
 }
 
+#[tauri::command]
+fn set_open_posts(store: State<'_, DesktopStore>, ids: Vec<String>) -> Result<(), String> {
+    reddit_offline::Cache::open(store.path())
+        .and_then(|cache| cache.set_open_posts(&ids))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_cached_content(
+    media: State<'_, MediaStore>,
+    id: String,
+    content: String,
+    collection: String,
+) -> Result<serde_json::Value, String> {
+    let _guard = media.gate.lock().await;
+    let root = media.root.parent().ok_or("Invalid media root")?.to_owned();
+    let base = media.server.base.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        reddit_offline::linked_content::save_cached(&root, &id, &content, &collection)?;
+        library_view(&root, &base)
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn fetch_listing_page(
     browser: State<'_, Arc<browser::Browser>>,
@@ -770,7 +793,7 @@ fn library_import_distinguishes_committed_restore_from_view_failure() {
     let result = restore_library_bundle(&target, &bundle, base).unwrap();
     assert_eq!(
         serde_json::to_value(result).unwrap(),
-        serde_json::json!({"committed_refresh_error": "Post cache duration must be 1..=8760 hours"}),
+            serde_json::json!({"committed_refresh_error": "Linked content lifetime must be 1..=8760 hours"}),
     );
     assert_eq!(cache.read(&thread.id).unwrap().as_ref(), Some(&thread));
     assert!(cache.saved_items().unwrap()[0].keep_forever);
@@ -1794,6 +1817,8 @@ fn main() {
             save_library_post,
             remove_library_item,
             save_linked_content,
+            save_cached_content,
+            set_open_posts,
             export_library_bundle,
             import_library_bundle,
             validate_cached_media,
