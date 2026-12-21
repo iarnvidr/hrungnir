@@ -34,6 +34,33 @@ fn identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+// Reddit emits percent-encoded letters in titles. Accept those only in
+// the decorative slug. Encoded ASCII (including separators) stays invalid.
+fn valid_slug(slug: &str) -> bool {
+    if slug.is_empty() || slug.len() > 512 || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-%".contains(&b)) {
+        return false;
+    }
+    if !slug.contains('%') {
+        return true;
+    }
+    if slug.split('%').skip(1).any(|s| !matches!(s.as_bytes().first(), Some(b'8'..=b'9' | b'A'..=b'F' | b'a'..=b'f'))) {
+        return false;
+    }
+    url::form_urlencoded::parse(slug.as_bytes()).next().is_some_and(|(decoded, _)|
+        decoded.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-'))
+}
+
+#[test]
+fn unicode_slug_keeps_the_post_identity_without_accepting_encoded_delimiters() {
+    let post = |slug: &str| parse(&format!("https://www.reddit.com/r/soccer/comments/abc123/{slug}/"));
+    for slug in ["hincapi%C3%A9_32", "h%C3%B8jlund_15"] {
+        assert_eq!(post(slug).unwrap().id.as_deref(), Some("t3_abc123"));
+    }
+    for slug in ["%2f", "a%2eb", "%FF", "%C3%A9%2F", "%61", "%E2%80%AE"] {
+        assert!(post(slug).is_none());
+    }
+}
+
 pub fn parse(input: &str) -> Option<AppLink> {
     if !well_formed(input) {
         return None;
@@ -71,7 +98,7 @@ pub fn parse(input: &str) -> Option<AppLink> {
         .unwrap_or((authority_path, ""));
     if authority.is_empty()
         || authority.contains(['@', '%'])
-        || raw_path.contains('%')
+        || raw_path.split('/').enumerate().any(|(i, s)| s.contains('%') && (i != 4 || !valid_slug(s)))
         || raw_path.contains("//")
         || raw_path
             .split('/')
@@ -147,12 +174,7 @@ pub fn parse(input: &str) -> Option<AppLink> {
         }
         Some("comments") if (4..=6).contains(&parts.len()) && identifier(parts[3]) => {
             if let Some(slug) = parts.get(4) {
-                if slug.is_empty()
-                    || slug.len() > 512
-                    || !slug
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                {
+                if !valid_slug(slug) {
                     return None;
                 }
             }

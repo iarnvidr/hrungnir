@@ -27,9 +27,15 @@ hrungnir --cli groups list
 hrungnir --cli groups put "$HOME/Desktop/football-group.json"
 hrungnir --cli cache settings 72
 hrungnir --cli doctor
+hrungnir --cli fetch-post https://www.reddit.com/r/soccer/comments/example/
+hrungnir --cli media fetch t3_example
 hrungnir --cli media status
 hrungnir --cli media status t3_example
 ```
+
+## Download post media
+
+`media fetch POST_ID` runs the reader’s media downloader on one already cached post and returns its local assets. A valid cached copy is reused. This uses the ordinary media cache and does not pin the clip or add a Library item. Run `fetch-post` first to acquire the discussion. Use `library save-media POST_ID` to keep a separate offline copy.
 
 Replace example URLs/IDs with the chosen item. `library save` protects an already-cached post; `save-url` downloads one explicitly selected linked article/video/image. Saves default to forever. `library remove ID` releases library membership/protection without immediately deleting files. `groups delete ID` removes the policy and membership, returning those subreddits to global defaults.
 

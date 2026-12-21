@@ -1,6 +1,20 @@
 use reddit_offline::{media, reddit_html, response_capture::CapturedResponse, Thread};
 
 #[test]
+fn streama_watch_and_embed_links_beat_reddit_posters() {
+    for link in ["https://streama.in/abc123/watch", "https://streamain.com/en/abc123/watch",
+        "https://streamain.com/embed/abc123"] {
+        let mut thread = post(link, "");
+        thread.media_urls = vec!["https://preview.redd.it/poster.jpg".into()];
+        assert_eq!(media::sources(&thread), [link]);
+        assert_eq!(media::hint(&thread).unwrap().kind, "video");
+        assert!(reddit_offline::linked_content::video_provider(&url::Url::parse(link).unwrap()));
+    }
+    assert!(!media::media_host("streama.in.example"));
+    assert!(!media::media_host("s3.us-east-1.wasabisys.com"));
+}
+
+#[test]
 fn streamin_goal_clip_is_video_and_takes_precedence_over_preview() {
     for host in ["streamin.link", "streamin.me"] {
         let mut thread = post(&format!("https://{host}/v/0b149d9a"), "");

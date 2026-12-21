@@ -39,7 +39,8 @@ fn cli_media_status_is_read_only_inventory() {
         })
     );
     assert!(!root.exists());
-    for args in [&["media"][..], &["media", "invalid"], &["media", "status", "extra"]] {
+    for args in [&["media"][..], &["media", "invalid"], &["media", "status", "extra"],
+        &["media", "fetch"], &["media", "fetch", "../bad"], &["media", "fetch", "t3_missing"]] {
         assert!(!cli_media(&root, args).status.success());
         assert!(!root.exists());
     }

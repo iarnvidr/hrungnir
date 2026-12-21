@@ -586,7 +586,8 @@ fn comment(id: &str, parent: Option<&str>, author: &str, depth: u8, body: &str, 
 #[test]
 fn post_page_reads_nested_comments_and_ignores_related_posts() {
     let nested = comment("c2", Some("t1_c1"), "bob", 1, "Reply text", "");
-    let top = comment("c1", None, "alice", 0, "Top   comment", &nested);
+    let top = comment("c1", None, "alice", 0, "Top   comment", &nested)
+        .replacen("score=\"3\"", "score=\"3\" created=\"2026-03-16T12:00:00Z\"", 1);
     let other = comment("c3", None, "carol", 0, "Second thread", "");
     let removed = comment("c4", None, "dave", 0, "", "");
     let html = format!(
@@ -603,6 +604,9 @@ fn post_page_reads_nested_comments_and_ignores_related_posts() {
     assert_eq!(thread.id, "t3_a1");
     assert_eq!(thread.body, "Body");
     assert_eq!(thread.comments_status.as_deref(), Some("partial_proxy"));
+    assert_eq!(thread.comments[0].score, Some(3));
+    assert_eq!(thread.comments[0].created.as_deref(), Some("2026-03-16T12:00:00Z"));
+    assert!(thread.comments[1].created.is_none());
     let comments: Vec<_> = thread
         .comments
         .iter()

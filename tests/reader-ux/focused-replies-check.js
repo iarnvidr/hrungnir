@@ -58,6 +58,8 @@ async (page) => {
   assert(await page.locator('[data-comment-id="t1_nested"].depth-2').count() === 1, 'appended grandchild did not match its mounted depth');
   const summary = await page.locator('#discussion-comments .comments-header').evaluate(node => node.textContent);
   assert(summary.includes('3 downloaded'), `downloaded reply count was not updated: ${summary}`);
+  assert(await page.evaluate(() => document.querySelector('.next-branch').hidden),
+    'checking a branch should advance past the checked parent');
   assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Check for more replies', 'reply action must distinguish updates from local expansion');
   assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
   assert((await page.locator('[data-testid="collapse-t1_parent"]').innerText()).includes('hide 1 reply'), 'existing collapse state/count was not preserved');
@@ -559,9 +561,10 @@ async (page) => {
     search.comments = [
       {id:'t1_clip', parent_id:'t3_article', author:'Gardener', body:'.buffering-track-fill { stroke-dasharray: 100; stroke-dashoffset: 50; } Sorry, something went wrong when loading this video. View in app'},
       {id:'t1_child', parent_id:'t1_clip', author:'Fern', body:'A grow light helped my plants through winter.'},
-      {id:'t1_code', parent_id:'t3_article', author:'Coder', body:'.buffering-track-fill { stroke-dasharray: 100; }'},
+      {id:'t1_code', parent_id:'t3_article', author:'Coder', score:9, created:'2026-03-04T12:00:00Z', body:'.buffering-track-fill { stroke-dasharray: 100; }'},
       ...Array.from({length: 100}, (_, i) => ({id:'t1_more' + i, parent_id:'t3_article', body:'More advice ' + i})),
     ];
+    Object.assign(search.comments[0], {score:2, created:'2026-03-02T12:00:00Z'});
   });
   await page.locator('[data-thread-id="t3_article"] .thread-open').click();
   await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
@@ -571,10 +574,24 @@ async (page) => {
     !document.querySelector('[data-testid="parent-t1_clip"]') && document.querySelector('[data-testid="parent-t1_child"]') !== null),
     'stale source count or redundant post-level parent preview');
   assert(await page.evaluate(() => {
-    const error = document.querySelector('.comment-video');
-    return error && !error.open && error.textContent.includes('stroke-dashoffset') &&
+    const clip = document.querySelector('[data-comment-id="t1_clip"]');
+    return clip.querySelector('a.comment-video')?.href.endsWith('/comments/article/_/clip/') &&
+      !clip.textContent.includes('stroke-dashoffset') && !clip.textContent.includes('View in app') &&
       document.querySelector('[data-comment-id="t1_code"] .comment-body').innerText.includes('stroke-dasharray');
-  }), 'old player error must be reversible and authored CSS must remain visible');
+  }), 'replace cached player failures with a permalink and retain authored CSS');
+  assert(await page.evaluate(() => {
+    const calls = window.__ux.calls.length;
+    const select = document.querySelector('.comment-sort');
+    const clip = document.querySelector('[data-comment-id="t1_clip"]');
+    const first = mode => {
+      select.value = mode;
+      select.dispatchEvent(new Event('change', {bubbles:true}));
+      return document.querySelector('.comment-list').firstElementChild.dataset.commentId;
+    };
+    return first('top') === 't1_code' && first('old') === 't1_clip' && first('new') === 't1_code' &&
+      first('replies') === 't1_clip' && first('source') === 't1_clip' &&
+      clip.contains(document.querySelector('[data-comment-id="t1_child"]')) && calls === window.__ux.calls.length;
+  }), 'offline comment sorting should preserve reply subtrees without fetching');
   await page.screenshot({path:'artifacts/reader-ux/reader-comments.png'});
   const cost = await page.evaluate(() => {
     const first = document.querySelector('[data-comment-id="t1_clip"]');
@@ -609,5 +626,16 @@ async (page) => {
   await page.locator('#reply-next').click();
   assert(await page.evaluate(() => document.querySelector('#reply-count').textContent === '2 / 100'), 'reply search did not advance');
   await page.locator('#reply-close').click();
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdCommentPage = false;
+    search.commentPage = {thread:{id:'t3_article', missing:[], comments_status:'partial_proxy',
+      comments:[...search.comments, {id:'t1_added', parent_id:'t1_clip', body:'Another tip.'}]}, added:1};
+  });
+  await page.locator('.next-branch').click();
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_added"]'));
+  assert(await page.evaluate(() => document.querySelector('.next-branch').hidden &&
+    document.querySelector('.discussion-refresh-status').textContent.includes('Loaded 1 reply')),
+    'header check should report the number of replies and advance past the checked branch');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 const FILE_LIMIT: u64 = 128 * 1024 * 1024;
 const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
-const VIDEO_FORMAT: &str =
+pub(crate) const VIDEO_FORMAT: &str =
     "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=mp4]/b[ext=mp4]/best";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,7 +79,14 @@ fn source_identity(value: &str) -> String {
     value.to_string()
 }
 
+fn streama_host(host: &str) -> bool {
+    matches!(host, "streama.in" | "streamain.com")
+}
+
 pub fn media_host(host: &str) -> bool {
+    if streama_host(host) {
+        return true;
+    }
     [
         "redd.it",
         "redditmedia.com",
@@ -105,6 +112,9 @@ pub fn media_host(host: &str) -> bool {
 }
 
 fn video_provider_host(host: &str) -> bool {
+    if streama_host(host) {
+        return true;
+    }
     [
         "streamable.com",
         "streamin.link",
@@ -173,32 +183,114 @@ fn streamff_video_url(bytes: &[u8], id: &str) -> Result<String, String> {
     Ok(source)
 }
 
+fn streama_id(url: &url::Url) -> Result<&str, String> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some() || !url.host_str().is_some_and(streama_host)
+    {
+        return Err("Invalid Streama URL".into());
+    }
+    let path = url.path().trim_end_matches('/');
+    let id = path.strip_prefix("/embed/").or_else(|| {
+        let watch = path.strip_suffix("/watch")?;
+        watch.strip_prefix("/en/").or_else(|| watch.strip_prefix('/'))
+    }).ok_or("Unsupported Streama video URL")?;
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("Invalid Streama video identifier".into());
+    }
+    Ok(id)
+}
+
+// Watch pages also contain unrelated previews. Only accept the embed's player
+// and its public MP4 bucket, without making the storage service a media provider.
+fn streama_video_url(bytes: &[u8]) -> Result<String, String> {
+    let html = scraper::Html::parse_document(std::str::from_utf8(bytes).map_err(|_| "Invalid Streama embed")?);
+    let player = scraper::Selector::parse("video#playbob-video[src]").unwrap();
+    let source = html.select(&player).next().and_then(|el| el.attr("src"))
+        .ok_or("Streama clip is unavailable")?;
+    let url = url::Url::parse(source).map_err(|_| "Invalid Streama video URL")?;
+    let file = url.path().strip_prefix("/media.sportits.com/guests/")
+        .and_then(|name| name.strip_suffix(".mp4")).unwrap_or_default();
+    if url.scheme() != "https" || url.host_str() != Some("s3.us-east-1.wasabisys.com")
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+        || url.fragment().is_some() || file.is_empty() || file.len() > 256
+        || !file.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return Err("Unexpected Streama player source".into());
+    }
+    Ok(url.to_string())
+}
+
+// The public player supplies a temporary URL. Stream it directly to the
+// unpublished staging directory. Never pass it to subprocesses or logs.
+pub(crate) async fn download_streama(
+    client: &reqwest::Client,
+    url: &url::Url,
+    target: &Path,
+) -> Result<bool, String> {
+    use tokio::io::AsyncWriteExt;
+    if !url.host_str().is_some_and(streama_host) {
+        return Ok(false);
+    }
+    let source = downloader_source(client, url).await?;
+    let mut response = client.get(&source).send().await.map_err(|e| e.without_url().to_string())?;
+    if !response.status().is_success() || response.url().as_str() != source {
+        return Err(format!("Streama clip is unavailable ({})", response.status()));
+    }
+    if response.content_length().is_some_and(|n| n > FILE_LIMIT) {
+        return Err("Media exceeds 128 MiB".into());
+    }
+    let mut output = tokio::fs::File::create(target).await.map_err(|e| e.to_string())?;
+    let mut prefix = Vec::with_capacity(12);
+    let mut size = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
+        size += chunk.len() as u64;
+        if size > FILE_LIMIT {
+            return Err("Media exceeds 128 MiB".into());
+        }
+        prefix.extend_from_slice(&chunk[..chunk.len().min(12 - prefix.len())]);
+        output.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    if prefix.get(4..8) != Some(&b"ftyp"[..]) {
+        return Err("Streama did not return an MP4 video".into());
+    }
+    output.flush().await.map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub(crate) async fn downloader_source(
     client: &reqwest::Client,
     url: &url::Url,
 ) -> Result<String, String> {
-    let Some(id) = streamff_id(url)? else {
+    if let Some(manifest) = reddit_video_manifest(url.as_str()) {
+        return Ok(manifest.to_string());
+    }
+    let (provider, endpoint, id) = if url.host_str().is_some_and(streama_host) {
+        let id = streama_id(url)?;
+        ("Streama", format!("https://streamain.com/embed/{id}"), None)
+    } else if let Some(id) = streamff_id(url)? {
+        ("Streamff", format!("https://ffedge.streamff.com/share/{id}"), Some(id))
+    } else {
         return Ok(url.to_string());
     };
-    // Streamff's public player loads this JSON endpoint. Its JavaScript-only
-    // page is not understood by yt-dlp's generic extractor; resolve the same
-    // bounded metadata and pass the resulting video to yt-dlp instead.
     let mut response = client
-        .get(format!("https://ffedge.streamff.com/share/{id}"))
+        .get(endpoint)
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|error| format!("Could not load Streamff video metadata: {error}"))?
+        .map_err(|error| format!("Could not load {provider} video metadata: {error}"))?
         .error_for_status()
-        .map_err(|error| format!("Streamff video metadata failed: {error}"))?;
+        .map_err(|error| format!("{provider} video metadata failed: {error}"))?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
         if bytes.len() + chunk.len() > 1024 * 1024 {
-            return Err("Streamff video metadata exceeded its limit".into());
+            return Err(format!("{provider} video metadata exceeded its limit"));
         }
         bytes.extend_from_slice(&chunk);
     }
-    streamff_video_url(&bytes, id)
+    match id {
+        Some(id) => streamff_video_url(&bytes, id),
+        None => streama_video_url(&bytes),
+    }
 }
 
 /// Content candidates exclude article thumbnails and Reddit interface assets.
@@ -834,6 +926,11 @@ pub async fn download(
             "media.start",
             serde_json::json!({"thread_id":thread.id,"index":index,"host":url.host_str()}),
         );
+        let clip = format!("asset-{index}.mp4");
+        if download_streama(&client, &url, &directory.join(&clip)).await? {
+            files.push(clip);
+            continue;
+        }
         let ext = url
             .path()
             .rsplit('.')
@@ -1034,8 +1131,29 @@ mod eviction_order_tests {
 }
 
 #[cfg(test)]
-mod streamff_tests {
+mod player_tests {
     use super::*;
+
+    #[test]
+    fn streama_only_uses_the_embedded_player_and_public_clip_bucket() {
+        for path in ["abc123/watch", "en/abc123/watch/", "embed/abc123"] {
+            let url = url::Url::parse(&format!("https://streamain.com/{path}")).unwrap();
+            assert_eq!(streama_id(&url).unwrap(), "abc123");
+        }
+        for path in ["a%2fb/watch", "foo/bar/watch", "embed/", "a/download"] {
+            assert!(streama_id(&url::Url::parse(&format!("https://streama.in/{path}")).unwrap()).is_err());
+        }
+        let src = "https://s3.us-east-1.wasabisys.com/media.sportits.com/guests/clip_123.mp4";
+        let html = |s: &str| format!(r#"<video src="preview.mp4"></video><video id="playbob-video" src="{s}"></video>"#);
+        assert_eq!(streama_video_url(html(src).as_bytes()).unwrap(), src);
+        for other in [src.replace("guests", "private"), src.replace(".com/", ".com.example/"),
+            src.replace("https:", "http:"), src.replace("clip", "other/clip"), format!("{src}#frag")] {
+            assert!(streama_video_url(html(&other).as_bytes()).is_err());
+        }
+        assert!(streama_video_url(b"<video src='preview.mp4'></video>").is_err());
+        let signed = html(&format!("{src}?a=1&amp;b=2"));
+        assert_eq!(streama_video_url(signed.as_bytes()).unwrap(), format!("{src}?a=1&b=2"));
+    }
 
     #[test]
     fn streamff_player_metadata_resolves_only_expected_public_media() {

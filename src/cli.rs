@@ -22,10 +22,10 @@ const HELP: &str = "Hrungnir --cli [--data-dir DIR] COMMAND\n\
   search-reddit QUERY [--subreddit NAME] [--sort relevance|new|top|comments] [--period PERIOD]\n\
   search-web QUERY [--subreddit NAME]  (send to DuckDuckGo for Reddit discussions)\n\
   fetch-post REDDIT_POST_URL  (open the post and cache available comments)\n\
-  media status [POST_ID]\n\
+  media status [POST_ID] | media fetch POST_ID  (download cached post media)\n\
   diagnostics export FILE.zip\n\
 Live Reddit commands use the native Tauri/WKWebView worker; `search QUERY` stays local.\n\
-Saved library items default to keep forever. Downloads occur only for an explicit save-url.\n";
+Saved library items default to keep forever. Use media fetch for ordinary post media caching.\n";
 
 pub fn default_root() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("HRUNGNIR_DATA_DIR") {
@@ -83,6 +83,20 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
             }
             [_, action, id] if action == "status" && valid_media_id(id) => {
                 print_json(media_inventory(&root.join("media"), Some(id))?)
+            }
+            [_, action, id] if action == "fetch" && valid_media_id(id) => {
+                let db = root.join("cache.sqlite");
+                if !db.is_file() {
+                    return Err("Post is not cached".into());
+                }
+                let post = Cache::open(db)?.read(id)?.ok_or("Post is not cached")?;
+                if post.id != *id || crate::media::sources(&post).is_empty() {
+                    return Err("No supported post media".into());
+                }
+                let assets = tokio::runtime::Runtime::new()?
+                    .block_on(crate::media::download(root.join("media"), tools, &post))
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                print_json(serde_json::json!({"post_id":id, "assets":assets}))
             }
             _ => Err(HELP.into()),
         };

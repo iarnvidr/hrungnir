@@ -86,6 +86,8 @@ pub fn video_provider(url: &Url) -> bool {
                 | "streamin.link"
                 | "streamin.me"
                 | "streamin.top"
+                | "streama.in"
+                | "streamain.com"
                 | "streamff.pro"
                 | "www.streamff.pro"
                 | "streamff.com"
@@ -491,7 +493,7 @@ pub async fn save(
     let url = public_url(input)?;
     if kind == "video" && !video_provider(&url) {
         return Err(
-            "Use a supported public video provider: YouTube, Vimeo, Reddit, Streamin, Streamff or Streamable"
+            "Use a supported public video provider: YouTube, Vimeo, Reddit, Streama, Streamin, Streamff or Streamable"
                 .into(),
         );
     }
@@ -662,6 +664,9 @@ async fn acquire(
         )
         .await
         .map_err(|e| e.to_string())?;
+    if crate::media::download_streama(&client, url, &dir.join("video.mp4")).await? {
+        return Ok((format!("Streama clip {}", url.path()), format!("Saved video from {url}"), vec!["video.mp4".into()]));
+    }
     let source = crate::media::downloader_source(&client, &url).await?;
     let output = tokio::time::timeout(
         Duration::from_secs(180),
@@ -692,7 +697,7 @@ async fn acquire(
             .arg(tools.join("ffmpeg"))
             .args([
                 "-f",
-                "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
+                crate::media::VIDEO_FORMAT,
                 "-o",
             ])
             .arg(dir.join("video.%(ext)s"))
