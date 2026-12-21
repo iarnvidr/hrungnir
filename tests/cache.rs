@@ -2,6 +2,43 @@ use reddit_offline::{Cache, Thread};
 fn fixture() -> Thread {
     serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap()
 }
+
+#[test]
+fn fifo_skips_all_open_tabs_across_connections_and_keeps_refresh_order() {
+    assert_eq!(reddit_offline::desktop::PAYLOAD_BUDGET, 512 * 1024 * 1024);
+    let path = std::env::temp_dir().join(format!("hrungnir-fifo-{}.sqlite", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let reader = Cache::open(&path).unwrap();
+    let mut writer = Cache::open(&path).unwrap();
+    let make = |name: &str, at| {
+        let mut t = fixture();
+        t.id = format!("t3_{name}");
+        t.source = Some("proxy".into());
+        t.comments[0].parent_id = t.id.clone();
+        t.captured_at = at;
+        t
+    };
+    let rows = [make("z", 5), make("b", 4), make("a", 3)];
+    let budget = 3 * serde_json::to_vec(&rows[0]).unwrap().len() as u64;
+    writer.import_batch(&rows, budget).unwrap();
+    reader.set_open_posts(&["t3_z".into(), "t3_b".into()]).unwrap();
+    writer.import(&make("z", 9), budget).unwrap();
+    assert_eq!(writer.expire_post_cache(2_000_000_000).unwrap(), 0);
+    writer.import(&make("d", 1), budget).unwrap();
+    assert!(reader.read("t3_a").unwrap().is_none());
+    reader.set_open_posts(&["t3_z".into(), "t3_b".into(), "t3_d".into()]).unwrap();
+    assert!(writer.import(&make("e", 2), budget).is_err());
+    assert!(reader.read("t3_e").unwrap().is_none());
+    assert_eq!(reader.list().unwrap().len(), 3);
+    reader.set_open_posts(&[]).unwrap();
+    writer.import(&make("e", 2), budget).unwrap();
+    assert!(reader.read("t3_z").unwrap().is_none());
+    for id in ["t3_b", "t3_d", "t3_e"] {
+        assert!(reader.read(id).unwrap().is_some());
+    }
+    drop((writer, reader));
+    std::fs::remove_file(path).unwrap();
+}
 #[test]
 fn disk_roundtrip_partial_tree_and_restore() {
     let path = std::env::temp_dir().join(format!("reddit-offline-{}.sqlite", std::process::id()));

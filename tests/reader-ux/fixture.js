@@ -115,6 +115,7 @@
         return { posts: structuredClone(search.pageRows || []), search_page: { cursor: null, exhausted: true } };
       }
       if (command === 'search_saved_library') return libraryFocus ? [{ id: 't3_article', comment_id: 't1_reply' }] : [];
+      if (command === 'set_open_posts') return;
       if (command === 'save_position') {
         if ((libraryFocus && args.anchor === 't1_reply') || args.anchor === search.holdPositionAnchor) {
           if (search.holdSavePosition) {

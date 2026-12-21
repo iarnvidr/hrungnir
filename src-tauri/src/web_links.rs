@@ -472,7 +472,7 @@ mod tests {
             drop(cache);
             let db = Connection::open(store.path()).unwrap();
             // Writable Cache::open would restore the trigger and remove the orphan;
-            // DesktopStore::read would also prune the expired post.
+        // A fresh article on an old discussion must still be readable.
             db.execute_batch(
                 "DROP TRIGGER organization_delete;
                  INSERT INTO saved_items VALUES('t3_orphan','post','Tests',0,1);
@@ -535,10 +535,11 @@ mod tests {
                 );
                 assert_eq!(fs::read(file).unwrap(), bytes);
             }
-            let stale = lookup(ID, "https://example.org/stale").await.unwrap().unwrap();
+        write("t3_expired", SOURCE, now, BODY);
+        assert!(matches!(lookup("t3_expired", SOURCE).await.unwrap().unwrap(), ArticleResult::Loaded { .. }));
+        let stale = lookup(ID, "https://example.org/stale").await.unwrap().unwrap();
             assert!(matches!(stale, ArticleResult::CacheMiss));
             for (id, source, timestamp, body) in [
-                ("t3_expired", SOURCE, now, BODY), // article fresh, post expired
                 ("t3_fresh", SOURCE, now - 2 * 3600, BODY), // post fresh, article expired
                 ("t3_fresh", "https://example.org/changed", now, BODY),
                 ("t3_fresh", SOURCE, now + 3600, BODY),

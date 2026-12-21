@@ -195,14 +195,26 @@ fn read_post_cache_hours(db: &Connection) -> Result<u32> {
     }
     Ok(hours)
 }
+// The legacy hours setting now governs temporary linked items only.
+// SQLite rowid records insertion order in this table (TEXT primary key).
+// ON CONFLICT DO UPDATE preserves it across refreshes and comment merges.
+const DISCUSSION: &str =
+    "COALESCE(json_extract(payload,'$.source'),'') NOT IN ('linked','linked_bookmark')";
+const CLOSED: &str =
+    "NOT EXISTS (SELECT 1 FROM open_posts WHERE open_posts.id=threads.id)";
 
-// Keep `threads` unaliased in callers. ?1 is the current Unix time in seconds;
-// ?2 is the persisted default retention in hours. SELECTs use IS NOT TRUE so
-// a missing/null source survives just as it does in the DELETE.
+fn discussion_usage(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        &format!("SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {DISCUSSION} AND {}",
+            organization::UNPROTECTED),
+        [], |row| row.get(0),
+    )?)
+}
+
 fn post_cache_expiry_predicate() -> String {
     format!(
         "{} AND
-        json_extract(threads.payload,'$.source') IN ('browser','proxy','linked','linked_bookmark') AND
+        json_extract(threads.payload,'$.source') IN ('linked','linked_bookmark') AND
         threads.captured_at < ?1 - 3600 * COALESCE((SELECT g.post_cache_hours FROM group_members m
           JOIN subreddit_groups g ON g.id=m.group_id
           WHERE m.subreddit=json_extract(threads.payload,'$.subreddit') COLLATE NOCASE),?2)",
@@ -241,7 +253,11 @@ impl Cache {
             CREATE TABLE IF NOT EXISTS browser_state (
               slot TEXT PRIMARY KEY, url TEXT NOT NULL, scroll_y REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS app_settings (
-              key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+            key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS open_posts (id TEXT PRIMARY KEY);
+          CREATE INDEX IF NOT EXISTS linked_expiry ON threads(json_extract(payload,'$.source'));
+          CREATE INDEX IF NOT EXISTS discussion_bytes ON threads(bytes,id)
+            WHERE COALESCE(json_extract(payload,'$.source'),'') NOT IN ('linked','linked_bookmark');")?;
         db.execute_batch(focused_branches::SCHEMA)?;
         organization::initialize(&mut db)?;
         let indexed: bool = db.query_row(
@@ -300,6 +316,21 @@ impl Cache {
             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [hours.to_string()],
         )?;
+        Ok(())
+    }
+
+    /// Persist the complete tab set alongside the reader's restored tabs.
+    /// This also protects background tabs against writes by a separate CLI.
+    pub fn set_open_posts(&self, ids: &[String]) -> Result<()> {
+        if ids.iter().any(|id| !id.starts_with("t3_") || id.len() > 128 ||
+            !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+            return Err("Invalid open post identity".into());
+        }
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM open_posts", [])?;
+        tx.execute("INSERT OR IGNORE INTO open_posts SELECT value FROM json_each(?1)",
+            [serde_json::to_string(ids)?])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -383,15 +414,15 @@ impl Cache {
             params![payload, bytes, thread.captured_at, id],
         )?;
         loop {
-            let used: i64 = tx.query_row(&format!("SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {}", organization::UNPROTECTED), [], |r| r.get(0))?;
+            let used = discussion_usage(&tx)?;
             if used as u64 <= budget { break; }
             // Keep the post at the saved reader position even if it is not
             // the merge target. Its bytes still count toward this budget.
             let removed = tx.execute(
                 &format!(
-                    "DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE id!=?1 AND {}
+                    "DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE id!=?1 AND {DISCUSSION} AND {CLOSED} AND {}
                      AND NOT EXISTS (SELECT 1 FROM browsing WHERE slot='main' AND thread_id=threads.id)
-                     ORDER BY captured_at,id LIMIT 1)",
+                     ORDER BY rowid LIMIT 1)",
                     organization::UNPROTECTED,
                 ),
                 [id],
@@ -474,7 +505,7 @@ impl Cache {
             .collect::<rusqlite::Result<_>>()?;
         Ok(hits)
     }
-    /// Atomic replacement and oldest-capture eviction under a logical payload budget.
+    /// Atomic replacement and FIFO eviction under a logical payload budget.
     /// SQLite allocated file size is deliberately not represented as this budget.
     pub fn import(&mut self, thread: &Thread, budget: u64) -> Result<()> {
         self.import_batch(std::slice::from_ref(thread), budget)
@@ -549,7 +580,7 @@ impl Cache {
             observations.after(tx, thread)?;
             let unprotected: bool = tx.query_row(
                 &format!(
-                    "SELECT {} FROM threads WHERE id=?1",
+                    "SELECT {DISCUSSION} AND {} FROM threads WHERE id=?1",
                     organization::UNPROTECTED
                 ),
                 [&thread.id],
@@ -594,14 +625,7 @@ impl Cache {
         page_ids: Option<&str>,
     ) -> Result<()> {
         loop {
-            let used: i64 = tx.query_row(
-                &format!(
-                    "SELECT COALESCE(SUM(bytes),0) FROM threads WHERE {}",
-                    organization::UNPROTECTED
-                ),
-                [],
-                |r| r.get(0),
-            )?;
+            let used = discussion_usage(tx)?;
             if used as u64 <= budget {
                 return Ok(());
             }
@@ -609,12 +633,12 @@ impl Cache {
             // positioned thread. If they cannot fit, roll back the batch.
             let removed = tx.execute(
                 &format!(
-                    "DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE {}
+                    "DELETE FROM threads WHERE id=(SELECT id FROM threads WHERE {DISCUSSION} AND {CLOSED} AND {}
                      AND (?1 IS NULL OR id!=?1)
                      AND (?2 IS NULL OR (
                          id NOT IN (SELECT value FROM json_each(?2))
                          AND NOT EXISTS (SELECT 1 FROM browsing WHERE slot='main' AND thread_id=threads.id)
-                     )) ORDER BY captured_at,id LIMIT 1)",
+                     )) ORDER BY rowid LIMIT 1)",
                     organization::UNPROTECTED,
                 ),
                 params![just_imported, page_ids],
@@ -664,7 +688,7 @@ impl Cache {
     pub fn prune(&self, before: i64) -> Result<usize> {
         Ok(self.0.execute(
             &format!(
-                "DELETE FROM threads WHERE captured_at < ?1 AND {}",
+                "DELETE FROM threads WHERE captured_at < ?1 AND {DISCUSSION} AND {}",
                 organization::UNPROTECTED
             ),
             [before],
@@ -697,12 +721,13 @@ impl Cache {
             [],
             |row| row.get(0),
         )?;
+        let discussion_bytes = discussion_usage(db)?;
         let saved: i64 = db.query_row("SELECT COUNT(*) FROM saved_items", [], |row| row.get(0))?;
         let groups: i64 = db.query_row("SELECT COUNT(*) FROM subreddit_groups", [], |row| {
             row.get(0)
         })?;
         Ok(
-            serde_json::json!({"mode":"local content cache","threads":count,"payload_bytes":bytes,"evictable_payload_bytes":evictable,"protected_payload_bytes":bytes-evictable,"saved_items":saved,"subreddit_groups":groups,"integrity":"not run; explicit CLI doctor available","schema":2}),
+            serde_json::json!({"mode":"local content cache","discussion_budget_bytes":desktop::PAYLOAD_BUDGET,"discussion_payload_bytes":discussion_bytes,"discussion_eviction":"fifo","threads":count,"payload_bytes":bytes,"evictable_payload_bytes":evictable,"protected_payload_bytes":bytes-evictable,"saved_items":saved,"subreddit_groups":groups,"integrity":"not run; explicit CLI doctor available","schema":2}),
         )
     }
 
@@ -729,6 +754,6 @@ impl Cache {
     }
 
     pub fn expire_browser_content(&self, before: i64) -> Result<usize> {
-        Ok(self.0.execute(&format!("DELETE FROM threads WHERE captured_at < ?1 AND {} AND json_extract(payload,'$.source') IN ('browser','proxy','linked','linked_bookmark')",organization::UNPROTECTED), [before])?)
+        Ok(self.0.execute(&format!("DELETE FROM threads WHERE captured_at < ?1 AND {} AND json_extract(payload,'$.source') IN ('linked','linked_bookmark')",organization::UNPROTECTED), [before])?)
     }
 }

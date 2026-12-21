@@ -37,6 +37,11 @@ jobs:
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
           ditto -c -k --keepParent "$app" reader-dev.zip
+      - name: Run isolated storage tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          cargo test --locked --test cache --test cli_library --test organization --test desktop
       - name: Monitor CLI visibility and activation
         timeout-minutes: 5
         run: |

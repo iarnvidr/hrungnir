@@ -42,6 +42,50 @@ fn cli(root: &Path, args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&result.stdout).unwrap()
 }
 #[test]
+fn offline_saves_are_separate_from_the_evicted_discussion() {
+    let temp = Temp::new();
+    let root = &temp.0;
+    let mut cache = Cache::open(root.join("cache.sqlite")).unwrap();
+    let mut t: Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
+    t.source = Some("proxy".into());
+    t.link_url = Some("https://example.org/story".into());
+    t.media_urls = vec!["https://i.redd.it/example.jpg".into()];
+    t.captured_at = 1;
+    cache.import(&t, 100000).unwrap();
+    let media = root.join("media").join(&t.id);
+    std::fs::create_dir_all(&media).unwrap();
+    assert!(!run_cli(root, &["library", "save-media", &t.id]).status.success());
+    std::fs::write(media.join("image.jpg"), b"local jpeg").unwrap();
+    let manifest = serde_json::json!({"sources":reddit_offline::media::sources(&t),"files":["image.jpg"]});
+    std::fs::write(media.join("complete.json"), manifest.to_string()).unwrap();
+    let articles = root.join("articles");
+    std::fs::create_dir_all(&articles).unwrap();
+    let path = articles.join(format!("{}.json", t.id));
+    std::fs::write(&path, r#"{"source":"https://example.com/other","title":"Wrong","body":"Wrong"}"#).unwrap();
+    assert!(!run_cli(root, &["library", "save-article", &t.id]).status.success());
+    std::fs::write(&path, r#"{"source":"https://example.org/story","title":"News","body":"Saved article text"}"#).unwrap();
+    let article = cli(root, &["library", "save-article", &t.id, "Reading"]);
+    let image = cli(root, &["library", "save-media", &t.id]);
+    assert_eq!(image, cli(root, &["library", "save-media", &t.id]));
+    assert_ne!(image, article);
+    assert!(!cache.is_protected(&t.id).unwrap());
+    assert_eq!(cache.saved_items().unwrap().len(), 2);
+    let mut next = t.clone();
+    next.id = "t3_next".into();
+    next.comments[0].parent_id = next.id.clone();
+    cache.import(&next, serde_json::to_vec(&next).unwrap().len() as u64).unwrap();
+    assert!(cache.read(&t.id).unwrap().is_none());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(media).unwrap();
+    let saved = cli(root, &["read", article["saved"].as_str().unwrap()]);
+    assert!(saved["body"].as_str().unwrap().contains("Saved article text"));
+    let file = root.join("media").join(image["saved"].as_str().unwrap()).join("image.jpg");
+    assert_eq!(std::fs::read(file).unwrap(), b"local jpeg");
+    assert_eq!(cache.prune(i64::MAX).unwrap(), 1);
+    assert_eq!(cache.list().unwrap().len(), 2);
+}
+
+#[test]
 fn headless_cli_saves_searches_groups_and_roundtrips_the_library() {
     let temp = Temp::new();
     let first = temp.0.join("first");
@@ -80,7 +124,7 @@ fn failed_library_zip_preflight_leaves_expired_thread_intact() {
     let temp = Temp::new();
     let mut thread: Thread = serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap();
     thread.captured_at = 0;
-    thread.source = Some("proxy".into());
+    thread.source = Some("linked".into());
     let mut cache = Cache::open(temp.0.join("cache.sqlite")).unwrap();
     cache.set_post_cache_hours(1).unwrap();
     cache.import(&thread, 1024 * 1024).unwrap();

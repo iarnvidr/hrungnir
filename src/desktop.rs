@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 pub const IMPORT_LIMIT: usize = 4 * 1024 * 1024;
-pub const PAYLOAD_BUDGET: u64 = 10 * 1024 * 1024;
+pub const PAYLOAD_BUDGET: u64 = 512 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct ListingPageState {
@@ -738,8 +738,9 @@ mod tests {
         }
         let now = (crate::diagnostics::now_ms() / 1000) as i64;
         let cases = [
-            ("expired", "Default", Some("proxy"), 3 * 60, false, false),
+            ("old_post", "Default", Some("proxy"), 3 * 60, false, true),
             ("recent", "Default", Some("browser"), 0, false, true),
+            ("expired_link", "Default", Some("linked"), 3 * 60, false, false),
             ("kept", "Default", Some("linked"), 72 * 60, true, true),
             ("forever", "Forever", Some("browser"), 72 * 60, false, true),
             ("override", "Override", Some("proxy"), 72 * 60, false, true),
