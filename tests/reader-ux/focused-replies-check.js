@@ -58,7 +58,7 @@ async (page) => {
   assert(await page.locator('[data-comment-id="t1_nested"].depth-2').count() === 1, 'appended grandchild did not match its mounted depth');
   const summary = await page.locator('#discussion-comments .comments-header').evaluate(node => node.textContent);
   assert(summary.includes('3 downloaded'), `downloaded reply count was not updated: ${summary}`);
-  assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Load replies', 'reply action label changed');
+  assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Check for more replies', 'reply action must distinguish updates from local expansion');
   assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
   assert((await page.locator('[data-testid="collapse-t1_parent"]').innerText()).includes('hide 1 reply'), 'existing collapse state/count was not preserved');
   assert(await page.locator('#thread-view h1').count() === 1 && await page.locator('[data-comment-id="t1_child"]').count() === 1, 'existing reader nodes were replaced');
@@ -536,5 +536,55 @@ async (page) => {
   assert(await page.evaluate(() => Math.abs(window.scrollY - 340) < 2), 'first shared post lost its scroll position');
   await openSharedPost('t3_discussion');
   assert(await page.evaluate(() => Math.abs(window.scrollY - 580) < 2), 'second shared post lost its scroll position');
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.focusedCommentIds = ['t1_clip'];
+    search.comments = [
+      {id:'t1_clip', parent_id:'t3_article', author:'Gardener', body:'.buffering-track-fill { stroke-dasharray: 100; stroke-dashoffset: 50; } Sorry, something went wrong when loading this video. View in app'},
+      {id:'t1_child', parent_id:'t1_clip', author:'Fern', body:'A grow light helped my plants through winter.'},
+      {id:'t1_code', parent_id:'t3_article', author:'Coder', body:'.buffering-track-fill { stroke-dasharray: 100; }'},
+      ...Array.from({length: 100}, (_, i) => ({id:'t1_more' + i, parent_id:'t3_article', body:'More advice ' + i})),
+    ];
+  });
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_more99"]'));
+  assert(await page.evaluate(() => document.querySelector('#discussion-comments .comments-header').textContent === '103 downloaded' &&
+    !document.querySelector('[data-testid="parent-t1_clip"]') && document.querySelector('[data-testid="parent-t1_child"]') !== null),
+    'stale source count or redundant post-level parent preview');
+  assert(await page.evaluate(() => {
+    const error = document.querySelector('.comment-video');
+    return error && !error.open && error.textContent.includes('stroke-dashoffset') &&
+      document.querySelector('[data-comment-id="t1_code"] .comment-body').innerText.includes('stroke-dasharray');
+  }), 'old player error must be reversible and authored CSS must remain visible');
+  await page.screenshot({path:'artifacts/reader-ux/reader-comments.png'});
+  const cost = await page.evaluate(() => {
+    const first = document.querySelector('[data-comment-id="t1_clip"]');
+    first.focus();
+    const measure = Element.prototype.getClientRects;
+    let reads = 0;
+    Element.prototype.getClientRects = function() {
+      if (this.matches('.comment')) reads++;
+      return measure.call(this);
+    };
+    const move = key => {
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true, cancelable:true}));
+      return document.activeElement.dataset.commentId;
+    };
+    try {
+      const down = move('j'), up = move('k');
+      first.querySelector('[data-testid="collapse-t1_clip"]').click();
+      first.focus();
+      const skip = move('j'), back = move('k');
+      return {down, up, skip, back, reads};
+    } finally { Element.prototype.getClientRects = measure; }
+  });
+  assert(cost.down === 't1_child' && cost.up === 't1_clip' && cost.skip === 't1_code' && cost.back === 't1_clip',
+    'navigation missed a reply or entered a folded branch');
+  assert(cost.reads <= 8, 'keyboard navigation measured unrelated comment rows');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }

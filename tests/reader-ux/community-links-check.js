@@ -27,10 +27,26 @@ async (page) => {
   await page.locator('.directory-filter').fill('space');
   await page.locator('.directory-row button:last-child').click();
   assert(await page.locator('.graph-node').count() === 6, 'bounded community neighborhood');
+  assert(await page.evaluate(() => {
+    const map = document.querySelector('.connection-graph');
+    window.__mapBefore = map;
+    return map.querySelectorAll('path').length >= 6 && map.querySelector('.graph-peers').textContent.includes('example.org');
+  }), 'missing edges to shared sites');
+  await page.screenshot({path:'artifacts/reader-ux/connections-desktop.png'});
+  await page.locator('.map-tools input').fill('episode discussion');
+  assert(await page.locator('.graph-node').count() === 1, 'map search missed local post');
+  await page.locator('.map-tools input').fill('');
+  await page.getByRole('button', {name: 'Zoom in', exact: true}).click();
   await page.locator('.graph-node').click();
+  assert(await page.evaluate(() => document.querySelector('.connection-graph') === window.__mapBefore &&
+    document.querySelector('.graph-node[aria-pressed=true]') && document.querySelector('path.active')),
+    'selection rebuilt the graph or failed to highlight its edge');
+  await page.getByRole('button', {name: 'Explore connections', exact: true}).click();
   assert(await page.evaluate(() => document.querySelector('.graph-branches').textContent.includes('example.org')),
     'post did not point to its source');
   await page.getByRole('button', {name: 'Back', exact: true}).click();
+  assert(await page.evaluate(() => document.querySelector('.connection-graph').style.getPropertyValue('--map-zoom') === '1.25'),
+    'lost zoom after going back');
   await page.getByRole('button', {name: 'Local feed', exact: true}).click();
   await page.locator('#explore .directory-filter').fill('episode discussion');
   assert(await page.locator('.local-post').count() === 1, 'cached community filter');
@@ -66,6 +82,8 @@ async (page) => {
     const dialog = document.querySelector('#explore');
     return dialog.open && dialog.scrollWidth <= dialog.clientWidth;
   }), 'narrow graph overflow');
+  assert(await page.evaluate(() => !!document.querySelector('.map-board.as-list')), 'narrow view should use the list');
+  await page.screenshot({path:'artifacts/reader-ux/connections-narrow.png'});
   await page.keyboard.press('Escape');
   return {passed: ['feed layout', 'community connections', 'link routing', 'article presentation and save']};
 }

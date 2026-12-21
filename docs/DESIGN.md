@@ -1,5 +1,15 @@
 # Hrungnir reader design
 
+## Shared design system
+
+Follow the classified terminal design used by esbenthomsen.com, Muninn and Chat Hub. Keep these rules in the reader, including dialogs and secondary views.
+
+- Use the existing semantic tokens in `reader/style.css`. The default classified palette uses graphite #0e0f12, panels #15171b, ivory #e6e9ec, amber #d2a24c and active amber #e3b75f. Preserve explicit theme and accent preferences. Reserve green and red for status.
+- Use Inter for prose, IBM Plex Mono for compact labels and Cinzel sparingly for titles. Use flat, thin rules, 3–4 px corners and one accent. Avoid decorative animation, glow and nested cards.
+- Keep comment prose near 70 characters per line. Thread lines show structure. Keyboard focus marks a single comment. Distinguish local expansion from fetching additional replies.
+- Map edges represent actual cached relationships. A shared website does not imply the same article. Keep labels readable without color. Use native buttons, a list alternative, and a stable inspector that changes on selection. Preserve the filter, zoom, branch and position through navigation.
+- Test both classified modes and System, enlarged text, keyboard navigation, reduced motion and narrow windows. Bundle assets locally.
+
 ## Visual direction
 
 Hrungnir uses a compact, content-first reader layout. Theme, accent and media presentation belong in a Settings pane; the main toolbar is for browsing, Settings and Diagnostics. The supplied Hrungnir mark is displayed beside the name. The image is decorative because the adjacent wordmark names the app. Persistent implementation banners and redundant reader toolbars are removed to leave more space for posts and comments.

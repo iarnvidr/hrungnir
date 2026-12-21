@@ -84,6 +84,7 @@
   let libraryItemOpenSequence = 0;
   let libraryVisitGeneration = 0;
   let libraryLoaded = false;
+  let libraryNeedsRender = false;
   let libraryLoadSequence = 0;
   // A committed restore stays confirmed until a fresh Library view is installed.
   let libraryRestoreRefresh = null; // 'pending' until a failure has been reported, then 'failed'
@@ -163,7 +164,7 @@
 
   let legacyPostTabsPreference = false;
   function loadPreferences() {
-    const defaults = { tab: 'browse', subredditOrder: 'recent', postSort: 'hot', topPeriod: 'day', mediaPresentation: 'inline', readerTextScale: 100, readerUiScale: 100, theme: 'system', accent: 'blue', favorites: [], recent: [], lastSubreddit: 'soccer', listings: {}, postTabs: [], activePostId: null };
+    const defaults = { tab: 'browse', subredditOrder: 'recent', postSort: 'hot', topPeriod: 'day', mediaPresentation: 'inline', readerTextScale: 100, readerUiScale: 100, theme: 'classified', accent: 'amber', favorites: [], recent: [], lastSubreddit: 'soccer', listings: {}, postTabs: [], activePostId: null };
     try {
       const savedValue = localStorage.getItem(PREFERENCES_KEY);
       const saved = JSON.parse(savedValue || '{}');
@@ -838,6 +839,11 @@
     ui.browsePanel.hidden = active !== 'browse';
     ui.readerPanel.hidden = active !== 'reader';
     ui.libraryPanel.hidden = active !== 'library';
+    if (active === 'library' && libraryNeedsRender) {
+      renderLibrary();
+      renderGroupEditor();
+      libraryNeedsRender = false;
+    }
     for (const button of ui.tabs) {
       const selected = button.dataset.tab === active;
       if (button.id === 'tab-library') button.setAttribute('aria-pressed', String(selected));
@@ -919,8 +925,11 @@
       }
     }
     renderSubreddits();
-    renderLibrary();
-    renderGroupEditor();
+    libraryNeedsRender = ui.libraryPanel.hidden;
+    if (!libraryNeedsRender) {
+      renderLibrary();
+      renderGroupEditor();
+    }
     const savedIds = new Set(libraryState.items.filter(item => item.kind === 'post').map(item => item.id));
     for (const card of ui.list.querySelectorAll('.thread-item')) {
       const saved = card.querySelector('.feed-saved');
@@ -1441,8 +1450,16 @@
     return { posts, community: byCommunity, domain: byDomain, collection: byCollection };
   }
 
+  let stopMapObserver;
+  function disposeMap() {
+    stopMapObserver?.();
+    stopMapObserver = null;
+  }
+  $('#explore').addEventListener('close', disposeMap);
   function explorePanel(title) {
+    disposeMap();
     const dialog = $('#explore');
+    dialog.classList.toggle('mapping', title === 'Connections');
     $('#explore-title').textContent = title;
     const content = $('#explore-content');
     content.replaceChildren();
@@ -1547,15 +1564,18 @@
     filter.focus();
   }
 
-  // A bounded one-hop graph. Only the selected node's neighborhood is mounted.
-  function showConnections(kind, key, page = 0, index = communityIndex(), trail = []) {
+  // Store navigation coordinates only. A reopened map uses the current cache.
+  let returnMap = null;
+  function showConnections(kind, key, page = 0, index = communityIndex(), trail = [], view = {}) {
     const panel = explorePanel('Connections');
     const post = kind === 'post' ? index.posts.get(key) : null;
     const controls = element('div', 'feed-tools');
-    const follow = item => showConnections(item.kind, item.key, 0, index, [...trail.slice(-29), {kind, key, page}]);
+    const snapshotMap = () => ({kind, key, page, view: {filter: filter.value, selected, list, zoom,
+      x: viewport.scrollLeft, y: viewport.scrollTop}});
+    const follow = item => showConnections(item.kind, item.key, 0, index, [...trail.slice(-29), snapshotMap()]);
     if (trail.length) controls.append(actionButton('Back', () => {
       const last = trail[trail.length - 1];
-      showConnections(last.kind, last.key, last.page, index, trail.slice(0, -1));
+      showConnections(last.kind, last.key, last.page, index, trail.slice(0, -1), last.view);
     }));
     controls.append(actionButton('All communities', showCommunityDirectory));
     if (kind === 'community' && index.community.has(key)) {
@@ -1563,6 +1583,7 @@
     }
     if (kind === 'community' && key) controls.append(actionButton('Browse live', () => visitCommunity(key)));
     const open = id => {
+      returnMap = { ...snapshotMap(), id, trail };
       $('#explore').close();
       void openCachedSearchHit({ id });
     };
@@ -1581,44 +1602,160 @@
           note: ['r/' + t.community, t.domain, t.collection].filter(Boolean).join(' · ') });
       }
     }
+    const names = {post: 'Post', community: 'Community', domain: 'Website', collection: 'Collection'};
+    const idOf = item => item.kind + ':' + item.key;
+    const rootId = idOf({kind, key});
+    const label = post?.title || (kind === 'community' ? 'r/' + key : key);
+    const filter = element('input', 'directory-filter');
+    filter.type = 'search';
+    filter.placeholder = 'Filter connections';
+    filter.setAttribute('aria-label', filter.placeholder);
+    filter.value = view.filter || '';
+    const viewport = element('div', 'map-viewport');
     const graph = element('div', 'connection-graph');
     const hub = element('div', 'graph-hub');
-    hub.append(element('span', 'small', kind === 'post' ? 'Post' : kind === 'community' ? 'Community' : kind === 'domain' ? 'Website' : 'Collection'),
-      element('strong', '', post?.title || (kind === 'community' ? 'r/' + key : key)));
+    hub.append(element('small', '', names[kind]), element('strong', '', label));
+    hub.title = label;
     const nodes = element('div', 'graph-branches');
+    const peers = element('div', 'graph-peers');
     const preview = element('section', 'node-preview');
     preview.setAttribute('aria-label', 'Selected connection');
-    function previewItem(item) {
+    const lines = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    lines.setAttribute('aria-hidden', 'true');
+    graph.append(lines, hub, nodes, peers);
+    viewport.append(graph);
+    const board = element('div', 'map-board');
+    board.append(viewport, preview);
+    const toolbar = element('div', 'feed-tools map-tools');
+    const range = element('span', 'small muted');
+    range.setAttribute('role', 'status');
+    let selected = view.selected;
+    let list = view.list ?? window.matchMedia('(max-width: 760px)').matches;
+    let zoom = view.zoom || 100;
+    const toggle = actionButton('', () => { list = !list; setView(); });
+    const minus = actionButton('−', () => { zoom -= 25; setView(); });
+    const plus = actionButton('+', () => { zoom += 25; setView(); });
+    const fit = actionButton('Fit', () => { zoom = 100; setView(); viewport.scrollTo(0, 0); });
+    minus.setAttribute('aria-label', 'Zoom out');
+    plus.setAttribute('aria-label', 'Zoom in');
+    const size = 6;
+    const prev = actionButton('Previous', () => { page--; renderMap(); });
+    const next = actionButton('Next', () => { page++; renderMap(); });
+    toolbar.append(filter, toggle, minus, fit, plus, prev, range, next);
+    panel.append(controls, toolbar, board);
+    const buttons = new Map(), edges = [];
+    function setView() {
+      toggle.textContent = list ? 'Show map' : 'Show list';
+      board.classList.toggle('as-list', list);
+      minus.hidden = plus.hidden = fit.hidden = list;
+      minus.disabled = zoom <= 75;
+      plus.disabled = zoom >= 175;
+      graph.style.setProperty('--map-zoom', zoom / 100);
+      drawLines();
+    }
+    function drawLines() {
+      lines.replaceChildren();
+      if (list || !graph.isConnected || !graph.clientWidth) return;
+      const rect = graph.getBoundingClientRect();
+      lines.setAttribute('viewBox', '0 0 ' + rect.width + ' ' + rect.height);
+      const bounds = new Map([[rootId, hub.getBoundingClientRect()]]);
+      for (const [id, button] of buttons) bounds.set(id, button.getBoundingClientRect());
+      for (const edge of edges) {
+        const a = bounds.get(edge.from), b = bounds.get(edge.to);
+        const x = a.right - rect.left, y = a.top + a.height / 2 - rect.top;
+        const u = b.left - rect.left, v = b.top + b.height / 2 - rect.top;
+        const mid = (x + u) / 2;
+        const path = document.createElementNS(lines.namespaceURI, 'path');
+        path.setAttribute('d', 'M' + x + ' ' + y + ' C' + mid + ' ' + y + ' ' + mid + ' ' + v + ' ' + u + ' ' + v);
+        path.classList.toggle('active', edge.from === selected || edge.to === selected);
+        edge.path = path;
+        lines.append(path);
+      }
+    }
+    const observer = new ResizeObserver(drawLines);
+    observer.observe(graph);
+    stopMapObserver = () => observer.disconnect();
+    function select(item) {
+      selected = idOf(item);
+      for (const [id, btn] of buttons) btn.setAttribute('aria-pressed', String(id === selected));
+      for (const edge of edges) edge.path?.classList.toggle('active', edge.from === selected || edge.to === selected);
       const t = item.post;
-      preview.replaceChildren(element('strong', '', item.label), element('p', 'muted small', item.note));
+      preview.replaceChildren(element('small', '', names[item.kind]), element('strong', '', item.label),
+        element('p', 'muted small', item.note));
       if (t) {
         if (t.body) preview.append(element('p', 'node-excerpt', t.body.slice(0, 320)));
         preview.append(actionButton('Read cached post', () => open(t.id)));
-      } else preview.append(actionButton('Explore posts', () => follow(item)));
+      }
+      preview.append(actionButton('Explore connections', () => follow(item)));
+      const sources = edges.filter(e => e.to === selected).map(e => e.label);
+      preview.append(element('p', 'small muted', (t ? 'Connected through ' :
+        ({community: 'Community of ', collection: 'Contains ', domain: 'Linked from '})[item.kind]) + sources.join(' · ')));
     }
-    const size = 6;
-    const visible = neighbors.slice(page * size, (page + 1) * size);
-    for (const item of visible) {
-      const node = actionButton('', () => follow(item), 'graph-node');
-      node.append(element('span', '', item.label), element('small', '', item.note));
-      node.title = item.label;
-      node.addEventListener('focus', () => previewItem(item));
-      node.addEventListener('pointerenter', () => previewItem(item));
-      nodes.append(node);
+    function renderMap() {
+      const q = filter.value.trim().toLowerCase();
+      const matches = q ? neighbors.filter(item => (item.label + ' ' + item.note).toLowerCase().includes(q)) : neighbors;
+      page = Math.max(0, Math.min(page, Math.ceil(matches.length / size) - 1));
+      const start = page * size, visible = matches.slice(start, start + size);
+      prev.disabled = page === 0;
+      next.disabled = start + size >= matches.length;
+      prev.hidden = next.hidden = matches.length <= size;
+      range.textContent = matches.length ? (start + 1) + '–' + (start + visible.length) + ' of ' + matches.length : '0 matches';
+      nodes.replaceChildren();
+      peers.replaceChildren();
+      preview.replaceChildren();
+      buttons.clear();
+      edges.length = 0;
+      const entries = new Map();
+      function connect(parent, item, column) {
+        const id = idOf(item);
+        if (id === rootId) return;
+        edges.push({from: idOf(parent), to: id, label: parent.label});
+        if (buttons.has(id)) return;
+        const button = actionButton('', () => select(item), column === nodes ? 'graph-node' : 'graph-peer');
+        button.title = item.label;
+        button.append(element('small', '', names[item.kind]), element('span', '', item.label));
+        button.setAttribute('aria-label', names[item.kind] + ' · ' + item.label);
+        column.append(button);
+        buttons.set(id, button);
+        entries.set(id, item);
+      }
+      for (const item of visible) connect({kind, key, label}, item, nodes);
+      for (const item of visible) {
+        if (item.post) {
+          for (const group of ['community', 'domain', 'collection']) {
+            const name = item.post[group];
+            if (!name || (peers.childElementCount >= size && !buttons.has(group + ':' + name))) continue;
+            connect(item, {kind: group, key: name, label: group === 'community' ? 'r/' + name : name,
+              note: index[group].get(name).length + ' local posts'}, peers);
+          }
+        } else {
+          const others = index[item.kind].get(item.key);
+          for (const t of others.filter(t => t.id !== key).slice(0, 2)) {
+            connect(item, {kind: 'post', key: t.id, label: t.title, post: t, note: 'r/' + t.community}, peers);
+          }
+        }
+      }
+      peers.hidden = !peers.childElementCount;
+      graph.classList.toggle('one-hop', peers.hidden);
+      if (visible.length) select(entries.get(selected) || visible[0]);
+      else nodes.append(element('p', 'small muted', q ? 'No matches. Clear the filter to see all connections.' : 'No local posts here yet.'));
+      setView();
+      viewport.scrollTo(0, 0);
     }
-    if (visible.length) previewItem(visible[0]);
-    else nodes.append(element('p', 'small muted', 'No local posts here yet. Browse live to add some.'));
-    if (neighbors.length > size) {
-      const move = delta => showConnections(kind, key, page + delta, index, trail);
-      const prev = actionButton('Previous', () => move(-1));
-      const next = actionButton('Next', () => move(1));
-      prev.disabled = !page;
-      next.disabled = (page + 1) * size >= neighbors.length;
-      controls.append(prev, element('span', 'small muted', (page + 1) + ' / ' + Math.ceil(neighbors.length)), next);
-    }
-    graph.append(hub, nodes);
-    panel.append(controls, graph, preview);
-    (nodes.querySelector('button') || controls.firstChild).focus({ preventScroll: true });
+    filter.addEventListener('input', () => { page = 0; renderMap(); });
+    renderMap();
+    viewport.scrollTo(view.x || 0, view.y || 0);
+    let pan;
+    viewport.addEventListener('pointerdown', e => {
+      if (e.pointerType !== 'mouse' || e.button !== 0 || e.target.closest('button') || list) return;
+      pan = {x: e.clientX + viewport.scrollLeft, y: e.clientY + viewport.scrollTop};
+      viewport.setPointerCapture(e.pointerId);
+    });
+    viewport.addEventListener('pointermove', e => {
+      if (pan) viewport.scrollTo(pan.x - e.clientX, pan.y - e.clientY);
+    });
+    viewport.addEventListener('lostpointercapture', () => { pan = null; });
+    (buttons.get(selected) || filter).focus({preventScroll: true});
   }
 
   function toggleFavorite(name) {
@@ -2451,8 +2588,17 @@
     head.append(identity, element('span', '', comment.score === undefined ? '' : `${comment.score} points`));
     const content = element('div', 'comment-content');
     const body = element('p', 'comment-body');
-    appendLinkedText(body, comment.body);
-    content.append(body);
+    // Older captures sometimes consist entirely of the Reddit player error.
+    // Keep the original inspectable and never rewrite stored comment text.
+    const playerError = /^\.buffering-track-fill\s*\{\s*stroke-dasharray:\s*100;\s*stroke-dashoffset:\s*50;\s*\}\s*Sorry, something went wrong when loading this video\.\s*View in app$/;
+    if (playerError.test(comment.body?.trim())) {
+      const original = element('details', 'comment-video');
+      original.append(element('summary', '', 'Video unavailable · Show captured text'), element('p', '', comment.body));
+      content.append(original);
+    } else {
+      appendLinkedText(body, comment.body);
+      content.append(body);
+    }
     const actions = element('div', 'comment-actions');
     const children = flat ? [] : (byParent.get(comment.id) || []);
     const collapse = element('button', '', children.length ? `− hide ${children.length} ${children.length === 1 ? 'reply' : 'replies'}` : 'no replies');
@@ -2479,10 +2625,11 @@
     actions.append(collapse);
     const focusedIds = focusedCommentIdsByThread.get(thread.id);
     if (!flat && invoke && Array.isArray(focusedIds) && focusedIds.includes(comment.id)) {
-      actions.append(focusedReplyButton(thread.id, comment.id));
+      actions.append(focusedReplyButton(thread.id, comment.id, children.length));
     }
-    if (!flat) {
-      const parentButton = element('button', '', 'parent');
+    // A reply with a missing parent is mounted at the root until repair.
+    if (!flat && (comment.source_parent_id || comment.parent_id) !== thread.id) {
+      const parentButton = element('button', '', 'Preview parent');
       parentButton.type = 'button';
       parentButton.dataset.testid = `parent-${comment.id}`;
       parentButton.addEventListener('click', (event) => {
@@ -2521,8 +2668,8 @@
     return section;
   }
 
-  function focusedReplyButton(postId, commentId) {
-    const reply = element('button', '', 'Load replies');
+  function focusedReplyButton(postId, commentId, count) {
+    const reply = element('button', '', count ? 'Check for more replies' : 'Load replies');
     reply.type = 'button';
     reply.dataset.testid = `focused-replies-${commentId}`;
     reply.addEventListener('click', () => void fetchFocusedReplies(postId, commentId));
@@ -2538,7 +2685,7 @@
       if (!actions) continue;
       const reply = actions.querySelector(`[data-testid="focused-replies-${CSS.escape(commentId)}"]`);
       if (eligible.includes(commentId)) {
-        if (!reply) actions.insertBefore(focusedReplyButton(id, commentId), actions.querySelector(`[data-testid="parent-${CSS.escape(commentId)}"]`));
+        if (!reply) actions.insertBefore(focusedReplyButton(id, commentId, comment.querySelector(':scope > .children')?.childElementCount), actions.querySelector(`[data-testid="parent-${CSS.escape(commentId)}"]`));
       } else if (reply) {
         if (document.activeElement === reply) restoreReaderFocus(comment);
         if (reply.nextElementSibling?.dataset.testid === `focused-replies-status-${commentId}`) reply.nextElementSibling.remove();
@@ -2707,6 +2854,8 @@
         const count = parentChildren.children.length;
         collapse.disabled = count === 0;
         collapse.dataset.childCount = String(count);
+        const check = collapse.parentElement.querySelector('[data-testid^="focused-replies-"]');
+        if (check) check.textContent = count ? 'Check for more replies' : 'Load replies';
         const collapsed = collapsedCommentIds.has(`${postId}:${parentId}`);
         collapse.textContent = `${collapsed ? '+' : '−'} ${collapsed ? 'show' : 'hide'} ${count} ${count === 1 ? 'reply' : 'replies'}`;
         collapse.setAttribute('aria-expanded', String(!collapsed));
@@ -2883,7 +3032,12 @@
     ui.view.append(topline, element('h1', '', thread.title));
     ui.view.append(renderReaderLibraryActions(thread));
     if (isSubredditListingThread(thread)) {
-      topline.append(actionButton('Connections', () => showConnections('post', thread.id), 'link-button'));
+    if (returnMap?.id === thread.id) {
+      const saved = returnMap;
+      topline.append(actionButton('Back to map', () =>
+        showConnections(saved.kind, saved.key, saved.page, communityIndex(), saved.trail, saved.view), 'link-button'));
+    }
+    topline.append(actionButton('Connections', () => showConnections('post', thread.id), 'link-button'));
     }
     if (isExternalWebLink(thread.link_url)) {
       const links = element('div', 'feed-tools reader-link-tools');
@@ -3252,7 +3406,9 @@
   function updateDiscussionSummary(section, thread) {
     const downloaded = thread.comments?.length || 0;
     const total = thread.comment_count;
-    const hasTotal = Number.isSafeInteger(total) && total >= 0;
+    // The local thread can retain replies omitted from a newer listing.
+    // Never use a smaller source estimate as the progress denominator.
+    const hasTotal = Number.isSafeInteger(total) && total >= downloaded;
     const header = section.querySelector('.comments-header');
     header.textContent = hasTotal ? `${total} ${total === 1 ? 'comment' : 'comments'} · ${downloaded} downloaded`
       : thread.comments_status === 'not_loaded' ? 'Comments' : `${downloaded} downloaded`;
@@ -3264,7 +3420,9 @@
       note = element('p', 'muted comment-note partial-comments-note');
       section.querySelector('.discussion-refresh-status').after(note);
     }
-    note.textContent = `Downloaded ${downloaded}${hasTotal ? ` of ${total} comments reported by Reddit` : ' comments'}. This discussion is partial, so more replies may be unavailable.`;
+    note.textContent = hasTotal && total > downloaded
+      ? `Downloaded ${downloaded} of ${total} comments reported by Reddit. Some replies may be unavailable.`
+      : 'This discussion is partial. Some replies may be unavailable.';
   }
 
   function renderDiscussion(thread) {
@@ -5019,12 +5177,31 @@
     }
   }
 
+  // Follow the rendered tree, skipping folded branches without measuring
+  // the layout of every comment on every keystroke.
+  function adjacentComment(current, forward) {
+    if (!current) return ui.view.querySelector('.comment-list > .comment');
+    const children = node => node.querySelector(':scope > .children:not([hidden])');
+    if (forward) {
+      const first = children(current)?.firstElementChild;
+      if (first) return first;
+      for (let node = current; node; node = node.parentElement.closest('.comment')) {
+        if (node.nextElementSibling) return node.nextElementSibling;
+      }
+      return current;
+    }
+    let node = current.previousElementSibling;
+    if (!node) return current.parentElement.closest('.comment') || current;
+    for (let last; (last = children(node)?.lastElementChild);) node = last;
+    return node;
+  }
+
   function handleReaderKeyboard(event, key, target) {
-    const comments = [...ui.view.querySelectorAll('.comment')].filter((item) => item.getClientRects().length);
     const comment = target?.closest('.comment');
     if (key === 'j' || key === 'k') {
-      moveKeyboardFocus(comments, comment, key === 'j' ? 1 : -1);
-      if (!comments.length) window.scrollBy(0, key === 'j' ? 80 : -80);
+      const next = adjacentComment(comment, key === 'j');
+      if (next) focusKeyboardItem(next);
+      else window.scrollBy(0, key === 'j' ? 80 : -80);
     } else if (key === 'h' || key === 'Escape') {
       if (key === 'Escape' || !comment) { returnToPostList(); return; }
       const collapse = comment.querySelector(':scope > .comment-card .comment-actions button[aria-expanded]');
@@ -5033,7 +5210,7 @@
     } else if (key === 'l') {
       const link = target?.closest('a');
       if (link) { link.click(); return; }
-      if (!comment) { focusKeyboardItem(comments[0]); return; }
+      if (!comment) { focusKeyboardItem(adjacentComment(null, true)); return; }
       const collapse = comment.querySelector(':scope > .comment-card .comment-actions button[aria-expanded]');
       if (collapse?.getAttribute('aria-expanded') === 'false') collapse.click();
       else focusKeyboardItem(comment.querySelector(':scope > .children > .comment'));

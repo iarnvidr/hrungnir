@@ -23,6 +23,58 @@ pub(crate) fn text(node: ElementRef<'_>, limit: usize) -> String {
         .collect()
 }
 
+// A comment slot can contain a whole player, including its styles and error UI.
+// Retain media-only parents so their replies still have a place in the tree.
+pub(crate) fn comment_text(node: ElementRef<'_>) -> String {
+    fn walk(node: ElementRef<'_>, out: &mut String, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        for child in node.children() {
+            if out.len() >= 64_000 {
+                return;
+            }
+            if let Some(el) = ElementRef::wrap(child) {
+                match el.value().name() {
+                    "script" | "style" | "template" | "noscript" | "shreddit-comment" => {}
+                    "shreddit-player" | "shreddit-video" | "video" | "reddit-video" => {
+                        out.push_str(" [Video unavailable offline] ");
+                    }
+                    _ => walk(el, out, depth + 1),
+                }
+            } else if let scraper::Node::Text(value) = child.value() {
+                out.push(' ');
+                out.extend(value.chars().take(3000));
+            }
+        }
+    }
+    let mut raw = String::new();
+    walk(node, &mut raw, 0);
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(3000)
+        .collect()
+}
+
+#[test]
+fn comment_player_chrome_is_not_authored_text() {
+    let html = Html::parse_fragment(
+        r#"<div><code>.demo { color: red; }</code><style>hidden</style>
+        <shreddit-player><style>.buffering-track-fill{}</style>
+        Sorry, something went wrong when loading this video. View in app</shreddit-player>
+        <p>Caption</p><script>hidden</script></div><div><video>error</video></div>"#,
+    );
+    let div = selector("div");
+    let mut comments = html.select(&div);
+    assert_eq!(
+        comment_text(comments.next().unwrap()),
+        ".demo { color: red; } [Video unavailable offline] Caption"
+    );
+    assert_eq!(comment_text(comments.next().unwrap()), "[Video unavailable offline]");
+}
+
 fn classic_comment_count(link: ElementRef<'_>) -> Option<u64> {
     let label = text(link, 100).trim().to_ascii_lowercase();
     if link.value().classes().any(|class| class == "empty") && label.is_empty() {
@@ -786,7 +838,7 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
                             .and_then(|ancestor| ancestor.value().attr("data-fullname"))
                             == Some(comment_id)
                     })
-                    .map(|body| text(body, 3000))
+                    .map(comment_text)
                     .unwrap_or_default();
                 if body.is_empty() {
                     continue;

@@ -634,7 +634,7 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
                     .and_then(|owner| owner.value().attr("thingid"))
                     == Some(comment_id)
             })
-            .map(|body| text(body, 3000))
+            .map(crate::reddit_html::comment_text)
             .unwrap_or_default();
         if body.is_empty() || thread.comments.iter().any(|existing| existing.id == comment_id) {
             continue;
