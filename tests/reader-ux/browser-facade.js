@@ -68,10 +68,15 @@
       if (!visible(node)) throw new Error('click target is not visible');
       let box = node.getBoundingClientRect();
       const target = targetWindow();
-      if (box.top < 0 || box.left < 0 || box.bottom > target.innerHeight || box.right > target.innerWidth) {
+      // Sticky navigation can cover controls that are inside the viewport.
+      // Deliver a real pointer click only after the control can receive it.
+      const hit = () => node.ownerDocument.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      if (box.top < 0 || box.left < 0 || box.bottom > target.innerHeight || box.right > target.innerWidth || !node.contains(hit())) {
         node.scrollIntoView({block: 'center', inline: 'center'});
         box = node.getBoundingClientRect();
       }
+      if (!node.contains(hit())) throw new Error('Click target ' + (node.id || node.className) + ' covered by ' +
+        (hit()?.id || hit()?.className || hit()?.tagName || 'viewport edge'));
       return window.__readerUxHost('click', {x: box.x + box.width / 2, y: box.y + box.height / 2, modifiers});
     }
     async fill(value) {

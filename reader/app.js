@@ -303,6 +303,7 @@
 
   function setReaderMessage(message, error = false) {
     ui.view.hidden = true;
+    syncReadingIndex();
     ui.state.hidden = false;
     ui.state.classList.toggle('error', error);
     ui.state.textContent = message;
@@ -823,6 +824,7 @@
 
   function setTab(tab, persist = true) {
     const active = ['browse', 'reader', 'library'].includes(tab) ? tab : 'browse';
+    if (active !== 'reader' && document.body.classList.contains('focus-reading')) setReadingFocus(false);
     const nextView = active === 'browse' ? `browse:${redditSearch ? `search:${redditSearch.cached ? 'cache' : redditSearch.subreddit || 'all'}:${redditSearch.query}` : activeSubreddit}` : active === 'reader' ? `reader:${activeId}` : active;
     const changed = scrollView !== nextView;
     if (changed) {
@@ -838,6 +840,7 @@
     if (changed && scrollView) viewScrollPositions.set(scrollView, window.scrollY);
     ui.browsePanel.hidden = active !== 'browse';
     ui.readerPanel.hidden = active !== 'reader';
+    if (active !== 'reader') ui.readerPanel.classList.remove('index-open');
     ui.libraryPanel.hidden = active !== 'library';
     if (active === 'library' && libraryNeedsRender) {
       renderLibrary();
@@ -1568,15 +1571,17 @@
   let returnMap = null;
   function showConnections(kind, key, page = 0, index = communityIndex(), trail = [], view = {}) {
     const panel = explorePanel('Connections');
+    const shared = kind === 'shared';
     const post = kind === 'post' ? index.posts.get(key) : null;
     const controls = element('div', 'feed-tools');
-    const snapshotMap = () => ({kind, key, page, view: {filter: filter.value, selected, list, zoom,
+    const snapshotMap = () => ({kind, key, page, view: {filter: filter.value, selected, list, zoom, community: view.community,
       x: viewport.scrollLeft, y: viewport.scrollTop}});
     const follow = item => showConnections(item.kind, item.key, 0, index, [...trail.slice(-29), snapshotMap()]);
     if (trail.length) controls.append(actionButton('Back', () => {
       const last = trail[trail.length - 1];
       showConnections(last.kind, last.key, last.page, index, trail.slice(0, -1), last.view);
     }));
+    if (!shared) controls.append(actionButton('Shared sites', () => follow({kind:'shared', key:'sites'})));
     controls.append(actionButton('All communities', showCommunityDirectory));
     if (kind === 'community' && index.community.has(key)) {
       controls.append(actionButton('Local feed', () => localPosts(key, index.community.get(key), index)));
@@ -1589,7 +1594,17 @@
     };
     if (post) controls.append(actionButton('Read cached post', () => open(key)));
     const neighbors = [];
-    if (post) {
+    if (shared) {
+      for (const [site, posts] of index.domain) {
+        const communities = new Map();
+        for (const t of posts) communities.set(t.community, (communities.get(t.community) || 0) + 1);
+        if (communities.size < 2) continue;
+        neighbors.push({kind:'domain', key:site, label:site, communities, posts,
+          note: posts.length + ' posts across ' + communities.size + ' communities'});
+      }
+      neighbors.sort((a, b) => b.communities.size - a.communities.size ||
+        b.posts.length - a.posts.length || a.key.localeCompare(b.key));
+    } else if (post) {
       for (const group of ['community', 'domain', 'collection']) {
         const name = post[group];
         if (name) neighbors.push({ kind: group, key: name, label: group === 'community' ? 'r/' + name : name,
@@ -1602,13 +1617,13 @@
           note: ['r/' + t.community, t.domain, t.collection].filter(Boolean).join(' · ') });
       }
     }
-    const names = {post: 'Post', community: 'Community', domain: 'Website', collection: 'Collection'};
+    const names = {post: 'Post', community: 'Community', domain: 'Website', collection: 'Collection', shared: 'Library'};
     const idOf = item => item.kind + ':' + item.key;
     const rootId = idOf({kind, key});
-    const label = post?.title || (kind === 'community' ? 'r/' + key : key);
+    const label = shared ? 'Shared sites' : post?.title || (kind === 'community' ? 'r/' + key : key);
     const filter = element('input', 'directory-filter');
     filter.type = 'search';
-    filter.placeholder = 'Filter connections';
+    filter.placeholder = shared ? 'Find a site or community' : 'Filter connections';
     filter.setAttribute('aria-label', filter.placeholder);
     filter.value = view.filter || '';
     const viewport = element('div', 'map-viewport');
@@ -1632,13 +1647,21 @@
     let selected = view.selected;
     let list = view.list ?? window.matchMedia('(max-width: 760px)').matches;
     let zoom = view.zoom || 100;
-    const toggle = actionButton('', () => { list = !list; setView(); });
+    const toggle = actionButton('', () => {
+      const start = page * size;
+      list = !list;
+      size = list ? 60 : 6;
+      page = Math.floor(start / size);
+      renderMap();
+      const row = buttons.get(selected);
+      if (row) viewport.scrollTop = Math.max(0, row.offsetTop - viewport.clientHeight / 3);
+    });
     const minus = actionButton('−', () => { zoom -= 25; setView(); });
     const plus = actionButton('+', () => { zoom += 25; setView(); });
     const fit = actionButton('Fit', () => { zoom = 100; setView(); viewport.scrollTo(0, 0); });
     minus.setAttribute('aria-label', 'Zoom out');
     plus.setAttribute('aria-label', 'Zoom in');
-    const size = 6;
+    let size = list ? 60 : 6;
     const prev = actionButton('Previous', () => { page--; renderMap(); });
     const next = actionButton('Next', () => { page++; renderMap(); });
     toolbar.append(filter, toggle, minus, fit, plus, prev, range, next);
@@ -1682,18 +1705,31 @@
       const t = item.post;
       preview.replaceChildren(element('small', '', names[item.kind]), element('strong', '', item.label),
         element('p', 'muted small', item.note));
+      preview.scrollTop = 0;
+      if (shared && item.communities) {
+        preview.append(actionButton('See all posts', () => follow(item)));
+        preview.append(element('small', '', 'Posts by community'));
+        for (const [name, count] of [...item.communities].sort((a, b) => b[1] - a[1])) {
+          preview.append(actionButton('r/' + name + ' · ' + count, () =>
+            showConnections('domain', item.key, 0, index, [...trail.slice(-29), snapshotMap()],
+              {community: name, list:true}), 'source-group'));
+        }
+        return;
+      }
       if (t) {
         if (t.body) preview.append(element('p', 'node-excerpt', t.body.slice(0, 320)));
         preview.append(actionButton('Read cached post', () => open(t.id)));
       }
       preview.append(actionButton('Explore connections', () => follow(item)));
       const sources = edges.filter(e => e.to === selected).map(e => e.label);
-      preview.append(element('p', 'small muted', (t ? 'Connected through ' :
+      preview.append(element('p', 'small muted', (shared ? 'Links to ' : t ? 'Connected through ' :
         ({community: 'Community of ', collection: 'Contains ', domain: 'Linked from '})[item.kind]) + sources.join(' · ')));
     }
     function renderMap() {
       const q = filter.value.trim().toLowerCase();
-      const matches = q ? neighbors.filter(item => (item.label + ' ' + item.note).toLowerCase().includes(q)) : neighbors;
+      const matches = neighbors.filter(item => (!view.community || item.post?.community === view.community) &&
+        (!q || (item.label + ' ' + item.note).toLowerCase().includes(q) ||
+          (item.communities && [...item.communities.keys()].some(name => ('r/' + name).includes(q)))));
       page = Math.max(0, Math.min(page, Math.ceil(matches.length / size) - 1));
       const start = page * size, visible = matches.slice(start, start + size);
       prev.disabled = page === 0;
@@ -1713,7 +1749,7 @@
         if (buttons.has(id)) return;
         const button = actionButton('', () => select(item), column === nodes ? 'graph-node' : 'graph-peer');
         button.title = item.label;
-        button.append(element('small', '', names[item.kind]), element('span', '', item.label));
+        button.append(element('small', '', item.communities ? item.note : names[item.kind]), element('span', '', item.label));
         button.setAttribute('aria-label', names[item.kind] + ' · ' + item.label);
         column.append(button);
         buttons.set(id, button);
@@ -1721,7 +1757,14 @@
       }
       for (const item of visible) connect({kind, key, label}, item, nodes);
       for (const item of visible) {
-        if (item.post) {
+        if (list) continue;
+        if (item.communities) {
+          for (const [name] of [...item.communities].sort((a, b) => b[1] - a[1])) {
+            if (peers.childElementCount >= 10 && !buttons.has('community:' + name)) continue;
+            connect(item, {kind:'community', key:name, label:'r/' + name,
+              note: index.community.get(name).length + ' local posts'}, peers);
+          }
+        } else if (item.post) {
           for (const group of ['community', 'domain', 'collection']) {
             const name = item.post[group];
             if (!name || (peers.childElementCount >= size && !buttons.has(group + ':' + name))) continue;
@@ -1738,9 +1781,14 @@
       peers.hidden = !peers.childElementCount;
       graph.classList.toggle('one-hop', peers.hidden);
       if (visible.length) select(entries.get(selected) || visible[0]);
-      else nodes.append(element('p', 'small muted', q ? 'No matches. Clear the filter to see all connections.' : 'No local posts here yet.'));
+      else nodes.append(element('p', 'small muted', q ? 'No matches. Clear the filter to see all connections.' :
+        shared ? 'No website appears in two different downloaded communities yet.' : 'No local posts here yet.'));
       setView();
       viewport.scrollTo(0, 0);
+    }
+    if (view.community) {
+      hub.append(element('small', '', 'r/' + view.community));
+      controls.append(actionButton('Show all from ' + key, () => showConnections(kind, key, 0, index, trail, {list:true})));
     }
     filter.addEventListener('input', () => { page = 0; renderMap(); });
     renderMap();
@@ -1947,6 +1995,7 @@
     $('#search-scope option[value="feed"]').textContent = `Live r/${activeSubreddit}`;
     $('#search-scope option[value="feed"]').disabled = !activeSubreddit;
     if (redditSearch?.cached || redditSearch?.web) {
+      setReadingFeed([], '');
       const source = redditSearch.web ? `DuckDuckGo · ${redditSearch.subreddit ? 'r/' + redditSearch.subreddit : 'Reddit'}` : 'Downloaded';
       ui.currentSubreddit.textContent = `${source} results for “${redditSearch.query}”`;
       ui.count.textContent = `${redditSearch.hits.length} ${redditSearch.hits.length === 1 ? 'post' : 'posts'}`;
@@ -2100,6 +2149,7 @@
       card.append(main, actions, inline);
       ui.list.append(card);
     });
+    setReadingFeed(threads, sourceKey + ':' + selectedFlair);
     if (!appendOnly) restoreListingFocus(focusedId);
     updateListingPagination();
   }
@@ -3012,10 +3062,245 @@
     return discussion;
   }
 
+  // Use the active, flair-filtered ordering. The index never clones feed
+  // cards, media, or event listeners and never fetches while filtering.
+  let readingFeed = [], readingSource = '', readingMatch = [], readingPage = 0;
+  let indexRevision = 0, renderedRevision = -1;
+  const indexSize = 40;
+
+  function setReadingFeed(threads, source) {
+    if (source !== readingSource) {
+      $('#index-filter').value = '';
+      readingPage = 0;
+    }
+    readingSource = source;
+    readingFeed = threads;
+    indexRevision++;
+    if (!ui.readerPanel.hidden) syncReadingIndex();
+  }
+
+  function indexMatches() {
+    const term = $('#index-filter').value.trim().toLowerCase();
+    return term ? readingFeed.filter(t => (t.title + ' r/' + t.subreddit).toLowerCase().includes(term)) : readingFeed;
+  }
+
+  function renderIndexPage() {
+    const rows = $('#index-rows');
+    const fragment = document.createDocumentFragment();
+    const start = readingPage * indexSize;
+    function pageButton(text, offset) {
+      return actionButton(text, () => {
+        readingPage += offset;
+        renderIndexPage();
+        rows.querySelector('.index-post')?.focus({preventScroll:true});
+      }, 'index-page');
+    }
+    if (!readingMatch.length) fragment.append(element('p', 'muted', 'No matching posts in this feed.'));
+    if (readingPage) fragment.append(pageButton('Previous posts', -1));
+    for (const t of readingMatch.slice(start, start + indexSize)) {
+      const row = actionButton('', () => readFromFeed(t.id), 'index-post');
+      row.dataset.post = t.id;
+      row.append(element('span', '', t.title), element('small', '', 'r/' + t.subreddit +
+        (Number.isSafeInteger(t.comment_count) ? ' · ' + t.comment_count + (t.comment_count === 1 ? ' comment' : ' comments') : '')));
+      if (t.id === activeId) row.setAttribute('aria-current', 'page');
+      fragment.append(row);
+    }
+    if (start + indexSize < readingMatch.length) fragment.append(pageButton('Next posts', 1));
+    rows.replaceChildren(fragment);
+    rows.scrollTop = 0;
+    renderedRevision = indexRevision;
+  }
+
+  function syncReadingIndex(refilter = false) {
+    const panel = $('#reading-index'), toggle = $('#reading-index-toggle');
+    $('#find-replies').disabled = ui.view.hidden;
+    if (ui.view.hidden || $('#reply-search').dataset.thread !== activeId) closeReplySearch();
+    const available = !ui.view.hidden && !ui.list.inert && readingFeed.some(t => t.id === activeId);
+    toggle.hidden = $('.reading-stepper').hidden = !available;
+    $('#jump-comments').disabled = $('#jump-post').disabled = ui.view.hidden;
+    const wide = ui.readerPanel.clientWidth >= 860;
+    const show = available && !document.body.classList.contains('focus-reading') &&
+      (wide ? preferences.showPostIndex !== false : ui.readerPanel.classList.contains('index-open'));
+    panel.hidden = !show;
+    toggle.setAttribute('aria-pressed', String(show));
+    if (!available) return;
+    if (refilter || renderedRevision !== indexRevision) readingMatch = indexMatches();
+    const position = readingMatch.findIndex(t => t.id === activeId);
+    const page = Math.floor(Math.max(0, position) / indexSize);
+    $('#previous-post').disabled = position <= 0;
+    $('#next-post').disabled = position < 0 || position + 1 >= readingMatch.length;
+    $('#post-position').textContent = position < 0 ? readingMatch.length + ' found' : (position + 1) + ' / ' + readingMatch.length;
+    if (!show) return;
+    $('#index-title').textContent = ui.currentSubreddit.textContent;
+    if (refilter || renderedRevision !== indexRevision || page !== readingPage) {
+      readingPage = page;
+      renderIndexPage();
+    }
+    const rows = $('#index-rows');
+    const current = rows.querySelector('[aria-current]');
+    const next = rows.querySelector('[data-post="' + CSS.escape(activeId) + '"]');
+    if (current && current !== next) current.removeAttribute('aria-current');
+    if (next) {
+      next.setAttribute('aria-current', 'page');
+      if (next.offsetTop < rows.scrollTop || next.offsetTop + next.offsetHeight > rows.scrollTop + rows.clientHeight) {
+        rows.scrollTop = Math.max(0, next.offsetTop - rows.clientHeight / 3);
+      }
+    }
+  }
+
+  function readFromFeed(id) {
+    if (!id || ui.list.inert || !readingFeed.some(t => t.id === id)) return;
+    ui.readerPanel.classList.remove('index-open');
+    if (id !== activeId) void selectThread(id, id);
+    syncReadingIndex();
+    ui.view.focus({preventScroll:true});
+  }
+
+  function stepPost(delta) {
+    if ($('.reading-stepper').hidden) return;
+    const position = readingMatch.findIndex(t => t.id === activeId);
+    if (position >= 0) readFromFeed(readingMatch[position + delta]?.id);
+  }
+
+  function closeReplySearch() {
+    const form = $('#reply-search');
+    if (form.hidden) return;
+    form.hidden = true;
+    $('#find-replies').setAttribute('aria-expanded', 'false');
+    $('#reply-query').value = '';
+    ui.view.querySelector('.reply-match')?.classList.remove('reply-match');
+  }
+
+  function setupReplySearch() {
+    const form = $('#reply-search'), field = $('#reply-query'), toggle = $('#find-replies');
+    let rows = [], matches = [], position = -1;
+    function showMatch() {
+      ui.view.querySelector('.reply-match')?.classList.remove('reply-match');
+      const current = matches[position];
+      $('#reply-count').textContent = current ? (position + 1) + ' / ' + matches.length :
+        field.value.trim() ? 'No matches' : '';
+      $('#reply-next').disabled = $('#reply-prev').disabled = !current;
+      if (!current) return;
+      // Reuse the normal disclosure so keyboard and pointer state stay in sync.
+      for (let parent = current.parentElement; parent && parent !== ui.view; parent = parent.parentElement) {
+        if (parent.matches('.children[hidden]')) {
+          parent.parentElement.querySelector(':scope > .comment-card button[aria-expanded]')?.click();
+        }
+      }
+      const card = current.querySelector(':scope > .comment-card');
+      card.classList.add('reply-match');
+      card.scrollIntoView({block:'center'});
+    }
+    function search() {
+      const query = field.value.trim().toLowerCase();
+      matches = query ? rows.filter(row => row.text.includes(query)).map(row => row.item) : [];
+      position = matches.length ? 0 : -1;
+      showMatch();
+    }
+    function index() {
+      rows = Array.from(ui.view.querySelectorAll('.comment'), item => {
+        const card = item.querySelector(':scope > .comment-card');
+        const author = card.querySelector('.comment-identity')?.textContent || '';
+        const body = card.querySelector('.comment-body')?.textContent || '';
+        return {item, text:(author + ' ' + body).toLowerCase()};
+      });
+      search();
+    }
+    function advance(step) {
+      if (!matches.length) return;
+      position = (position + step + matches.length) % matches.length;
+      showMatch();
+    }
+    toggle.addEventListener('click', () => {
+      if (!form.hidden) { closeReplySearch(); return; }
+      toggle.setAttribute('aria-expanded', 'true');
+      form.hidden = false;
+      form.dataset.thread = activeId;
+      index();
+      field.focus();
+    });
+    $('#reply-close').addEventListener('click', () => { closeReplySearch(); toggle.focus(); });
+    form.addEventListener('submit', event => { event.preventDefault(); advance(1); });
+    $('#reply-prev').addEventListener('click', () => advance(-1));
+    field.addEventListener('input', search);
+    field.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); closeReplySearch(); toggle.focus(); }
+      if (event.key === 'Enter' && event.shiftKey) { event.preventDefault(); advance(-1); }
+    });
+    new MutationObserver(records => {
+      if (form.hidden) { rows = []; matches = []; return; }
+      if (records.some(r => [...r.addedNodes, ...r.removedNodes].some(n =>
+        n.nodeType === 1 && n.matches('.comment, .discussion-comments, .comment-list')))) index();
+    }).observe(ui.view, {childList:true, subtree:true});
+  }
+
+  function setReadingFocus(focus) {
+    const button = $('#focus-reading');
+    const anchor = ui.view.querySelector('.comment.anchor-target > .comment-card') || ui.view;
+    const before = anchor.getBoundingClientRect().top;
+    document.body.classList.toggle('focus-reading', focus);
+    button.setAttribute('aria-pressed', String(focus));
+    button.textContent = focus ? 'Exit focus' : 'Focus';
+    button.title = focus ? 'Restore the workspace' : 'Hide tabs, communities and search';
+    syncReadingIndex();
+    if (window.scrollY > 0) window.scrollBy(0, anchor.getBoundingClientRect().top - before);
+  }
+
+  function setupReadingControls() {
+    setupReplySearch();
+    $('#focus-reading').addEventListener('click', () => setReadingFocus(!document.body.classList.contains('focus-reading')));
+    ui.view.addEventListener('focusin', e => {
+      if (!e.target.matches('button, input, select, summary, a')) return;
+      const top = $('.reading-bar').getBoundingClientRect().bottom;
+      if (e.target.getBoundingClientRect().top < top) e.target.scrollIntoView({block:'center'});
+    });
+    $('#reading-back').addEventListener('click', returnToPostList);
+    $('#previous-post').addEventListener('click', () => stepPost(-1));
+    $('#next-post').addEventListener('click', () => stepPost(1));
+    $('#reading-index-toggle').addEventListener('click', () => {
+      if (ui.readerPanel.clientWidth >= 860) {
+        preferences.showPostIndex = $('#reading-index').hidden;
+        savePreferences();
+      } else ui.readerPanel.classList.toggle('index-open');
+      if (!$('#reading-index').hidden) $('#index-filter').value = '';
+      syncReadingIndex(true);
+      if (!$('#reading-index').hidden && ui.readerPanel.clientWidth < 860) window.scrollTo(0, 0);
+    });
+    $('#index-filter').addEventListener('input', () => syncReadingIndex(true));
+    $('#index-filter').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && readingMatch.length) readFromFeed(readingMatch[0].id);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        $('#index-filter').value = '';
+        syncReadingIndex(true);
+        ui.view.focus({preventScroll:true});
+      }
+    });
+    for (const [id, selector] of [['jump-post', 'h1'], ['jump-comments', '#discussion-comments']]) {
+      $('#' + id).addEventListener('click', () => {
+        const destination = ui.view.querySelector(selector);
+        if (!destination) return;
+        destination.tabIndex = -1;
+        destination.focus({preventScroll:true});
+        destination.scrollIntoView({block:'start'});
+      });
+    }
+    let lastWidth = 0;
+    new ResizeObserver(() => {
+      if (lastWidth === ui.readerPanel.clientWidth) return;
+      lastWidth = ui.readerPanel.clientWidth;
+      if (lastWidth) syncReadingIndex();
+    }).observe(ui.readerPanel);
+    new ResizeObserver(entries => {
+      document.documentElement.style.setProperty('--reading-bar-height', entries[0].target.offsetHeight + 'px');
+    }).observe($('.reading-bar'));
+  }
+
   function openThread(thread, anchor = null, sharedAnchor = false) {
     const focusedComment = ui.view.contains(document.activeElement) ? document.activeElement.closest('.comment')?.dataset.commentId : null;
     ui.state.hidden = true;
     ui.view.hidden = false;
+    syncReadingIndex();
     releaseMediaWatchesWithin(ui.view);
     const previousDiscussion = ui.view.querySelector('#discussion-comments');
     ui.view.replaceChildren();
@@ -3030,20 +3315,22 @@
     original.addEventListener('click', (event) => { event.preventDefault(); void openWebLink(original.href, event.shiftKey); });
     topline.append(copy, original);
     ui.view.append(topline, element('h1', '', thread.title));
-    ui.view.append(renderReaderLibraryActions(thread));
+    const actions = element('div', 'reading-actions');
+    actions.append(renderReaderLibraryActions(thread));
+    ui.view.append(actions);
     if (isSubredditListingThread(thread)) {
-    if (returnMap?.id === thread.id) {
-      const saved = returnMap;
-      topline.append(actionButton('Back to map', () =>
-        showConnections(saved.kind, saved.key, saved.page, communityIndex(), saved.trail, saved.view), 'link-button'));
-    }
-    topline.append(actionButton('Connections', () => showConnections('post', thread.id), 'link-button'));
+      if (returnMap?.id === thread.id) {
+        const saved = returnMap;
+        topline.append(actionButton('Back to map', () =>
+          showConnections(saved.kind, saved.key, saved.page, communityIndex(), saved.trail, saved.view), 'link-button'));
+      }
+      topline.append(actionButton('Connections', () => showConnections('post', thread.id), 'link-button'));
     }
     if (isExternalWebLink(thread.link_url)) {
       const links = element('div', 'feed-tools reader-link-tools');
       links.append(actionButton('Open ' + safeDomain(thread.link_url), event => void openWebLink(thread.link_url, event.shiftKey), 'link-button'),
         chooseLinkButton(thread.link_url));
-      ui.view.append(links);
+      actions.append(links);
     }
     const body = element('p', 'thread-body');
     appendLinkedText(body, thread.body);
@@ -3062,9 +3349,14 @@
     const visit = searchVisitGeneration;
     const operation = operationSequence;
     if (sharedAnchor && anchor === thread.id) ui.view.focus({ preventScroll: true });
+    const focusAtSchedule = document.activeElement;
     if (anchor && anchor !== thread.id) requestAnimationFrame(() => {
       if (ui.readerPanel.hidden || ui.view.hidden || activeId !== thread.id || visit !== searchVisitGeneration ||
           operation !== operationSequence || anchorGeneration !== explicitAnchorGeneration) return;
+      // The user can reach a control before the deferred anchor scroll runs.
+      // Do not move focus in the middle of its keyboard or pointer activation.
+      const focused = document.activeElement;
+      if (focused !== focusAtSchedule && focused?.matches('button, input, select, textarea, a, summary, [contenteditable="true"]')) return;
       // Discussion refresh can replace the comment section within the same visit.
       const selector = `[data-comment-id="${CSS.escape(anchor)}"]`;
       let target = ui.view.querySelector(selector);
@@ -3547,15 +3839,33 @@
     }
   }
 
-  function draw({ sharedAnchor = false } = {}) {
+  function updateFeedSelection() {
+    const selected = activeId && ui.list.querySelector('.thread-item[data-thread-id="' + CSS.escape(activeId) + '"]');
+    for (const card of ui.list.querySelectorAll('.thread-item[aria-current="true"], .thread-item[aria-busy="true"]')) {
+      if (card === selected) continue;
+      card.setAttribute('aria-current', 'false');
+      card.setAttribute('aria-busy', 'false');
+    }
+    if (selected) {
+      selected.setAttribute('aria-current', 'true');
+      selected.setAttribute('aria-busy', String(activeId === pendingId));
+      const thread = currentThread();
+      if (thread) updateThreadRowCommentCount(activeId, thread);
+    }
+  }
+
+  function draw({ sharedAnchor = false, readerOnly = false } = {}) {
     if (!snapshot || !Array.isArray(snapshot.threads)) {
       setReaderMessage('The native cache returned an invalid snapshot.', true);
       return;
     }
-    renderList();
-    renderSubreddits();
+    if (readerOnly && ui.browsePanel.hidden) updateFeedSelection();
+    else {
+      renderList();
+      renderSubreddits();
+    }
     renderPostTabs();
-    refreshDiagnostics(snapshot);
+    if (!readerOnly || $('#diagnostics-dialog').open) refreshDiagnostics(snapshot);
     if (activeId && unavailableThreadIds.has(activeId)) {
       setReaderMessage('This post is no longer cached. Fetch its subreddit again to read it.');
       return;
@@ -4722,7 +5032,9 @@
       if (switchToReader) setTab('reader');
       return;
     }
-    const selected = threadCache.get(id) || [...listingBySubreddit.values()].flat().find((thread) => thread.id === id) || (preferences.postTabs.some((tab) => tab.id === id) ? { id, title: id } : null);
+    const selected = threadCache.get(id) || readingFeed.find(thread => thread.id === id) ||
+      [...listingBySubreddit.values()].flat().find((thread) => thread.id === id) ||
+      (preferences.postTabs.some((tab) => tab.id === id) ? { id, title: id } : null);
     if (!selected) return;
     if (scrollView) viewScrollPositions.set(scrollView, window.scrollY);
     const transition = ++operationSequence;
@@ -4738,7 +5050,7 @@
     beginArticleVisit(id, cachedOnly);
     pendingAnchor = anchor !== id ? anchor : null;
     if (switchToReader) setTab('reader');
-    draw();
+    draw({ readerOnly: true });
     const openingAnchorGeneration = explicitAnchorGeneration;
     if (!ui.readerPanel.hidden) window.scrollTo(0, viewScrollPositions.get(`reader:${id}`) || 0);
     setFeedback('');
@@ -4756,7 +5068,7 @@
       ensurePostTab(downloadedThread, replayAnchor ? anchor || id : null, { cachedOnly });
       const renderStartedAt = performance.now();
       const readerScroll = window.scrollY;
-      draw();
+      draw({ readerOnly: true });
       if (!ui.readerPanel.hidden) window.scrollTo(0, readerScroll);
       recordClientEvent('reader_render', performance.now() - renderStartedAt, downloadedThread.comments.length + download.media.length);
       if (replayAnchor) void focusAnchor(id, anchor, null);
@@ -4769,7 +5081,7 @@
       if (transition !== operationSequence) return;
       recordClientEvent('post_fetch', performance.now() - startedAt, 0);
       pendingId = null;
-      renderList();
+      updateFeedSelection();
       if (!currentThread()) setReaderMessage('This post could not be loaded.', true);
       setFeedback(`Could not load the discussion. ${explainError(error)}`, true, () => void selectThread(id, anchor, true, cachedOnly ? 'restore' : 'normal'));
       setStatus('Discussion unavailable', 'error');
@@ -5143,10 +5455,11 @@
     operationSequence++;
     pendingId = null;
     setTab('browse');
-    renderList();
+    updateFeedSelection();
     setFeedback('');
-    const item = listingKeyboardItems().find((item) => item.closest('[data-thread-id]')?.dataset.threadId === activeId);
-    focusKeyboardItem(item || listingKeyboardItems()[0]);
+    const selected = activeId && ui.list.querySelector('[data-thread-id="' + CSS.escape(activeId) + '"]');
+    focusKeyboardItem(selected?.querySelector('.thread-open') || (selected?.matches('.cache-search-hit') ? selected : null) ||
+      ui.list.querySelector('.thread-open, .cache-search-hit'));
   }
 
   function moveKeyboardFocus(items, current, direction) {
@@ -5218,6 +5531,7 @@
   }
 
   function focusSearch() {
+    if (document.body.classList.contains('focus-reading')) setReadingFocus(false);
     for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
     ui.cacheSearch.focus();
     ui.cacheSearch.select();
@@ -5280,8 +5594,19 @@
       switchNavigationTab(target, key === 'h' || key === 'k' ? -1 : 1);
       return;
     }
+    if (key === 'Escape' && document.body.classList.contains('focus-reading')) {
+      event.preventDefault();
+      setReadingFocus(false);
+      return;
+    }
     if (key === '/') { event.preventDefault(); focusSearch(); return; }
     if (key === '?') { event.preventDefault(); closeHeaderTools(); $('#keyboard-help-dialog').showModal(); return; }
+    if (!ui.readerPanel.hidden && (key === '[' || key === ']')) {
+      event.preventDefault();
+      if (!event.repeat) stepPost(key === '[' ? -1 : 1);
+      return;
+    }
+    if (target?.closest('#reading-index') && key !== 'Escape') return;
     if (!['h', 'j', 'k', 'l', 'Escape', 'Enter'].includes(key)) return;
     if (event.repeat && (key === 'l' || key === 'Enter')) { event.preventDefault(); return; }
     const community = target?.closest('.subreddit-visit');
@@ -5424,6 +5749,7 @@
   }
 
   function configure() {
+    setupReadingControls();
     if ('IntersectionObserver' in window) {
       listingSentinelObserver = new IntersectionObserver((entries) => {
         if (entries.some((entry) => entry.isIntersecting)) void loadNextListingPage();

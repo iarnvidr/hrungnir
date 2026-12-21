@@ -317,8 +317,22 @@ async (page) => {
     await page.locator('#search-scope').selectOption('cache');
     await page.locator('#header-search-submit').click();
     await page.waitForFunction(() => document.querySelector('#thread-list .cache-search-hit'));
+    if (refreshFirst) await page.evaluate(() => {
+      const schedule = window.requestAnimationFrame;
+      window.requestAnimationFrame = callback => {
+        window.requestAnimationFrame = schedule;
+        window.__delayedCommentJump = callback;
+        return 0;
+      };
+    });
     await page.locator('#thread-list .cache-search-hit').click();
     await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened cached post') && document.querySelector('[data-testid="focused-replies-t1_parent"]'));
+    if (refreshFirst) assert(await page.evaluate(() => {
+      const button = document.querySelector('.discussion-refresh');
+      button.focus();
+      window.__delayedCommentJump(performance.now());
+      return document.activeElement === button;
+    }), 'deferred comment navigation took focus from Refresh');
     await page.evaluate(() => {
       const search = window.__ux.search;
       search.focusedCommentIds = [];
@@ -586,5 +600,14 @@ async (page) => {
   assert(cost.down === 't1_child' && cost.up === 't1_clip' && cost.skip === 't1_code' && cost.back === 't1_clip',
     'navigation missed a reply or entered a folded branch');
   assert(cost.reads <= 8, 'keyboard navigation measured unrelated comment rows');
+  await page.locator('#find-replies').click();
+  await page.locator('#reply-query').fill('grow light');
+  assert(await page.evaluate(() => document.querySelector('.reply-match')?.parentElement.dataset.commentId === 't1_child' &&
+    document.querySelector('[data-testid="collapse-t1_clip"]').getAttribute('aria-expanded') === 'true'),
+    'reply search did not reveal the collapsed branch');
+  await page.locator('#reply-query').fill('more advice');
+  await page.locator('#reply-next').click();
+  assert(await page.evaluate(() => document.querySelector('#reply-count').textContent === '2 / 100'), 'reply search did not advance');
+  await page.locator('#reply-close').click();
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }

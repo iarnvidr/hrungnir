@@ -103,11 +103,16 @@
       </aside>
 
   <main id="main-content" tabindex="-1">
-    <p class="keyboard-hint small muted"><kbd>hjkl</kbd> / arrows navigate · Shift + <kbd>hjkl</kbd> / arrows switch tabs · ⌘L / <kbd>/</kbd> search · <kbd>?</kbd> help</p>
     <section id="browse-panel" class="browse-layout" role="tabpanel" aria-labelledby="tab-browse">
       <section class="post-browser" aria-label="Subreddit posts">
         <div class="browser-heading">
-          <div><h1 id="current-subreddit" tabindex="-1">Choose a subreddit</h1><p id="thread-count" class="muted">0 posts</p></div>
+          <div class="feed-title"><h1 id="current-subreddit" tabindex="-1">Choose a subreddit</h1><p id="thread-count" class="muted">0 posts</p></div>
+          <div class="feed-destinations">
+            <button type="button" class="link-button" id="community-directory" aria-haspopup="dialog">Communities</button>
+            <button type="button" class="link-button" id="open-connections" aria-haspopup="dialog">Connections</button>
+          </div>
+        </div>
+        <div class="feed-toolbar">
           <div class="listing-controls">
             <div class="sort-controls">
             <div id="quick-sort" class="feed-switch" role="group" aria-label="Sort this subreddit">
@@ -124,17 +129,13 @@
               <span id="fetch-all-media-status" class="small muted" role="status" aria-live="polite"></span>
             </div>
           </div>
-        </div>
-        <p id="sort-contract-note" class="small muted" hidden>Top period applies only when Posts is set to Top.</p>
-        <label id="flair-filter-wrap" class="flair-filter" hidden>Post flair <select id="flair-filter" class="select-control"><option value="">All flairs</option></select></label>
-        <div class="feed-tools">
-          <button type="button" class="button secondary" id="community-directory" aria-haspopup="dialog">Communities</button>
-          <button type="button" class="button secondary" id="open-connections" aria-haspopup="dialog">Connections</button>
+          <label id="flair-filter-wrap" class="flair-filter" hidden><span class="sr-only">Post flair</span><select id="flair-filter" class="select-control"><option value="">All flairs</option></select></label>
           <div class="feed-switch" id="feed-style" role="group" aria-label="Feed layout">
-            <button type="button" value="cards">Cards</button>
+            <button type="button" value="cards">Preview</button>
             <button type="button" value="compact">Compact</button>
           </div>
         </div>
+        <p id="sort-contract-note" class="small muted" hidden>Top period applies only when Posts is set to Top.</p>
         <nav id="search-communities" class="search-communities" aria-label="Communities in search results" hidden></nav>
         <div id="thread-list" class="thread-list" aria-label="Fetched post list"></div>
         <p id="empty-state" class="muted empty">Fetch a subreddit above. Previously fetched posts remain available here.</p>
@@ -147,8 +148,38 @@
     </section>
 
     <section id="reader-panel" class="reader" role="tabpanel" aria-labelledby="tab-reader" hidden>
+      <nav class="reading-bar" aria-label="Reading controls">
+        <button type="button" id="reading-back">← Feed</button>
+        <button type="button" id="reading-index-toggle" aria-pressed="false" aria-controls="reading-index">Posts</button>
+        <span class="reading-stepper">
+          <button type="button" id="previous-post" aria-label="Previous post" title="Previous post ([)">↑</button>
+          <span id="post-position"></span>
+          <button type="button" id="next-post" aria-label="Next post" title="Next post (])">↓</button>
+        </span>
+        <button type="button" id="jump-post">Post</button>
+        <button type="button" id="jump-comments">Comments</button>
+        <button type="button" id="find-replies" aria-expanded="false" aria-controls="reply-search">Find replies</button>
+        <button type="button" id="focus-reading" aria-pressed="false" title="Hide tabs, communities and search">Focus</button>
+        <form class="discussion-find" id="reply-search" role="search" aria-label="Find replies" hidden>
+          <input type="search" id="reply-query" aria-label="Comment text or author" placeholder="Comment text or author" autocomplete="off">
+          <output id="reply-count" for="reply-query"></output>
+          <button type="button" id="reply-prev" aria-label="Previous match">↑</button>
+          <button type="submit" id="reply-next" aria-label="Next match">↓</button>
+          <button type="button" id="reply-close">Close</button>
+        </form>
+      </nav>
+      <div class="reading-layout">
+        <nav id="reading-index" aria-label="Posts in the current feed" hidden>
+          <div class="index-heading"><strong id="index-title"></strong>
+            <input id="index-filter" type="search" aria-label="Filter loaded posts" placeholder="Filter loaded posts" autocomplete="off">
+          </div>
+          <div id="index-rows"></div>
+        </nav>
+        <div class="reading-page">
       <div id="reader-state" class="reader-state" role="status" aria-live="polite">Choose a post to read.</div>
       <article id="thread-view" class="thread-view" tabindex="-1" hidden></article>
+        </div>
+      </div>
     </section>
 
     <section id="library-panel" class="library-layout" role="tabpanel" aria-labelledby="tab-library" hidden>
@@ -189,6 +220,7 @@
   <dialog id="keyboard-help-dialog" class="settings-dialog" aria-labelledby="keyboard-help-title">
     <div class="dialog-heading"><h2 id="keyboard-help-title">Keyboard shortcuts</h2><button id="keyboard-help-close" class="button" type="button">Close</button></div>
     <dl class="keyboard-shortcuts">
+      <dt>Move through the feed</dt><dd>In the reader, <kbd>[</kbd> and <kbd>]</kbd> open the previous and next posts. Use Posts to filter the loaded feed without leaving the discussion.</dd>
       <dt>Subreddits, search results and post lists</dt><dd><kbd>j</kbd>/<kbd>k</kbd> or Down/Up move without opening. <kbd>l</kbd>/Right or Enter opens the focused item. <kbd>h</kbd>/Left moves from posts to the subreddit navigator; <kbd>l</kbd>/Right enters that community’s posts.</dd>
       <dt>Tabs and search</dt><dd>Shift + <kbd>H</kbd>/<kbd>K</kbd> or Shift + Left/Up switches to the previous tab; Shift + <kbd>J</kbd>/<kbd>L</kbd> or Shift + Down/Right switches to the next. On a subreddit tab these switch communities. <kbd>⌘L</kbd> / Ctrl+L and <kbd>/</kbd> focus search. Set post and subreddit tab orientations independently in Settings. Library is in the toolbar.</dd>
       <dt>Inside a post</dt><dd><kbd>j</kbd>/<kbd>k</kbd> move between visible comments. <kbd>l</kbd> expands replies or enters a child. <kbd>h</kbd> collapses replies, moves to the parent, then returns to the post list. From the post heading, <kbd>h</kbd> returns immediately. Enter follows focused links.</dd>

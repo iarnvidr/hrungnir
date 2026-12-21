@@ -4,8 +4,10 @@ async (page) => {
   await page.evaluate(() => localStorage.clear());
   await page.reload();
   await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.screenshot({path:'artifacts/reader-ux/feed-preview.png'});
   await page.locator('#feed-style [value="compact"]').click();
   assert(await page.evaluate(() => document.documentElement.dataset.feedStyle === 'compact'), 'compact mode');
+  await page.screenshot({path:'artifacts/reader-ux/feed-compact.png'});
   await page.evaluate(() => window.__ux.emit('tab-shortcut', 'settings'));
   await page.locator('#web-destination').selectOption('browser');
   await page.locator('#youtube-destination').selectOption('muninn');
@@ -33,6 +35,17 @@ async (page) => {
     return map.querySelectorAll('path').length >= 6 && map.querySelector('.graph-peers').textContent.includes('example.org');
   }), 'missing edges to shared sites');
   await page.screenshot({path:'artifacts/reader-ux/connections-desktop.png'});
+  await page.getByRole('button', {name:'Shared sites', exact:true}).click();
+  assert(await page.evaluate(() => document.querySelector('.graph-node')?.textContent.includes('example.org') &&
+    document.querySelectorAll('.source-group').length >= 2), 'shared domain lost its communities');
+  await page.screenshot({path:'artifacts/reader-ux/shared-sites.png'});
+  await page.locator('.source-group').click();
+  assert(await page.evaluate(() => document.querySelector('.map-board.as-list') &&
+    document.querySelectorAll('.graph-node').length > 6 &&
+    document.querySelector('.graph-hub').textContent.includes('example.org')), 'community drill-down kept the six-node limit');
+  await page.getByRole('button', {name:'Back', exact:true}).click();
+  await page.getByRole('button', {name:'Back', exact:true}).click();
+  await page.evaluate(() => { window.__mapBefore = document.querySelector('.connection-graph'); });
   await page.locator('.map-tools input').fill('episode discussion');
   assert(await page.locator('.graph-node').count() === 1, 'map search missed local post');
   await page.locator('.map-tools input').fill('');
@@ -85,5 +98,52 @@ async (page) => {
   assert(await page.evaluate(() => !!document.querySelector('.map-board.as-list')), 'narrow view should use the list');
   await page.screenshot({path:'artifacts/reader-ux/connections-narrow.png'});
   await page.keyboard.press('Escape');
+  await page.setViewportSize({width: 1360, height: 900});
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    window.__firstFeedRow = document.querySelector('.thread-item');
+    window.__ux.search.comments = [{id:'t1_first', parent_id:'t3_article', body:'First local reply'}];
+  });
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_first"]'));
+  assert(await page.evaluate(() => !document.querySelector('#reading-index').hidden &&
+    document.querySelector('.index-post[aria-current]')?.dataset.post === 't3_article' &&
+    document.querySelector('.thread-item') === window.__firstFeedRow), 'opening a post lost the feed or reading index');
+  await page.screenshot({path:'artifacts/reader-ux/reading-desktop.png'});
+  await page.locator('#focus-reading').click();
+  assert(await page.evaluate(() => !document.querySelector('.rail').getClientRects().length &&
+    document.querySelector('#reading-index').hidden && document.querySelector('[data-comment-id="t1_first"]')),
+    'focus mode did not isolate the open discussion');
+  await page.screenshot({path:'artifacts/reader-ux/reading-focus.png'});
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('#reading-index').hidden &&
+    !document.querySelector('#reader-panel').hidden);
+  await page.evaluate(() => window.__ux.emit('tab-shortcut', 'settings'));
+  await page.locator('#subreddit-tabs-layout').selectOption('horizontal');
+  await page.locator('#post-tabs-layout').selectOption('vertical');
+  await page.locator('#settings-close').click();
+  await page.locator('#focus-reading').click();
+  assert(await page.evaluate(() => ['.workspace-tabs', '.rail', '.masthead'].every(s =>
+    !document.querySelector(s).getClientRects().length)), 'alternate orientation obscured focus mode');
+  await page.locator('#focus-reading').click();
+  await page.waitForFunction(() => document.querySelector('.rail').getClientRects().length &&
+    document.querySelector('.workspace-tabs').getClientRects().length);
+  const before = await page.evaluate(() => window.__ux.calls.filter(c=>c.command === 'fetch_thread').length);
+  await page.locator('#index-filter').fill('episode discussion');
+  assert(await page.locator('.index-post').count() === 1 && await page.evaluate(n =>
+    window.__ux.calls.filter(c=>c.command === 'fetch_thread').length === n, before), 'filter changed the source');
+  await page.locator('#index-filter').press('Escape');
+  assert(await page.locator('.index-post').count() === 28, 'clearing index filter lost the original feed');
+  await page.locator('#next-post').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_video'));
+  await page.evaluate(() => window.__ux.releasePost('t3_video'));
+  await page.waitForFunction(() => document.querySelector('.index-post[aria-current]')?.dataset.post === 't3_video');
+  await page.locator('#reading-back').click();
+  assert(await page.evaluate(() => !document.querySelector('#browse-panel').hidden &&
+    window.__firstFeedRow === document.querySelector('.thread-item')), 'feed rebuilt on return');
   return {passed: ['feed layout', 'community connections', 'link routing', 'article presentation and save']};
 }

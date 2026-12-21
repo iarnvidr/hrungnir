@@ -12,6 +12,8 @@ Follow the classified terminal design used by esbenthomsen.com, Muninn and Chat 
 
 ## Visual direction
 
+Keep the feed, reading index and discussion in the same navigation context. Derive index entries from the displayed feed after flair filtering. Show the index beside the discussion only when the reading column has space. Keep the document as the main scroll surface. Use one quiet rule between stories, small monospace source metadata and an unboxed text preview. In the reader, separate post actions from the discussion and keep post navigation available without covering the anchor. Reply search is local and can reveal a folded branch. The Shared sites view groups by host, with explicit counts for each community.
+
 Hrungnir uses a compact, content-first reader layout. Theme, accent and media presentation belong in a Settings pane; the main toolbar is for browsing, Settings and Diagnostics. The supplied Hrungnir mark is displayed beside the name. The image is decorative because the adjacent wordmark names the app. Persistent implementation banners and redundant reader toolbars are removed to leave more space for posts and comments.
 
 The three appearance modes follow Muninn's theme model:
