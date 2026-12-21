@@ -32,6 +32,7 @@ async (page) => {
     window.__mapBefore = map;
     return map.querySelectorAll('path').length >= 6 && map.querySelector('.graph-peers').textContent.includes('example.org');
   }), 'missing edges to shared sites');
+  await page.screenshot({path:'artifacts/reader-ux/connections-desktop.png'});
   await page.locator('.map-tools input').fill('episode discussion');
   assert(await page.locator('.graph-node').count() === 1, 'map search missed local post');
   await page.locator('.map-tools input').fill('');
@@ -82,6 +83,7 @@ async (page) => {
     return dialog.open && dialog.scrollWidth <= dialog.clientWidth;
   }), 'narrow graph overflow');
   assert(await page.evaluate(() => !!document.querySelector('.map-board.as-list')), 'narrow view should use the list');
+  await page.screenshot({path:'artifacts/reader-ux/connections-narrow.png'});
   await page.keyboard.press('Escape');
   return {passed: ['feed layout', 'community connections', 'link routing', 'article presentation and save']};
 }
