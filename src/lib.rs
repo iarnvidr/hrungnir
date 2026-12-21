@@ -191,7 +191,7 @@ fn read_post_cache_hours(db: &Connection) -> Result<u32> {
         .transpose()?
         .unwrap_or(48);
     if !(1..=8760).contains(&hours) {
-        return Err("Post cache duration must be 1..=8760 hours".into());
+        return Err("Linked content lifetime must be 1..=8760 hours".into());
     }
     Ok(hours)
 }
@@ -309,7 +309,7 @@ impl Cache {
 
     pub fn set_post_cache_hours(&self, hours: u32) -> Result<()> {
         if !(1..=8760).contains(&hours) {
-            return Err("Post cache duration must be 1..=8760 hours".into());
+            return Err("Linked content lifetime must be 1..=8760 hours".into());
         }
         self.0.execute(
             "INSERT INTO app_settings(key,value) VALUES ('post_cache_hours',?1)

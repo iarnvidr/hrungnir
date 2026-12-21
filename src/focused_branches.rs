@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_checks_source_permalink_and_expiry_with_witness_intact() {
+    fn preflight_checks_source_and_permalink_without_expiring_old_discussions() {
         let db_path = witness_db_path();
         let store = DesktopStore::new(db_path.clone());
         let cache = Cache::open(&db_path).unwrap();
