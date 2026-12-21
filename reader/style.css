@@ -912,7 +912,8 @@ body {
 .comment-list .comment.anchor-target { outline: none; }
 .comment-list .comment.anchor-target > .comment-card { border-left: 2px solid var(--accent); background: var(--panel); }
 .comment-list .comment:focus-visible > .comment-card { outline: 2px solid var(--focus); outline-offset: 1px; }
-.comment-video { color: var(--link); }
+.comment-video { display: flex; flex-wrap: wrap; align-items: center; gap: .65em; margin: .45em 0; min-height: 2em; }
+.comment-player { display: block; width: min(100%, 38rem); max-height: 56vh; background: #000; object-fit: contain; }
 .comment-tools, .comment-sort-label { display: flex; align-items: center; flex-wrap: wrap; gap: .55em; }
 .comment-tools { margin-top: .6em; }
 .comment-sort-label { font-weight: 600; }

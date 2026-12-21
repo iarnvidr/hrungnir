@@ -22,7 +22,7 @@ const HELP: &str = "Hrungnir --cli [--data-dir DIR] COMMAND\n\
   search-reddit QUERY [--subreddit NAME] [--sort relevance|new|top|comments] [--period PERIOD]\n\
   search-web QUERY [--subreddit NAME]  (send to DuckDuckGo for Reddit discussions)\n\
   fetch-post REDDIT_POST_URL  (open the post and cache available comments)\n\
-  media status [POST_ID] | media fetch POST_ID  (download cached post media)\n\
+  media status [POST_ID] | media fetch POST_ID [COMMENT_ID]  (download post or comment media)\n\
   diagnostics export FILE.zip\n\
 Live Reddit commands use the native Tauri/WKWebView worker; `search QUERY` stays local.\n\
 Saved library items default to keep forever. Use media fetch for ordinary post media caching.\n";
@@ -84,13 +84,21 @@ pub fn run(mut args: Vec<String>, tools: PathBuf) -> Result<()> {
             [_, action, id] if action == "status" && valid_media_id(id) => {
                 print_json(media_inventory(&root.join("media"), Some(id))?)
             }
-            [_, action, id] if action == "fetch" && valid_media_id(id) => {
+            [_, action, id] | [_, action, id, _] if action == "fetch" && valid_media_id(id) => {
                 let db = root.join("cache.sqlite");
                 if !db.is_file() {
                     return Err("Post is not cached".into());
                 }
                 let post = Cache::open(db)?.read(id)?.ok_or("Post is not cached")?;
-                if post.id != *id || crate::media::sources(&post).is_empty() {
+                if post.id != *id {
+                    return Err("Mismatched cached post".into());
+                }
+                let post = if let Some(comment) = args.get(3) {
+                    crate::media::comment_video(post, comment)?
+                } else {
+                    post
+                };
+                if crate::media::sources(&post).is_empty() {
                     return Err("No supported post media".into());
                 }
                 let assets = tokio::runtime::Runtime::new()?

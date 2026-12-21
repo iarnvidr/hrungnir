@@ -491,6 +491,7 @@ fn schema_one_export_omits_source_parent_id_only_from_archive() {
         source_parent_id: Some("t1_uncached".into()),
         score: None,
         created: None,
+        video_url: None,
         body: "A reply whose source parent is not cached.".into(),
         author: Some("example".into()),
         author_flair: Some("Example flair".into()),

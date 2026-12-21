@@ -73,6 +73,8 @@ struct SchemaOneComment {
     score: Option<i32>,
     #[serde(skip)]
     created: Option<String>,
+    #[serde(skip)]
+    video_url: Option<String>,
     body: String,
     #[serde(default)]
     author: Option<String>,
@@ -422,6 +424,7 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
             comment.source_parent_id = None;
             comment.score = None;
             comment.created = None;
+            comment.video_url = None;
         }
     }
     let manifest = serde_json::to_vec(&m)?;

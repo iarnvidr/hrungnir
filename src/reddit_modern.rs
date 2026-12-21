@@ -627,7 +627,7 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
         }
         // Replies are nested inside their parent: only the comment's own body
         // belongs to it.
-        let body = comment
+        let (body, video_url) = comment
             .select(&selector("[slot=\"comment\"]"))
             .find(|body| {
                 nearest(*body, "shreddit-comment")
@@ -655,6 +655,7 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
                 .unwrap_or(if detail_page { &post_id } else { "" })
                 .to_owned(),
             source_parent_id: None,
+            video_url,
             score: comment.value().attr("score").and_then(|n| n.parse().ok()),
             created: comment.value().attr("created").or_else(|| {
                 comment.select(&selector("faceplate-timeago[ts], time[datetime]"))

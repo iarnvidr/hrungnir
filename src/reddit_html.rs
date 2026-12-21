@@ -25,8 +25,8 @@ pub(crate) fn text(node: ElementRef<'_>, limit: usize) -> String {
 
 // A comment slot can contain a whole player, including its styles and error UI.
 // Retain media-only parents so their replies still have a place in the tree.
-pub(crate) fn comment_text(node: ElementRef<'_>) -> String {
-    fn walk(node: ElementRef<'_>, out: &mut String, depth: usize) {
+pub(crate) fn comment_text(node: ElementRef<'_>) -> (String, Option<String>) {
+    fn walk(node: ElementRef<'_>, out: &mut String, video: &mut Option<String>, depth: usize) {
         if depth > 64 {
             return;
         }
@@ -38,20 +38,14 @@ pub(crate) fn comment_text(node: ElementRef<'_>) -> String {
                 match el.value().name() {
                     "script" | "style" | "template" | "noscript" | "shreddit-comment" => {}
                     "shreddit-player" | "shreddit-video" | "video" | "reddit-video" => {
-                        // Keep a public Reddit video link when the HTML contains one.
-                        // A bare player with no source still has replies and a permalink.
-                        let source = el.attr("src").or_else(|| el.select(&selector("source[src]"))
-                            .next().and_then(|source| source.attr("src")));
-                        let clip = source.and_then(|s| s.strip_prefix("https://v.redd.it/"))
-                            .and_then(|s| s.split(['/', '?', '#']).next())
-                            .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-                        if let Some(id) = clip {
-                            out.push_str(&format!(" https://v.redd.it/{id} "));
-                        } else {
-                            out.push_str(" [Video unavailable offline] ");
+                        if video.is_none() {
+                            *video = el.attr("src").into_iter()
+                                .chain(el.select(&selector("source[src]")).filter_map(|s| s.attr("src")))
+                                .find_map(crate::media::comment_video_source);
                         }
+                        out.push_str(" [Video unavailable offline] ");
                     }
-                    _ => walk(el, out, depth + 1),
+                    _ => walk(el, out, video, depth + 1),
                 }
             } else if let scraper::Node::Text(value) = child.value() {
                 out.push(' ');
@@ -60,19 +54,23 @@ pub(crate) fn comment_text(node: ElementRef<'_>) -> String {
         }
     }
     let mut raw = String::new();
-    walk(node, &mut raw, 0);
-    raw.split_whitespace()
+    let mut video = None;
+    walk(node, &mut raw, &mut video, 0);
+    let text = raw.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .take(3000)
-        .collect()
+        .collect();
+    (text, video)
 }
 
 #[test]
 fn comment_player_chrome_is_not_authored_text() {
     let player = Html::parse_fragment(r#"<div>Replay <video><source src="https://v.redd.it/abc123/DASH_720.mp4"></video></div>"#);
-    assert_eq!(comment_text(player.select(&selector("div")).next().unwrap()), "Replay https://v.redd.it/abc123");
+    let (caption, source) = comment_text(player.select(&selector("div")).next().unwrap());
+    assert_eq!(caption, "Replay [Video unavailable offline]");
+    assert_eq!(source.as_deref(), Some("https://v.redd.it/abc123/DASH_720.mp4"));
     let html = Html::parse_fragment(
         r#"<div><code>.demo { color: red; }</code><style>hidden</style>
         <shreddit-player><style>.buffering-track-fill{}</style>
@@ -82,10 +80,10 @@ fn comment_player_chrome_is_not_authored_text() {
     let div = selector("div");
     let mut comments = html.select(&div);
     assert_eq!(
-        comment_text(comments.next().unwrap()),
+        comment_text(comments.next().unwrap()).0,
         ".demo { color: red; } [Video unavailable offline] Caption"
     );
-    assert_eq!(comment_text(comments.next().unwrap()), "[Video unavailable offline]");
+    assert_eq!(comment_text(comments.next().unwrap()).0, "[Video unavailable offline]");
 }
 
 fn classic_comment_count(link: ElementRef<'_>) -> Option<u64> {
@@ -840,7 +838,7 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
                 else {
                     continue;
                 };
-                let body = comment
+                let (body, video_url) = comment
                     .select(&selector(".usertext-body .md"))
                     .find(|body| {
                         body.ancestors()
@@ -877,6 +875,7 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
                         id: comment_id.into(),
                         parent_id,
                         source_parent_id: None,
+                        video_url,
                         score: comment.attr("data-score").and_then(|n| n.parse().ok()),
                         created: comment.select(&selector("time[datetime]")).find(|time| {
                             time.ancestors().filter_map(ElementRef::wrap)

@@ -2626,6 +2626,74 @@
     return (text || '').replace(/\.buffering-track-fill\s*\{\s*stroke-dasharray:\s*100;\s*stroke-dashoffset:\s*50;\s*\}\s*Sorry, something went wrong when loading this video\.\s*View in app/g, '[Video unavailable offline]');
   }
 
+  function renderCommentVideo(thread, comment) {
+    const panel = element('div', 'comment-video');
+    const status = element('span', 'small muted', 'Loading video…');
+    status.setAttribute('role', 'status');
+    const retry = element('button', 'button secondary', 'Load video');
+    retry.type = 'button';
+    retry.hidden = true;
+    const source = element('a', 'small', 'Original comment');
+    source.href = `https://www.reddit.com/comments/${thread.id.slice(3)}/_/${comment.id.slice(3)}/`;
+    source.addEventListener('click', event => { event.preventDefault(); void openWebLink(source.href, event.shiftKey); });
+    source.hidden = true;
+    panel.append(status, retry, source);
+    const mediaId = `t3_comment_${thread.id.slice(3)}_${comment.id.slice(3)}`;
+    let busy = false;
+    async function load(cachedOnly) {
+      if (busy || !panel.isConnected || activeId !== thread.id) return;
+      busy = true;
+      status.textContent = cachedOnly ? 'Checking offline video…' : 'Loading video…';
+      retry.hidden = source.hidden = true;
+      try {
+        const asset = await invoke('fetch_comment_video', {
+          post_id: thread.id, comment_id: comment.id, cached_only: cachedOnly,
+        });
+        if (!panel.isConnected || activeId !== thread.id) return;
+        if (!asset && cachedOnly) {
+          status.textContent = 'Video isn’t cached yet.';
+          retry.hidden = false;
+          return;
+        }
+        const url = localAssetUrl(asset?.url);
+        if (!url || asset.kind !== 'video') throw new Error('No local video');
+        const video = element('video', 'comment-player');
+        video.controls = true;
+        video.playsInline = true;
+        video.preload = 'metadata';
+        video.setAttribute('aria-label', 'Video from ' + (comment.author || 'comment'));
+        const poster = localAssetUrl(asset.poster);
+        if (poster) video.poster = poster;
+        installMediaWatchTracking(video, mediaId, asset.name);
+        video.addEventListener('error', () => {
+          if (!panel.contains(video)) return;
+          releaseMediaWatchesWithin(panel);
+          status.textContent = 'The saved video could not play.';
+          source.hidden = false;
+          panel.replaceChildren(status, source);
+        }, { once: true });
+        panel.replaceChildren(video);
+        video.src = url;
+      } catch (_) {
+        status.textContent = 'Video could not be downloaded.';
+        retry.textContent = 'Retry video';
+        retry.hidden = source.hidden = false;
+      } finally {
+        busy = false;
+      }
+    }
+    retry.addEventListener('click', () => void load(false));
+    // Don't fetch offscreen clips or folded replies. Cached Library views
+    // require explicit user input before acquiring anything from Reddit.
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      void load(hasCachedPostTab(thread.id));
+    }, { rootMargin: '120px 0px' });
+    observer.observe(panel);
+    return panel;
+  }
+
   function fillCommentParentPeek(peek, thread, parentId) {
     const parent = findComment(thread, parentId);
     peek.replaceChildren();
@@ -2652,17 +2720,19 @@
     const content = element('div', 'comment-content');
     const body = element('p', 'comment-body');
     const text = readableComment(comment.body);
-    if (text.includes('[Video unavailable offline]') && /^t3_[a-z0-9]+$/i.test(thread.id) && /^t1_[a-z0-9]+$/i.test(comment.id)) {
-      const link = element('a', 'comment-video', 'Open video comment on Reddit');
-      link.href = `https://www.reddit.com/comments/${thread.id.slice(3)}/_/${comment.id.slice(3)}/`;
-      link.addEventListener('click', event => { event.preventDefault(); void openWebLink(link.href, event.shiftKey); });
-      const caption = text.replaceAll('[Video unavailable offline]', '').trim();
-      if (caption) appendLinkedText(body, caption + ' ');
-      body.append(link);
+    const brokenLink = /https:\/\/v\.redd\.it\/link(?=\s|$)/;
+    const hasVideo = comment.video_url || text.includes('[Video unavailable offline]') || brokenLink.test(text);
+    if (invoke && hasVideo && /^t3_[a-z0-9]+$/i.test(thread.id) && /^t1_[a-z0-9]+$/i.test(comment.id)) {
+      const caption = text.replaceAll('[Video unavailable offline]', '').replace(brokenLink, '').trim();
+      if (caption) {
+        appendLinkedText(body, caption);
+        content.append(body);
+      }
+      content.append(renderCommentVideo(thread, comment));
     } else {
       appendLinkedText(body, text);
+      content.append(body);
     }
-    content.append(body);
     const actions = element('div', 'comment-actions');
     const children = flat ? [] : (byParent.get(comment.id) || []);
     const collapse = element('button', '', children.length ? `− hide ${children.length} ${children.length === 1 ? 'reply' : 'replies'}` : 'no replies');
@@ -3959,7 +4029,9 @@
       const focusedComment = document.activeElement.closest?.('.comment')?.dataset.commentId || null;
       const focusRefresh = document.activeElement.classList?.contains('discussion-refresh');
       const scrollPosition = window.scrollY;
-      currentSection.replaceWith(replaceDiscussion(thread, currentSection, true));
+      const replacement = replaceDiscussion(thread, currentSection, true);
+      releaseMediaWatchesWithin(currentSection);
+      currentSection.replaceWith(replacement);
       reconcileArticleSlot(thread);
       // Adopt new media hints/assets without interrupting an already mounted player.
       const mediaContent = ui.view.querySelector('.reader-media-slot')?.firstElementChild;

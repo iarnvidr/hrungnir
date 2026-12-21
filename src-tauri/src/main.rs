@@ -1221,6 +1221,56 @@ async fn fetch_thread(
     result
 }
 
+// Only the two IDs cross the webview boundary. Both the provider and cache
+// identity come from the stored comment, independently of the post gallery.
+#[tauri::command(rename_all = "snake_case")]
+async fn fetch_comment_video(
+    browser: State<'_, Arc<browser::Browser>>,
+    media: State<'_, MediaStore>,
+    post_id: String,
+    comment_id: String,
+    cached_only: bool,
+) -> Result<Option<reddit_offline::media::MediaAsset>, String> {
+    let read = || browser.store.read(&post_id).map_err(|e| e.to_string())?
+        .filter(|t| t.id == post_id && matches!(t.source.as_deref(), Some("browser" | "proxy")))
+        .ok_or_else(|| "Discussion is no longer cached".to_string());
+    let missing = |post: &reddit_offline::Thread| post.comments.iter().any(|c| {
+        c.id == comment_id && c.video_url.is_none() &&
+            (c.body.contains("[Video unavailable offline]") ||
+             c.body.contains("https://v.redd.it/link") ||
+             (c.body.contains(".buffering-track-fill") && c.body.contains("loading this video")))
+    });
+    let mut post = read()?;
+    if missing(&post) {
+        if cached_only {
+            return Ok(None);
+        }
+        // Repair old captures through the original bounded discussion capture.
+        // Recheck after queueing so concurrent visible clips share the refresh.
+        let _guard = browser.gate.lock().await;
+        post = read()?;
+        if missing(&post) {
+            let link = post.permalink.as_deref().and_then(reddit_offline::app_links::parse)
+                .filter(|target| target.id.as_deref() == Some(post_id.as_str()))
+                .ok_or("Original discussion is unavailable")?;
+            browser.acquire(link.url, true).await?;
+            post = read()?;
+        }
+    }
+    let clip = reddit_offline::media::comment_video(post, &comment_id)?;
+    let mut assets = match completed_assets(&media.root, &clip) {
+        Some(assets) => assets,
+        None if cached_only => return Ok(None),
+        None => {
+            let _guard = media.gate.lock().await;
+            reddit_offline::media::download(media.root.clone(), media.tools.clone(), &clip).await?
+        }
+    };
+    rewrite_media_assets(&mut assets, &media.server.base, &clip.id);
+    assets.into_iter().find(|a| a.kind == "video").map(Some)
+        .ok_or_else(|| "Reddit did not provide a playable video".into())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn fetch_comment_page(
     browser: State<'_, Arc<browser::Browser>>,
@@ -1797,6 +1847,7 @@ fn main() {
             web_links::fetch_link_article,
             web_links::fetch_link_previews,
             fetch_thread,
+            fetch_comment_video,
             fetch_comment_page,
             video_stream_candidate,
             app_diagnostics,

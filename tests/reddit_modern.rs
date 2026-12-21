@@ -584,6 +584,27 @@ fn comment(id: &str, parent: Option<&str>, author: &str, depth: u8, body: &str, 
 }
 
 #[test]
+fn comment_player_is_owned_by_its_comment_and_preserves_the_post() {
+    let player = r#"<shreddit-player src="https://v.redd.it/link/a1/asset/xyz/HLSPlaylist.m3u8?f=sd&amp;v=1">
+        <style>.buffering-track-fill {}</style>Sorry, something went wrong when loading this video.
+        </shreddit-player>"#;
+    let reply = comment("c2", Some("t1_c1"), "bob", 1, player, "");
+    let top = comment("c1", None, "alice", 0, "Original comment", &reply);
+    let html = format!(r#"<html><body>{}<shreddit-comment-tree id="comment-tree" post-id="t3_a1">{top}</shreddit-comment-tree></body></html>"#,
+        post("a1", "soccer", "text", "", ""));
+    let mut page = reddit_html::parse(response("/r/soccer/comments/a1/story_a1/", &html)).unwrap();
+    let thread = page.threads.remove(0);
+    assert!(thread.comments[0].video_url.is_none());
+    assert_eq!(thread.comments[1].parent_id, "t1_c1");
+    assert!(!thread.comments[1].body.contains("buffering-track-fill"));
+    let expected = "https://v.redd.it/link/a1/asset/xyz/HLSPlaylist.m3u8?f=sd&v=1";
+    assert_eq!(thread.comments[1].video_url.as_deref(), Some(expected));
+    let video = reddit_offline::media::comment_video(thread, "t1_c2").unwrap();
+    assert_eq!(video.id, "t3_comment_a1_c2");
+    assert_eq!(reddit_offline::media::sources(&video), [expected]);
+}
+
+#[test]
 fn post_page_reads_nested_comments_and_ignores_related_posts() {
     let nested = comment("c2", Some("t1_c1"), "bob", 1, "Reply text", "");
     let top = comment("c1", None, "alice", 0, "Top   comment", &nested)
