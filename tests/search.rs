@@ -279,7 +279,7 @@ fn punctuation_and_operator_syntax_are_safe_literal_words() {
 }
 
 #[test]
-fn configured_ttl_excludes_browser_proxy_but_preserves_synthetic_imports() {
+fn linked_ttl_preserves_browser_proxy_and_synthetic_imports() {
     let s = Store::new();
     let mut browser = thread("t3_browser", "Telescope browser", "");
     browser.source = Some("browser".into());
@@ -295,25 +295,27 @@ fn configured_ttl_excludes_browser_proxy_but_preserves_synthetic_imports() {
     assert_eq!(s.desktop().search("telescope", None, 10).unwrap().len(), 3);
     s.desktop().set_post_cache_hours(1).unwrap();
     let hits = s.desktop().search("telescope", None, 10).unwrap();
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].id, "t3_fixture");
-    assert!(s.desktop().read("t3_browser").unwrap().is_none());
-    assert_eq!(s.desktop().snapshot().unwrap().threads.len(), 1);
+    assert_eq!(hits.len(), 3);
+    for id in ["t3_fixture", "t3_browser", "t3_proxy"] {
+        assert!(hits.iter().any(|hit| hit.id == id));
+        assert!(s.desktop().read(id).unwrap().is_some());
+    }
+    assert_eq!(s.desktop().snapshot().unwrap().threads.len(), 3);
     let db = rusqlite::Connection::open(&s.0).unwrap();
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM cached_search", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
-        1
+        3
     );
 }
 
 #[test]
-fn read_and_snapshot_independently_prune_after_reducing_retention() {
+fn read_and_snapshot_prune_temporary_links_after_reducing_retention() {
     for snapshot in [false, true] {
         let s = Store::new();
         let mut t = thread("t3_old", "Old", "");
-        t.source = Some("browser".into());
+        t.source = Some("linked".into());
         t.captured_at = now() - 7200;
         s.cache().import(&t, 1_000_000).unwrap();
         s.desktop().set_post_cache_hours(1).unwrap();

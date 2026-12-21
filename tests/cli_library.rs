@@ -70,7 +70,7 @@ fn offline_saves_are_separate_from_the_evicted_discussion() {
     assert_ne!(image, article);
     assert!(!cache.is_protected(&t.id).unwrap());
     assert_eq!(cache.saved_items().unwrap().len(), 2);
-    let mut next = t.clone();
+    let mut next = cache.read(&t.id).unwrap().unwrap();
     next.id = "t3_next".into();
     next.comments[0].parent_id = next.id.clone();
     cache.import(&next, serde_json::to_vec(&next).unwrap().len() as u64).unwrap();

@@ -49,6 +49,12 @@
   const nativeInvoke = tauri && tauri.core && typeof tauri.core.invoke === 'function'
     ? tauri.core.invoke.bind(tauri.core)
     : null;
+  let tabSync = Promise.resolve();
+  const discussionWriters = new Set([
+    'fetch_listing_page', 'open_link_post', 'fetch_comment_page', 'fetch_thread',
+    'fetch_subreddit', 'search_feed', 'search_reddit', 'fetch_search_page',
+    'import_json', 'import_fixture', 'save_library_post'
+  ]);
   const positionReads = new WeakMap();
   let positionReadSequence = 0;
   let acceptedPositionRead = 0;
@@ -56,6 +62,9 @@
     const read = ++positionReadSequence;
     const save = positionSaveSequence;
     const startedDuringSave = pendingPositionSaves > 0;
+    // Opening a background tab can start a capture in the same event.
+    // Publish tab protection before the capture can evict anything.
+    if (discussionWriters.has(command)) await tabSync;
     const result = await nativeInvoke(command, args);
     const incoming = result?.snapshot ?? result;
     if (incoming && Array.isArray(incoming.threads) && Object.hasOwn(incoming, 'position')) {
@@ -2641,7 +2650,6 @@
 
   // The persisted tab list, including inactive tabs, is shared with CLI writers.
   let sentTabs = null;
-  let tabSync = Promise.resolve();
   function syncOpenPosts() {
     if (!nativeInvoke) return;
     const ids = preferences.postTabs.map(tab => tab.id);
@@ -3019,7 +3027,7 @@
     renderPostTabs();
     refreshDiagnostics(snapshot);
     if (activeId && unavailableThreadIds.has(activeId)) {
-      setReaderMessage('This post expired from the local cache. Fetch its subreddit again to read it.');
+      setReaderMessage('This post is no longer cached. Fetch its subreddit again to read it.');
       return;
     }
     const selected = currentThread();
@@ -4170,7 +4178,7 @@
         savePreferences();
         renderPostTabs();
       }
-      setReaderMessage('This post expired from the local cache. Fetch its subreddit again to read it.');
+      setReaderMessage('This post is no longer cached. Fetch its subreddit again to read it.');
       if (switchToReader) setTab('reader');
       return;
     }

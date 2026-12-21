@@ -370,7 +370,7 @@ fn desktop_comment_page_commits_and_indexes_only_the_requested_branch() {
 }
 
 #[test]
-fn comment_page_refresh_survives_expiry_at_original_capture_deadline() {
+fn both_discussions_survive_the_link_deadline_after_one_refreshes() {
     let mut cache = Cache::open(":memory:").unwrap();
     cache.set_post_cache_hours(1).unwrap();
     let thread = comment_page_thread();
@@ -393,10 +393,10 @@ fn comment_page_refresh_survives_expiry_at_original_capture_deadline() {
     assert_eq!(added, 1);
     assert_eq!(merged.captured_at, merge_at);
 
-    // Both rows were originally due to expire. Only the refreshed row survives.
+    // Neither the refreshed discussion nor the untouched peer has an age limit.
     let expiry_at = COMMENT_CAPTURED_AT + 3601;
-    assert_eq!(cache.expire_post_cache(expiry_at).unwrap(), 1);
-    assert!(cache.read(&peer.id).unwrap().is_none());
+    assert_eq!(cache.expire_post_cache(expiry_at).unwrap(), 0);
+    assert_eq!(cache.read(&peer.id).unwrap().unwrap(), peer);
     assert_eq!(cache.read(&thread.id).unwrap().unwrap(), merged);
 
     let (replayed_thread, replayed) = cache

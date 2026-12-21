@@ -409,7 +409,7 @@ fn root_media_policy(
             .map_err(|e| e.to_string())?
             .unwrap_or(default);
         if !(1..=8760).contains(&hours) {
-            return Err("Invalid post cache duration".into());
+            return Err("Invalid linked content lifetime".into());
         }
         return Ok(Some(hours));
     }

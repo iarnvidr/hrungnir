@@ -215,7 +215,8 @@ fn saved_items_require_content_preserve_timestamp_and_remove_only_protection() {
     assert_eq!(s.cache().saved_items().unwrap(), [second]);
     assert!(cache.is_protected("t3_one").unwrap());
     assert_eq!(cache.media_policy("t3_one").unwrap(), None);
-    assert!(cache.save_item("t3_one", "audio", "Library", true).is_err());
+    assert!(cache.save_item("t3_one", "audio", "Library", true).is_ok());
+    assert!(cache.save_item("t3_one", "archive", "Library", true).is_err());
     assert!(cache.save_item("t3_one", "post", "\n", true).is_err());
     assert_eq!(cache.prune(i64::MAX).unwrap(), 0);
     cache

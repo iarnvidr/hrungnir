@@ -793,7 +793,7 @@ fn library_import_distinguishes_committed_restore_from_view_failure() {
     let result = restore_library_bundle(&target, &bundle, base).unwrap();
     assert_eq!(
         serde_json::to_value(result).unwrap(),
-        serde_json::json!({"committed_refresh_error": "Post cache duration must be 1..=8760 hours"}),
+            serde_json::json!({"committed_refresh_error": "Linked content lifetime must be 1..=8760 hours"}),
     );
     assert_eq!(cache.read(&thread.id).unwrap().as_ref(), Some(&thread));
     assert!(cache.saved_items().unwrap()[0].keep_forever);
