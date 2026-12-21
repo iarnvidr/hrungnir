@@ -921,6 +921,12 @@
     renderSubreddits();
     renderLibrary();
     renderGroupEditor();
+    const savedIds = new Set(libraryState.items.filter(item => item.kind === 'post').map(item => item.id));
+    for (const card of ui.list.querySelectorAll('.thread-item')) {
+      const saved = card.querySelector('.feed-saved');
+      if (!savedIds.has(card.dataset.threadId)) saved?.remove();
+      else if (!saved) card.querySelector('.thread-meta')?.append(element('span', 'feed-saved', 'Saved'));
+    }
     if (ui.librarySearch.value.trim()) scheduleLibrarySearch(0);
   }
 
@@ -2031,7 +2037,7 @@
   function saveCopyButton(id, content, label) {
     const button = element('button', 'button secondary save-cached-' + content, label);
     button.type = 'button';
-    button.title = 'Keep a separate offline copy in the Library, even after the post leaves the cache.';
+    button.title = 'Keep a separate offline copy in ' + defaultCollection(content) + ' after the post leaves the cache.';
     button.addEventListener('click', async () => {
       button.disabled = true;
       button.textContent = 'Saving…';
@@ -3942,6 +3948,7 @@
         if (!activeRedditSearchOperation) {
           ui.postSort.disabled = !invoke || Boolean(redditSearch?.cached);
           ui.topPeriod.disabled = !invoke || Boolean(redditSearch?.cached);
+          renderSortControls();
           ui.list.inert = false;
           ui.list.removeAttribute('aria-busy');
           updateFetchAllMediaControl();
@@ -4124,7 +4131,15 @@
             ui.feedback.append(web);
           }
         }
-        if (restartVisit === undefined) setStatus('Reddit search failed', 'error');
+        if (restartVisit === undefined) {
+          setStatus('Reddit search failed', 'error');
+          // A tall sticky search bar can otherwise cover the recovery buttons.
+          // Only a user-submitted search moves the viewport, never page loading.
+          const header = document.querySelector('.masthead').getBoundingClientRect();
+          if (!ui.feedback.hidden && ui.feedback.getBoundingClientRect().top < header.bottom) {
+            ui.feedback.scrollIntoView({ block: 'start' });
+          }
+        }
       }
     } finally {
       stopOperationProgress(transition);
@@ -4133,6 +4148,7 @@
         ui.cacheSearchSubmit.disabled = false;
         ui.postSort.disabled = Boolean(redditSearch?.cached);
         ui.topPeriod.disabled = Boolean(redditSearch?.cached);
+        renderSortControls();
         ui.list.inert = false;
         ui.list.removeAttribute('aria-busy');
         updateListingPagination();

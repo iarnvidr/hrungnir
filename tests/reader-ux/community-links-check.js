@@ -50,5 +50,18 @@ async (page) => {
     c.args.collection === 'Long reads')), 'custom article collection');
   assert(await page.evaluate(() => window.__ux.calls.filter(c => c.command === 'fetch_link_article')
     .every(c => c.args.cached_only)), 'unexpected network article request');
+  await page.locator('#tab-browse').click();
+  await page.locator('#quick-sort [value="new"]').click();
+  await page.waitForFunction(() => window.__ux.calls.some(c => c.command === 'fetch_subreddit' && c.args.sort === 'new') &&
+    document.querySelector('#quick-sort [value="new"]').getAttribute('aria-pressed') === 'true');
+  assert(await page.evaluate(() => !document.querySelector('#quick-sort [value="top"]').disabled),
+    'refresh left sort controls disabled');
+  await page.setViewportSize({width: 500, height: 800});
+  await page.locator('#open-connections').click();
+  assert(await page.evaluate(() => {
+    const dialog = document.querySelector('#explore');
+    return dialog.open && dialog.scrollWidth <= dialog.clientWidth;
+  }), 'narrow graph overflow');
+  await page.keyboard.press('Escape');
   return {passed: ['feed layout', 'community connections', 'link routing', 'article presentation and save']};
 }

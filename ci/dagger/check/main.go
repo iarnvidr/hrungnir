@@ -54,6 +54,7 @@ func (m *HrungnirCi) TauriTests(ctx context.Context, source *dagger.Directory) (
 
 	var out strings.Builder
 	for _, testName := range []string{
+		"web_links::tests::external_links_preserve_the_target_and_only_route_youtube_to_muninn",
 		"web_links::tests::local_article_uses_valid_disk_text_without_waiting_or_writing",
 		"library_import_distinguishes_committed_restore_from_view_failure",
 	} {

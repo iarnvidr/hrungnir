@@ -59,6 +59,22 @@ library items you want protected. See [Library](docs/LIBRARY.md) for details.
 
 Data is stored in `~/Library/Application Support/io.github.iarnvidr.hrungnir/`.
 
+## Browsing and reading
+
+- **Communities** filters favorites, recent visits and subreddits with local posts.
+  Select a name to browse live or its local count to inspect cached posts.
+- **Connections** links a community, post, source website and saved collection.
+  Focus or hover over a node to preview it. Select a node to explore its neighbors.
+  **Read cached post** opens the local discussion without fetching it again.
+- **Cards** shows excerpts and larger thumbnails. **Compact** fits more titles on screen.
+  Both layouts use the same sorting, paging and keyboard controls.
+- Under **More → Settings → Links and articles**, choose Hrungnir, your default
+  browser or a prompt for web links. YouTube can also open in Muninn if installed.
+  Use **Open with…** or Shift-click an external link for a one-time choice.
+- Choose full text, a preview, or fetching on request. **Reading view** opens
+  the article on its own. Save article text and media separately to your chosen
+  collections. Cached visits only check local storage until you select **Fetch article**.
+
 ## Local development
 
 Install Rust 1.90+, the Tauri CLI (`cargo install tauri-cli --version 2.12.4 --locked`), Xcode Command
