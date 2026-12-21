@@ -259,8 +259,8 @@ fn discovery_eviction_suppresses_paging_only_when_a_primary_row_is_missing() {
     let cursor = pages.lookup(&primary_scope, &state.cursor.unwrap(), now).unwrap();
     assert_eq!(cursor.seen, BTreeSet::from([seen_id("t3_first"), seen_id("t3_second")]));
 
-    // The primary rows have the same timestamp; the eviction tie-breaker
-    // removes the lower ID. Size the budget for the survivor and discovery.
+    // The first primary row was inserted first. Size the budget for
+    // the survivor and discovery.
     let mut cache = Cache::open(store.path()).unwrap();
     let survivor = cache.read("t3_second").unwrap().unwrap();
     let mut extra = discovery.threads.into_iter().next().unwrap();

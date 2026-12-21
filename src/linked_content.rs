@@ -354,17 +354,10 @@ pub fn cached_assets(root: &Path, thread: &Thread) -> Option<Vec<MediaAsset>> {
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return None;
             }
-            let kind = if matches!(
-                Path::new(name).extension()?.to_str()?,
-                "mp4" | "webm" | "mov" | "mkv"
-            ) {
-                "video"
-            } else {
-                "image"
-            };
+            let kind = crate::media::asset(&dir.join(name)).kind;
             Some(MediaAsset {
                 url: String::new(),
-                kind: kind.into(),
+                kind: kind.clone(),
                 name: name.into(),
                 poster: if manifest.get("files")?.as_array()?.contains(&serde_json::Value::String(format!("{name}.poster.jpg"))) {
                     crate::media::asset(&dir.join(name)).poster
@@ -386,6 +379,98 @@ fn image_extension(content_type: &str) -> Result<&'static str, String> {
 }
 
 /// Downloads just this chosen item, then commits its searchable thread and save metadata.
+/// Save a local snapshot under its own Library identity. No network request,
+/// player lease or lifetime change is needed on the original discussion.
+pub fn save_cached(
+    root: &Path,
+    post_id: &str,
+    content: &str,
+    collection: &str,
+) -> Result<String, String> {
+    if !post_id.starts_with("t3_") || post_id.len() > 128 ||
+        !post_id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return Err("Invalid post ID".into());
+    }
+    let media = root.join("media");
+    let db = root.join("cache.sqlite");
+    for path in [&media, &db] {
+        crate::library_bundle::no_symlinks(path).map_err(|e| e.to_string())?;
+    }
+    let cache = Cache::open(&db).map_err(|e| e.to_string())?;
+    let post = cache.read(post_id).map_err(|e| e.to_string())?.ok_or("Post is not cached")?;
+    if post.id != post_id || matches!(post.source.as_deref(), Some("linked" | "linked_bookmark")) {
+        return Err("Expected a cached discussion".into());
+    }
+    let mut files = Vec::new();
+    let (kind, url, title, body) = match content {
+        "article" => {
+            #[derive(serde::Deserialize)]
+            struct ArticleText { source: String, title: String, body: String }
+            let path = root.join("articles").join(format!("{post_id}.json"));
+            crate::library_bundle::no_symlinks(&path).map_err(|e| e.to_string())?;
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 4 * 1024 * 1024) {
+                return Err("Fetch the article first".into());
+            }
+            let saved: ArticleText = serde_json::from_slice(
+                &std::fs::read(path).map_err(|e| e.to_string())?
+            ).map_err(|e| e.to_string())?;
+            if Some(saved.source.as_str()) != post.link_url.as_deref() || saved.body.trim().is_empty() {
+                return Err("Cached article does not match this post".into());
+            }
+            let title = if saved.title.trim().is_empty() { post.title } else { saved.title };
+            ("article", public_url(&saved.source)?, title, saved.body)
+        }
+        "media" => {
+            let assets = crate::media::cached_assets_no_touch(&media, &post)
+                .filter(|a| !a.is_empty()).ok_or("Download this post's media first")?;
+            let kind = if assets.iter().any(|a| a.kind == "video") { "video" }
+                else if assets.iter().any(|a| a.kind == "audio") { "audio" }
+                else { "image" };
+            for asset in assets {
+                if asset.poster.is_some() {
+                    files.push(format!("{}.poster.jpg", asset.name));
+                }
+                files.push(asset.name);
+            }
+            let url = post.link_url.as_deref().or(post.permalink.as_deref())
+                .ok_or("Media has no source URL")?;
+            (kind, public_url(url)?, post.title, String::new())
+        }
+        _ => return Err("Choose media or article".into()),
+    };
+    let id = identity(&url, &format!("cached:{post_id}:{kind}"));
+    if let Some(existing) = cache.read(&id).map_err(|e| e.to_string())? {
+        if existing.link_url.as_deref() != Some(url.as_str()) ||
+            cached_assets(&media, &existing).is_none() {
+            return Err("Saved copy is incomplete or belongs to another source".into());
+        }
+        cache.save_item(&id, kind, collection, true).map_err(|e| e.to_string())?;
+        return Ok(id);
+    }
+    drop(cache);
+    let staging = new_staging(root)?;
+    for file in &files {
+        if file.starts_with('.') || !file.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            return Err("Invalid media filename".into());
+        }
+        let source = media.join(post_id).join(file);
+        crate::library_bundle::no_symlinks(&source).map_err(|e| e.to_string())?;
+        // A separate copy remains available when the original cache directory is swept.
+        std::fs::copy(source, staging.0.join(file)).map_err(|e| e.to_string())?;
+    }
+    publish(root, staging, &url, kind, (id, collection, true), (title, body, files))
+}
+
+fn new_staging(root: &Path) -> Result<Staging, String> {
+    let mut nonce = [0; 8];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let media = root.join("media");
+    std::fs::create_dir_all(&media).map_err(|e| e.to_string())?;
+    let path = media.join(format!(".saving-{}", u64::from_le_bytes(nonce)));
+    std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+    Ok(Staging(path))
+}
+
 pub async fn save(
     root: &Path,
     tools: &Path,
@@ -426,22 +511,20 @@ pub async fn save(
         }
     }
     drop(cache);
-    let mut nonce = [0; 8];
-    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    let staging = root
-        .join("media")
-        .join(format!(".saving-{}", u64::from_le_bytes(nonce)));
-    std::fs::create_dir_all(root.join("media")).map_err(|e| e.to_string())?;
-    std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
-    let _cleanup = Staging(staging.clone());
-    let result = acquire(&url, kind, &staging, tools).await;
-    let (title, body, files) = match result {
-        Ok(result) => result,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error);
-        }
-    };
+    let staging = new_staging(root)?;
+    let result = acquire(&url, kind, &staging.0, tools).await?;
+    publish(root, staging, &url, kind, (id, collection, keep), result)
+}
+
+fn publish(
+    root: &Path,
+    guard: Staging,
+    url: &Url,
+    kind: &str,
+    (id, collection, keep): (String, &str, bool),
+    (title, body, files): (String, String, Vec<String>),
+) -> Result<String, String> {
+    let staging = guard.0.as_path();
     let now = (crate::diagnostics::now_ms() / 1000) as i64;
     let thread = Thread {
         flair: None,
@@ -497,13 +580,12 @@ pub async fn save(
     .map_err(|e| e.to_string())?;
     let destination = root.join("media").join(&id);
     if destination.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
         return Err(
             "Saved files already exist; remove the saved item explicitly before replacing them"
                 .into(),
         );
     }
-    std::fs::rename(&staging, &destination).map_err(|e| e.to_string())?;
+    std::fs::rename(staging, &destination).map_err(|e| e.to_string())?;
     let item = SavedItem {
         id: id.clone(),
         kind: kind.into(),

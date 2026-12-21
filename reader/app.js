@@ -1185,7 +1185,7 @@
     let postHours;
     let mediaHours;
     try {
-      postHours = hours(ui.groupPostHours, ui.groupPostForever, 'Post lifetime');
+      postHours = hours(ui.groupPostHours, ui.groupPostForever, 'Linked content lifetime');
       mediaHours = hours(ui.groupMediaHours, ui.groupMediaForever, 'Watched-media lifetime');
     } catch (error) {
       ui.groupStatus.textContent = error.message;
@@ -1792,6 +1792,26 @@
     return '•';
   }
 
+  function saveCopyButton(id, content, label) {
+    const button = element('button', 'button secondary save-cached-' + content, label);
+    button.type = 'button';
+    button.title = 'Keep a separate offline copy in the Library, even after the post leaves the cache.';
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      button.textContent = 'Saving…';
+      try {
+        const collection = content === 'article' ? 'Articles' : 'Media';
+        await runLibraryMutation('save_cached_content', { id, content, collection }, 'Saved an offline copy to the Library.');
+        button.textContent = 'Saved to Library';
+      } catch (error) {
+        button.textContent = label;
+        button.disabled = false;
+        toast(`Could not save an offline copy. ${explainError(error)}`);
+      }
+    });
+    return button;
+  }
+
   function renderLinkArticle(thread, state) {
     const panel = element('section', 'link-article-panel');
     panel.setAttribute('aria-label', `Linked article for ${thread.title}`);
@@ -1812,7 +1832,7 @@
       const openSource = element('button', 'link-button open-web-link', 'Open original link');
       openSource.type = 'button';
       openSource.addEventListener('click', () => void openWebLink(state.article.url || thread.link_url));
-      panel.append(openSource);
+      panel.append(saveCopyButton(thread.id, 'article', 'Save article text'), openSource);
     }
     return panel;
   }
@@ -2433,36 +2453,6 @@
         if (options.watch !== false) installMediaWatchTracking(player, threadId, name);
         player.addEventListener('error', () => { invalidateThreadMedia(threadId); failure.hidden = false; });
         card.append(player);
-        if (kind === 'video' && /^t3_[A-Za-z0-9_]+$/.test(threadId)) {
-          const savedPost = libraryState.items.find((item) => item.id === threadId);
-          const kept = Boolean(savedPost && savedPost.keep_forever);
-          const keepButton = element('button', 'button secondary keep-video-button', kept ? 'Kept forever' : 'Keep video');
-          keepButton.type = 'button';
-          keepButton.disabled = kept;
-          keepButton.setAttribute('aria-label', kept ? 'Video and post kept forever' : 'Keep video and its post forever');
-          const keepStatus = element('p', 'small muted keep-video-status');
-          keepStatus.setAttribute('role', 'status');
-          keepStatus.setAttribute('aria-live', 'polite');
-          keepButton.addEventListener('click', async () => {
-            const currentSaved = libraryState.items.find((item) => item.id === threadId);
-            keepButton.disabled = true;
-            keepStatus.textContent = 'Keeping video and post…';
-            try {
-              await runLibraryMutation('save_library_post', {
-                id: threadId,
-                collection: String(currentSaved && currentSaved.collection || 'Videos'),
-                keep_forever: true,
-              }, 'Video and post will be kept forever.');
-              keepButton.textContent = 'Kept forever';
-              keepButton.setAttribute('aria-label', 'Video and post kept forever');
-              keepStatus.textContent = 'Video and its post are kept forever in the local library.';
-            } catch (error) {
-              keepButton.disabled = false;
-              keepStatus.textContent = `Could not keep this video. ${explainError(error)}`;
-            }
-          });
-          card.append(keepButton, keepStatus);
-        }
       } else {
         card.append(element('p', 'small muted', 'Unsupported local media type.'));
       }
@@ -2477,6 +2467,10 @@
       grid.append(card);
     }
     content.append(grid);
+    if (thread && !['linked', 'linked_bookmark'].includes(thread.source) &&
+        assets.some(asset => localAssetUrl(asset?.url))) {
+      content.append(saveCopyButton(threadId, 'media', assets.length > 1 ? 'Save all media' : 'Save media'));
+    }
     return section;
   }
 
@@ -2645,7 +2639,24 @@
     refreshReaderMedia(id);
   }
 
+  // The persisted tab list, including inactive tabs, is shared with CLI writers.
+  let sentTabs = null;
+  let tabSync = Promise.resolve();
+  function syncOpenPosts() {
+    if (!nativeInvoke) return;
+    const ids = preferences.postTabs.map(tab => tab.id);
+    const key = JSON.stringify(ids);
+    if (sentTabs === key) return;
+    sentTabs = key;
+    tabSync = tabSync.then(() => nativeInvoke('set_open_posts', { ids })).catch(error => {
+      if (sentTabs !== key) return;
+      sentTabs = null;
+      toast(`Could not protect open posts. ${explainError(error)}`);
+    });
+  }
+
   function renderPostTabs() {
+    syncOpenPosts();
     const focusedLabel = ui.postTabs.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
     ui.postTabs.replaceChildren();
     $('#tab-reader').hidden = preferences.postTabs.length > 0;
@@ -4083,11 +4094,11 @@
     if (cacheSettingsDirty) return;
     const request = ++cacheSettingsSequence;
     const editAtStart = cacheSettingsEditSequence;
-    ui.cacheSettingsStatus.textContent = 'Loading saved post lifetime…';
+    ui.cacheSettingsStatus.textContent = 'Loading linked content lifetime…';
     try {
       const result = await invoke('get_cache_settings');
       const hours = Number(result && result.post_cache_hours);
-      if (!Number.isInteger(hours) || hours < 1 || hours > 8760) throw new Error('Native post lifetime setting is outside the allowed range.');
+      if (!Number.isInteger(hours) || hours < 1 || hours > 8760) throw new Error('Linked content lifetime is outside the allowed range.');
       if (request !== cacheSettingsSequence || editAtStart !== cacheSettingsEditSequence || cacheSettingsDirty) return;
       ui.postCacheHours.value = String(hours);
       ui.cacheSettingsStatus.textContent = `Saved · ${hours} hour${hours === 1 ? '' : 's'}.`;
@@ -4136,17 +4147,15 @@
     const editAtStart = cacheSettingsEditSequence;
     cacheSettingsSequence++;
     ui.postCacheApply.disabled = true;
-    ui.cacheSettingsStatus.textContent = 'Saving post lifetime…';
+    ui.cacheSettingsStatus.textContent = 'Saving linked content lifetime…';
     try {
       const result = await invoke('set_cache_settings', { post_cache_hours: hours });
       applyCacheMembershipSnapshot(result);
       cacheSettingsDirty = cacheSettingsEditSequence !== editAtStart;
-      const currentExpired = Boolean(activeId && unavailableThreadIds.has(activeId));
-      const savedStatus = `Saved · ${hours} hour${hours === 1 ? '' : 's'}.`;
-      ui.cacheSettingsStatus.textContent = `${savedStatus}${currentExpired ? ' The open post expired from cache.' : ''}${cacheSettingsDirty ? ' The edited field has another unsaved value.' : ''}`;
-      setStatus(currentExpired ? 'Post expired from cache' : 'Post cache lifetime updated', currentExpired ? 'error' : 'ready');
+      ui.cacheSettingsStatus.textContent = `Saved · ${hours} hour${hours === 1 ? '' : 's'}.${cacheSettingsDirty ? ' The edited field has another unsaved value.' : ''}`;
+      setStatus('Linked content lifetime updated', 'ready');
     } catch (error) {
-      ui.cacheSettingsStatus.textContent = `Could not save the post lifetime. ${explainError(error)}`;
+      ui.cacheSettingsStatus.textContent = `Could not save the linked content lifetime. ${explainError(error)}`;
     } finally {
       ui.postCacheApply.disabled = false;
     }
@@ -4973,7 +4982,8 @@
     updateFetchAllMediaControl();
 
     for (const control of nativeControls) control.disabled = true;
-    listenForAppLinks();
+  syncOpenPosts();
+  listenForAppLinks();
     listenForTabShortcuts();
 
     ui.form.addEventListener('submit', (event) => { event.preventDefault(); void browseSubreddit(); });

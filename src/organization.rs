@@ -115,7 +115,7 @@ pub(crate) fn validate_item(item: &SavedItem) -> Result<()> {
     if !item.id.starts_with("t3_")
         || item.id.len() <= 3
         || !safe_id(&item.id)
-        || !matches!(item.kind.as_str(), "post" | "article" | "video" | "image")
+        || !matches!(item.kind.as_str(), "post" | "article" | "video" | "image" | "audio")
         || !label(&item.collection)
         || !(0..=253_402_300_799).contains(&item.saved_at)
     {

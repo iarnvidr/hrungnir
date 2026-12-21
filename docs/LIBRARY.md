@@ -2,11 +2,15 @@
 
 Subreddit groups control caching; Library collections organize saved items. Both live in SQLite and are shared by the app and CLI.
 
-In **Settings → Subreddit groups**, create a named group and enter its subreddit names. Each subreddit belongs to one group. Set a post/unwatched-media lifetime and a watched-media lifetime in hours, or choose forever independently for either. Ungrouped posts and unwatched media use the global lifetime (48 hours by default). Text ages from capture, media from completed download. At 95% actual played coverage, videos instead expire 24 hours after first watch completion by default. Changing a group uses those original timestamps; cache hits and repeated bulk fetching do not reset media age. Keep video protects the post and media forever. Budget pressure may remove unprotected media earlier. Groups do not start background crawling or download every member automatically.
+Posts and comments share a 512 MiB cache. Reading, updating and fetching more comments leave a discussion in its original place in the queue. When a write exceeds the budget, Hrungnir drops the oldest eligible discussions first. Open tabs (including background and restored tabs) count toward the budget but cannot be evicted. If the write cannot fit, it rolls back. The limit covers serialized discussions, excluding SQLite indexes, protected saves, articles and media.
+
+Choose **Save media** or **Save all media** on completed downloads, or **Save article text** on a readable article. These copy the cached content into a separate Library entry without fetching again or pinning the Reddit discussion. To also fetch available article images, use **Save article or link separately…**. The CLI equivalents for local copies are `library save-media POST_ID [COLLECTION]` and `library save-article POST_ID [COLLECTION]`.
+
+In **Settings → Subreddit groups**, set an article and unwatched media lifetime and a watched media lifetime. The defaults are 48 hours from download and 24 hours after 95% actual playback. Cache hits do not restart either clock. Existing group protection and Keep forever saves remain in effect. Groups do not start background downloads.
 
 In a downloaded post, choose **Save post to Library**, select a collection and optionally **Keep post and its media forever**. New saves default to forever. Protected discussions and completed media survive automatic expiry, cache-budget pressure and **Clear cached posts**. Completed protected discussions are frozen against later automatic Reddit captures; an incomplete listing-only save can still receive its first discussion capture. Explicit backup restoration can replace content.
 
-Forever items sit outside the evictable 10 MiB text/512 MiB media budgets. They consume disk until you remove their protection; exporting a backup is still necessary to protect against filesystem loss. Removing an item from Library releases its protection rather than immediately deleting its files. Non-forever saves follow their normal cache policies and disappear when expired/evicted.
+Forever items sit outside the 512 MiB discussion and 512 MiB media budgets. Removing a Library item releases protection. Temporary saves follow the cache policy for their content type. Export a backup for protection against disk loss.
 
 ## Articles, videos and photos
 

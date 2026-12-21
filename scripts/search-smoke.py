@@ -78,7 +78,7 @@ def main():
         smoke.execute("const h=document.querySelector('#post-cache-hours'); h.value='1'; h.dispatchEvent(new Event('input'));")
         click("#post-cache-apply")
         smoke.wait(lambda: smoke.invoke("get_cache_settings")["post_cache_hours"] == 1)
-        assert not smoke.invoke("search_cache", {"query": "expireduniqueneedle", "subreddit": None, "limit": 50})
+        assert smoke.invoke("search_cache", {"query": "expireduniqueneedle", "subreddit": None, "limit": 50})
         assert smoke.invoke("search_cache", {"query": "fjordtestneedle", "subreddit": None, "limit": 50})
         click("#settings-close")
         smoke.stop_app()
