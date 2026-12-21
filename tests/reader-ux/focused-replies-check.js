@@ -553,6 +553,9 @@ async (page) => {
   await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
   await page.evaluate(() => window.__ux.releasePost('t3_article'));
   await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_more99"]'));
+  assert(await page.evaluate(() => document.querySelector('#discussion-comments .comments-header').textContent === '103 downloaded' &&
+    !document.querySelector('[data-testid="parent-t1_clip"]') && document.querySelector('[data-testid="parent-t1_child"]') !== null),
+    'stale source count or redundant post-level parent preview');
   assert(await page.evaluate(() => {
     const error = document.querySelector('.comment-video');
     return error && !error.open && error.textContent.includes('stroke-dashoffset') &&

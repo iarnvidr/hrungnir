@@ -2627,7 +2627,7 @@
     if (!flat && invoke && Array.isArray(focusedIds) && focusedIds.includes(comment.id)) {
       actions.append(focusedReplyButton(thread.id, comment.id, children.length));
     }
-    if (!flat) {
+    if (!flat && comment.parent_id !== thread.id) {
       const parentButton = element('button', '', 'Preview parent');
       parentButton.type = 'button';
       parentButton.dataset.testid = `parent-${comment.id}`;
@@ -3405,7 +3405,9 @@
   function updateDiscussionSummary(section, thread) {
     const downloaded = thread.comments?.length || 0;
     const total = thread.comment_count;
-    const hasTotal = Number.isSafeInteger(total) && total >= 0;
+    // The local thread can retain replies omitted from a newer listing.
+    // Never use a smaller source estimate as the progress denominator.
+    const hasTotal = Number.isSafeInteger(total) && total >= downloaded;
     const header = section.querySelector('.comments-header');
     header.textContent = hasTotal ? `${total} ${total === 1 ? 'comment' : 'comments'} · ${downloaded} downloaded`
       : thread.comments_status === 'not_loaded' ? 'Comments' : `${downloaded} downloaded`;
@@ -3417,7 +3419,9 @@
       note = element('p', 'muted comment-note partial-comments-note');
       section.querySelector('.discussion-refresh-status').after(note);
     }
-    note.textContent = `Downloaded ${downloaded}${hasTotal ? ` of ${total} comments reported by Reddit` : ' comments'}. This discussion is partial, so more replies may be unavailable.`;
+    note.textContent = hasTotal && total > downloaded
+      ? `Downloaded ${downloaded} of ${total} comments reported by Reddit. Some replies may be unavailable.`
+      : 'This discussion is partial. Some replies may be unavailable.';
   }
 
   function renderDiscussion(thread) {

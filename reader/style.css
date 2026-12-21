@@ -744,7 +744,12 @@ body {
 :root[data-feed-style=cards] .feed-excerpt { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; margin-top: 6px; color: var(--muted); overflow: hidden; overflow-wrap: anywhere; line-height: 1.5; }
 :root[data-feed-style=cards] .thread-meta .thread-comment-count { margin-inline-start: auto; }
 .settings-dialog.wide-dialog { width: min(940px, calc(100vw - 24px)); max-height: 88vh; }
-.directory-filter { width: 100%; padding: 10px; }
+.directory-filter {
+  width: 100%; padding: 10px; border: 1px solid var(--line2); border-radius: 3px;
+  background: var(--bg); color: var(--text); font: inherit;
+}
+.directory-filter::placeholder { color: var(--muted); opacity: 1; }
+.directory-filter:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .local-posts { display: grid; min-width: 0; gap: 6px; margin-top: 12px; }
 .local-post { display: grid; gap: 5px; background: var(--bg); color: var(--text); font: inherit; text-align: left; padding: 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
 .local-post:hover, .local-post:focus-visible { background: var(--accent-soft); border-color: var(--accent); }
@@ -755,6 +760,8 @@ body {
 #explore.mapping { width: min(1240px, calc(100vw - 24px)); max-height: 94vh; }
 .map-tools .directory-filter { flex: 1 1 15em; min-width: 0; width: auto; }
 .map-tools [role=status] { font-family: var(--mono); }
+.map-tools .button { min-width: 34px; }
+.partial-comments-note { padding: .6em .8em; }
 .map-board { display: grid; grid-template-columns: minmax(0, 1fr) minmax(15em, 26%); border: 1px solid var(--line); background: var(--bg); }
 .map-viewport { min-width: 0; overflow: auto; max-height: 62vh; overscroll-behavior: contain; }
 .connection-graph {
@@ -790,7 +797,8 @@ body {
 .node-preview { display: flex; flex-direction: column; align-items: start; padding: 1.1em; gap: .8em; border: 0; border-left: 1px solid var(--line); border-radius: 0; }
 .node-preview strong { font-size: 1.12em; }
 .node-preview p { margin: 0; }
-.node-preview .button { white-space: normal; max-width: 100%; }
+.node-preview .button { white-space: normal; max-width: 100%; min-height: 36px; }
+.node-preview .button:first-of-type { border-color: var(--accent); color: var(--accent); }
 .node-preview p:last-child { padding-top: .8em; border-top: 1px solid var(--line); }
 .as-list .connection-graph { display: flex; flex-direction: column; align-items: stretch; gap: 12px; min-width: 0; width: 100%; font-size: 1em; cursor: auto; }
 .as-list .connection-graph svg, .graph-peers[hidden] { display: none; }
