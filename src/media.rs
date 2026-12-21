@@ -74,7 +74,7 @@ pub(crate) fn comment_video_source(value: &str) -> Option<String> {
         parts.pop();
     }
     let valid_id = |s: &str| !s.is_empty() && s.len() <= 64
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
     match parts.as_slice() {
         [id] if *id != "link" && valid_id(id) => {}
         ["link", post, "asset", id] if valid_id(post) && valid_id(id) => {}
