@@ -3785,7 +3785,8 @@
     const available = [...section.querySelectorAll('.comment-actions > button[data-testid^="focused-replies-"]')]
       .map(button => button.closest('.comment').dataset.commentId).filter(id => !checked.has(id));
     next.hidden = !available.length;
-    next.dataset.commentId = available[0] || '';
+    // data-comment-id belongs exclusively to comment anchors in the reader.
+    next.dataset.nextOwner = available[0] || '';
     next.textContent = 'Check next branch (' + available.length + ')';
     next.title = 'Ask Reddit for replies to one comment. ' + available.length + ' unchecked.';
     const id = section.dataset.threadId;
@@ -3821,8 +3822,8 @@
       next.type = 'button';
       next.hidden = true;
       next.addEventListener('click', () => {
-        if (next.dataset.commentId && next.getAttribute('aria-disabled') !== 'true') {
-          void fetchFocusedReplies(thread.id, next.dataset.commentId, true);
+        if (next.dataset.nextOwner && next.getAttribute('aria-disabled') !== 'true') {
+          void fetchFocusedReplies(thread.id, next.dataset.nextOwner, true);
         }
       });
       controls.append(next);
