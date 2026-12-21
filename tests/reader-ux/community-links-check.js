@@ -1,0 +1,54 @@
+async (page) => {
+  const assert = (ok, message) => { if (!ok) throw new Error(message); };
+  await page.setViewportSize({width: 1280, height: 900});
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.locator('#feed-style [value="compact"]').click();
+  assert(await page.evaluate(() => document.documentElement.dataset.feedStyle === 'compact'), 'compact mode');
+  await page.evaluate(() => window.__ux.emit('tab-shortcut', 'settings'));
+  await page.locator('#web-destination').selectOption('browser');
+  await page.locator('#youtube-destination').selectOption('muninn');
+  await page.locator('#article-display').selectOption('preview');
+  await page.locator('#article-collection').fill('Long reads');
+  await page.locator('#settings-close').click();
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  assert(await page.evaluate(() => document.documentElement.dataset.feedStyle === 'compact' &&
+    document.querySelector('#youtube-destination').value === 'muninn'), 'reload preferences');
+  await page.locator('#feed-style [value="cards"]').click();
+  await page.locator('[data-thread-id="t3_article"] .open-web-link').click();
+  assert(await page.evaluate(() => window.__ux.calls.some(c => c.command === 'open_web_link' &&
+    c.args.destination === 'browser' && c.args.url === 'https://example.org/story0')), 'system browser routing');
+  await page.locator('[data-thread-id="t3_article"] .choose-link').click();
+  assert(!/Muninn/.test(await page.locator('#link-options').innerText()), 'invalid Muninn destination shown');
+  await page.locator('#link-picker [data-dismiss]').click();
+  await page.locator('#community-directory').click();
+  await page.locator('.directory-filter').fill('space');
+  await page.locator('.directory-row button:last-child').click();
+  assert(await page.locator('.graph-node').count() === 6, 'bounded community neighborhood');
+  await page.locator('.graph-node').click();
+  assert(await page.evaluate(() => document.querySelector('.graph-branches').textContent.includes('example.org')),
+    'post did not point to its source');
+  await page.locator('#explore [data-dismiss]').click();
+  assert(await page.evaluate(() => !window.__ux.calls.some(c => ['fetch_subreddit','fetch_thread'].includes(c.command))),
+    'graph navigation fetched a source');
+  await page.evaluate(() => {
+    window.__ux.articleDisk.set('t3_article', 'Offline story\n\nhttps://youtu.be/abcdef12345?t=34');
+  });
+  await page.locator('#open-connections').click();
+  await page.locator('.node-preview button').click();
+  await page.waitForFunction(() => document.querySelector('.reader-article-slot .article-preview'));
+  assert(await page.evaluate(() => !document.querySelector('.article-preview').open), 'collapsed article');
+  await page.locator('.reader-article-slot .feed-tools button').click();
+  await page.locator('#article-text a').click();
+  assert(await page.evaluate(() => window.__ux.calls.some(c => c.command === 'open_web_link' &&
+    c.args.destination === 'muninn' && c.args.url === 'https://youtu.be/abcdef12345?t=34')), 'Muninn handoff');
+  await page.locator('#article-reader [data-dismiss]').click();
+  await page.locator('.save-cached-article').click();
+  assert(await page.evaluate(() => window.__ux.calls.some(c => c.command === 'save_cached_content' &&
+    c.args.collection === 'Long reads')), 'custom article collection');
+  assert(await page.evaluate(() => window.__ux.calls.filter(c => c.command === 'fetch_link_article')
+    .every(c => c.args.cached_only)), 'unexpected network article request');
+  return {passed: ['feed layout', 'community connections', 'link routing', 'article presentation and save']};
+}

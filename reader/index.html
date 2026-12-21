@@ -110,6 +110,12 @@
           <div><h1 id="current-subreddit" tabindex="-1">Choose a subreddit</h1><p id="thread-count" class="muted">0 posts</p></div>
           <div class="listing-controls">
             <div class="sort-controls">
+            <div id="quick-sort" class="feed-switch" role="group" aria-label="Sort this subreddit">
+              <button type="button" value="hot">Hot</button>
+              <button type="button" value="new">New</button>
+              <button type="button" value="top">Top</button>
+              <button type="button" value="rising">Rising</button>
+            </div>
             <label>Posts <select id="post-sort" class="select-control"><option value="hot" data-sort-scope="subreddit">Hot</option><option value="new">New</option><option value="top">Top</option><option value="rising" data-sort-scope="subreddit">Rising</option><option value="relevance" data-sort-scope="search">Relevance</option><option value="comments" data-sort-scope="search">Most comments</option></select></label>
             <label id="top-period-wrap"><span id="top-period-label">Top period</span> <select id="top-period" class="select-control"><option value="hour">Hour</option><option value="day" selected>Day</option><option value="week">Week</option><option value="month">Month</option><option value="year">Year</option><option value="all">All time</option></select></label>
             </div>
@@ -121,6 +127,14 @@
         </div>
         <p id="sort-contract-note" class="small muted" hidden>Top period applies only when Posts is set to Top.</p>
         <label id="flair-filter-wrap" class="flair-filter" hidden>Post flair <select id="flair-filter" class="select-control"><option value="">All flairs</option></select></label>
+        <div class="feed-tools">
+          <button type="button" class="button secondary" id="community-directory" aria-haspopup="dialog">Communities</button>
+          <button type="button" class="button secondary" id="open-connections" aria-haspopup="dialog">Connections</button>
+          <div class="feed-switch" id="feed-style" role="group" aria-label="Feed layout">
+            <button type="button" value="cards">Cards</button>
+            <button type="button" value="compact">Compact</button>
+          </div>
+        </div>
         <nav id="search-communities" class="search-communities" aria-label="Communities in search results" hidden></nav>
         <div id="thread-list" class="thread-list" aria-label="Fetched post list"></div>
         <p id="empty-state" class="muted empty">Fetch a subreddit above. Previously fetched posts remain available here.</p>
@@ -207,9 +221,43 @@
       <details class="json-export-option"><summary>Optional JSON file</summary><button id="diagnostics-export" class="button secondary" type="button">Export JSON</button></details>
     </div>
   </dialog>
-  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+    <dialog id="explore" class="settings-dialog wide-dialog" aria-labelledby="explore-title">
+      <div class="dialog-heading"><h2 id="explore-title">Communities</h2><button class="button secondary" type="button" data-dismiss>Close</button></div>
+      <div id="explore-content"></div>
+    </dialog>
+    <dialog id="link-picker" class="settings-dialog" aria-labelledby="link-picker-title">
+      <div class="dialog-heading"><h2 id="link-picker-title">Open link</h2><button class="button secondary" type="button" data-dismiss>Cancel</button></div>
+      <p class="small muted" id="link-target"></p>
+      <div id="link-options" class="feed-tools"></div>
+    </dialog>
+    <dialog id="article-reader" class="settings-dialog wide-dialog" aria-labelledby="article-heading">
+      <div class="dialog-heading"><span id="article-domain" class="small muted"></span><button type="button" class="button secondary" data-dismiss>Close</button></div>
+      <article class="reading-column"><h2 id="article-heading"></h2><div id="article-text"></div></article>
+    </dialog>
+    <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-heading"><h2 id="settings-title">Settings</h2><button id="settings-close" class="button secondary" type="button">Close</button></div>
-    <fieldset class="settings-group update-settings">
+      <fieldset class="settings-group link-settings">
+        <legend>Links and articles</legend>
+        <label>Web links
+          <select class="select-control" id="web-destination">
+            <option value="reader">Hrungnir window</option><option value="browser">Default browser</option><option value="ask">Ask each time</option>
+          </select>
+        </label>
+        <label>YouTube
+          <select class="select-control" id="youtube-destination">
+            <option value="inherit">Same as web links</option><option value="muninn">Muninn</option><option value="browser">Default browser</option><option value="reader">Hrungnir window</option><option value="ask">Ask each time</option>
+          </select>
+        </label>
+        <p class="small muted">Shift-click a link to choose once. Reddit discussions stay in Hrungnir.</p>
+        <label>Article text
+          <select class="select-control" id="article-display">
+            <option value="full">Show full text</option><option value="preview">Show preview</option><option value="manual">Fetch only on request</option>
+          </select>
+        </label>
+        <label>Save articles in <input id="article-collection" maxlength="80" placeholder="Articles"></label>
+        <label>Save media in <input id="media-collection" maxlength="80" placeholder="Media"></label>
+      </fieldset>
+      <fieldset class="settings-group update-settings">
       <legend>App updates</legend>
       <p id="app-version" class="small muted">Hrungnir</p>
       <p id="update-status" class="small muted" role="status" aria-live="polite">Updates are checked when the app starts. Installation is always your choice.</p>

@@ -906,7 +906,7 @@
     if (!state || !Array.isArray(state.groups) || !Array.isArray(state.items)) throw new Error('Native library returned an invalid result.');
     return {
       groups: state.groups.filter((group) => group && typeof group.id === 'string' && typeof group.name === 'string' && Array.isArray(group.subreddits)),
-      items: state.items.filter((item) => item && typeof item.id === 'string' && ['post', 'article', 'video', 'image'].includes(item.kind) && item.thread && typeof item.thread === 'object' && Array.isArray(item.media)),
+      items: state.items.filter((item) => item && typeof item.id === 'string' && ['post', 'article', 'video', 'image', 'audio'].includes(item.kind) && item.thread && typeof item.thread === 'object' && Array.isArray(item.media)),
     };
   }
 
@@ -1051,6 +1051,10 @@
     const thread = item.thread || {};
     ui.libraryDetail.append(element('p', 'library-detail-meta', `${item.kind} · ${item.collection || 'Unsorted'} · saved ${formatDate(item.saved_at)}`));
     ui.libraryDetail.append(element('h2', '', String(thread.title || item.id)));
+    if (item.kind === 'article' && thread.body && thread.source !== 'linked_bookmark') {
+      ui.libraryDetail.append(readingButton(thread));
+    }
+    if (safeHttpsUrl(thread.link_url)) ui.libraryDetail.append(chooseLinkButton(thread.link_url));
     const articleBody = element('div', 'thread-body library-article-body');
     appendLinkedText(articleBody, String(thread.body || ''));
     ui.libraryDetail.append(articleBody);
@@ -1296,7 +1300,7 @@
     const suggestedUrl = String(thread && thread.link_url || '').trim();
     if (suggestedUrl) ui.saveLinkUrl.value = suggestedUrl;
     const hint = thread && mediaHintsByThread.get(thread.id);
-    ui.saveLinkKind.value = ['video', 'image'].includes(hint?.kind) ? hint.kind : 'article';
+    ui.saveLinkKind.value = ['video', 'image'].includes(hint?.kind) ? hint.kind : isYouTube(suggestedUrl) ? 'video' : 'article';
     const url = ui.saveLinkUrl.value.trim();
     const kind = ui.saveLinkKind.value;
     const existing = libraryState.items.find((item) => item.kind === kind && String(item.thread && item.thread.link_url || '').trim() === url);
@@ -1304,7 +1308,7 @@
       ui.saveLinkCollection.value = existing.collection || 'Saved';
       ui.saveLinkForever.checked = Boolean(existing.keep_forever);
     } else {
-      ui.saveLinkCollection.value = 'Saved';
+      ui.saveLinkCollection.value = defaultCollection(kind);
       ui.saveLinkForever.checked = true;
     }
     setTab('library');
@@ -1352,6 +1356,212 @@
     } finally { ui.libraryImport.disabled = false; }
   }
 
+  function bindReaderOptions() {
+    for (const [id, key] of [
+      ['web-destination', 'webDestination'], ['youtube-destination', 'youtubeDestination'],
+      ['article-display', 'articleDisplay'], ['article-collection', 'articleCollection'],
+      ['media-collection', 'mediaCollection'],
+    ]) {
+      const field = $('#' + id);
+      if (field.tagName === 'SELECT') {
+        if (Array.from(field.options).some(o => o.value === preferences[key])) field.value = preferences[key];
+      } else if (typeof preferences[key] === 'string') field.value = preferences[key].slice(0, 80);
+      preferences[key] = field.value;
+      field.addEventListener('change', () => {
+        preferences[key] = field.value.trim();
+        savePreferences();
+      });
+    }
+    const layout = mode => {
+      document.documentElement.dataset.feedStyle = mode;
+      for (const button of $('#feed-style').children) button.setAttribute('aria-pressed', String(mode === button.value));
+    };
+    layout(preferences.feedStyle === 'compact' ? 'compact' : 'cards');
+    for (const button of $('#feed-style').children) button.addEventListener('click', () => {
+      preferences.feedStyle = button.value;
+      layout(button.value);
+      savePreferences();
+    });
+    for (const button of $('#quick-sort').children) button.addEventListener('click', () => {
+      if (ui.postSort.disabled || redditSearch) return;
+      ui.postSort.value = button.value;
+      ui.postSort.dispatchEvent(new Event('change'));
+    });
+    for (const button of document.querySelectorAll('button[data-dismiss]')) {
+      button.addEventListener('click', () => button.closest('dialog').close());
+    }
+    $('#community-directory').addEventListener('click', showCommunityDirectory);
+    $('#open-connections').addEventListener('click', () => {
+      const first = ui.list.querySelector('[data-thread-id]')?.dataset.threadId;
+      if (redditSearch && first && threadCache.has(first)) showConnections('post', first);
+      else showConnections('community', activeSubreddit);
+    });
+  }
+
+  // Build only on demand. A saved article and a subreddit are different kinds
+  // of nodes, even when their display names happen to be identical.
+  function communityIndex() {
+    const posts = new Map(), byCommunity = new Map(), byDomain = new Map(), byCollection = new Map();
+    const collections = new Map(libraryState.items.filter(x => x.kind === 'post').map(x => [x.id, x.collection]));
+    function add(index, key, post) {
+      if (!key) return;
+      if (!index.has(key)) index.set(key, []);
+      index.get(key).push(post);
+    }
+    const cached = new Map(libraryState.items.filter(x => x.kind === 'post').map(x => [x.id, x.thread]));
+    for (const [id, thread] of threadCache) cached.set(id, thread);
+    for (const [id, t] of cached) {
+      if (!isSubredditListingThread(t) || !t.subreddit || !t.title) continue;
+      const post = { id, title: t.title, body: t.body, community: t.subreddit.toLowerCase(),
+        collection: collections.get(id), domain: isExternalWebLink(t.link_url) ? safeDomain(t.link_url) : '',
+        count: t.comment_count, captured: Number(t.captured_at) || 0 };
+      posts.set(id, post);
+      add(byCommunity, post.community, post);
+      add(byDomain, post.domain, post);
+      add(byCollection, post.collection, post);
+    }
+    for (const feed of ['popular', 'all']) {
+      const local = (listingBySubreddit.get(feed) || []).map(t => posts.get(t.id)).filter(Boolean);
+      if (local.length) byCommunity.set(feed, local);
+    }
+    return { posts, community: byCommunity, domain: byDomain, collection: byCollection };
+  }
+
+  function explorePanel(title) {
+    const dialog = $('#explore');
+    $('#explore-title').textContent = title;
+    const content = $('#explore-content');
+    content.replaceChildren();
+    if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+    return content;
+  }
+
+  function visitCommunity(name) {
+    $('#explore').close();
+    setTab('browse');
+    void browseSubreddit('/r/' + name);
+  }
+
+  function showCommunityDirectory() {
+    const index = communityIndex();
+    const panel = explorePanel('Communities');
+    const filter = element('input', 'directory-filter');
+    filter.type = 'search';
+    filter.placeholder = 'Find or visit a subreddit';
+    filter.setAttribute('aria-label', filter.placeholder);
+    const list = element('div', 'directory-list');
+    const summary = element('p', 'small muted');
+    summary.setAttribute('role', 'status');
+    const names = new Set(['popular', 'all', ...preferences.favorites, ...preferences.recent,
+      ...libraryState.groups.flatMap(group => group.subreddits || []), ...index.community.keys()]);
+    const drawDirectory = () => {
+      list.replaceChildren();
+      const query = filter.value.trim().toLowerCase().replace(/^\/?r\//, '');
+      const favorites = new Set(preferences.favorites);
+      const visible = [...names].filter(name => name.includes(query)).sort((a, b) =>
+        Number(b === query) - Number(a === query) || Number(favorites.has(b)) - Number(favorites.has(a)) ||
+        (index.community.get(b)?.length || 0) - (index.community.get(a)?.length || 0) || a.localeCompare(b));
+      const valid = /^[a-z0-9_]{2,21}$/.test(query);
+      if (valid && !names.has(query)) visible.unshift(query);
+      summary.textContent = visible.length ? 'Browse live or explore posts on this device.' : 'No matches. Enter a subreddit name to visit it.';
+      for (const name of visible) {
+        const row = element('div', 'directory-row');
+        const star = actionButton(favorites.has(name) ? '★' : '☆', () => {
+          toggleFavorite(name);
+          drawDirectory();
+          Array.from(list.querySelectorAll('[data-favorite]')).find(el => el.dataset.favorite === name)?.focus();
+        }, 'subreddit-star');
+        star.dataset.favorite = name;
+        star.setAttribute('aria-label', 'Favorite r/' + name);
+        star.setAttribute('aria-pressed', String(favorites.has(name)));
+        const visit = actionButton('r/' + name, () => visitCommunity(name), 'link-button directory-name');
+        visit.title = 'Browse live';
+        const cached = index.community.get(name)?.length || 0;
+        row.append(star, visit);
+        if (cached) row.append(actionButton(cached + ' local', () => showConnections('community', name), 'link-button'));
+        else row.append(actionButton('Browse live', () => visitCommunity(name), 'link-button'));
+        list.append(row);
+      }
+    };
+    filter.addEventListener('input', drawDirectory);
+    filter.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        list.querySelector('.directory-name')?.click();
+      }
+    });
+    panel.append(filter, summary, list);
+    drawDirectory();
+    filter.focus();
+  }
+
+  // A bounded one-hop graph. Only the selected node's neighborhood is mounted.
+  function showConnections(kind, key, page = 0, index = communityIndex()) {
+    const panel = explorePanel('Connections');
+    const post = kind === 'post' ? index.posts.get(key) : null;
+    const controls = element('div', 'feed-tools');
+    controls.append(actionButton('All communities', showCommunityDirectory));
+    if (kind === 'community' && key) controls.append(actionButton('Browse live', () => visitCommunity(key)));
+    const open = id => {
+      $('#explore').close();
+      void openCachedSearchHit({ id });
+    };
+    if (post) controls.append(actionButton('Read cached post', () => open(key)));
+    const neighbors = [];
+    if (post) {
+      for (const group of ['community', 'domain', 'collection']) {
+        const name = post[group];
+        if (name) neighbors.push({ kind: group, key: name, label: group === 'community' ? 'r/' + name : name,
+          note: group + ' · ' + index[group].get(name).length + ' local' });
+      }
+    } else {
+      const related = index[kind]?.get(key) || [];
+      for (const t of [...related].sort((a, b) => b.captured - a.captured)) {
+        neighbors.push({ kind: 'post', key: t.id, label: t.title, post: t,
+          note: ['r/' + t.community, t.domain, t.collection].filter(Boolean).join(' · ') });
+      }
+    }
+    const graph = element('div', 'connection-graph');
+    const hub = element('div', 'graph-hub');
+    hub.append(element('span', 'small', kind === 'post' ? 'Post' : kind === 'community' ? 'Community' : kind === 'domain' ? 'Website' : 'Collection'),
+      element('strong', '', post?.title || (kind === 'community' ? 'r/' + key : key)));
+    const nodes = element('div', 'graph-branches');
+    const preview = element('section', 'node-preview');
+    preview.setAttribute('aria-label', 'Selected connection');
+    function previewItem(item) {
+      const t = item.post;
+      preview.replaceChildren(element('strong', '', item.label), element('p', 'muted small', item.note));
+      if (t) {
+        if (t.body) preview.append(element('p', 'node-excerpt', t.body.slice(0, 320)));
+        preview.append(actionButton('Read cached post', () => open(t.id)));
+      } else preview.append(actionButton('Explore posts', () => showConnections(item.kind, item.key, 0, index)));
+    }
+    const size = 6;
+    const visible = neighbors.slice(page * size, (page + 1) * size);
+    for (const item of visible) {
+      const node = actionButton('', () => showConnections(item.kind, item.key, 0, index), 'graph-node');
+      node.append(element('span', '', item.label), element('small', '', item.note));
+      node.title = item.label;
+      node.addEventListener('focus', () => previewItem(item));
+      node.addEventListener('pointerenter', () => previewItem(item));
+      nodes.append(node);
+    }
+    if (visible.length) previewItem(visible[0]);
+    else nodes.append(element('p', 'small muted', 'No local posts here yet. Browse live to add some.'));
+    if (neighbors.length > size) {
+      const move = delta => showConnections(kind, key, page + delta, index);
+      const prev = actionButton('Previous', () => move(-1));
+      const next = actionButton('Next', () => move(1));
+      prev.disabled = !page;
+      next.disabled = (page + 1) * size >= neighbors.length;
+      controls.append(prev, element('span', 'small muted', (page + 1) + ' / ' + Math.ceil(neighbors.length)), next);
+    }
+    graph.append(hub, nodes);
+    panel.append(controls, graph, preview);
+    (nodes.querySelector('button') || controls.firstChild).focus({ preventScroll: true });
+  }
+
   function toggleFavorite(name) {
     const favorites = new Set(preferences.favorites);
     if (favorites.has(name)) favorites.delete(name); else favorites.add(name);
@@ -1379,6 +1589,11 @@
       option.disabled = hiddenForContext;
     }
     ui.postSort.value = sort;
+    $('#quick-sort').hidden = Boolean(redditSearch);
+    for (const button of $('#quick-sort').children) {
+      button.setAttribute('aria-pressed', String(button.value === sort));
+      button.disabled = ui.postSort.disabled;
+    }
     ui.topPeriod.value = period;
     ui.sortContractNote.hidden = redditSearch ? true : (sort === 'top' || period === 'day');
     $('#top-period-label').textContent = redditSearch ? 'Time period' : 'Top period';
@@ -1553,6 +1768,7 @@
     ui.postSort.disabled = !invoke || ui.list.inert;
     ui.topPeriod.disabled = !invoke || ui.list.inert;
     const sourceThreads = redditSearch ? redditSearch.threads : (listingBySubreddit.get(activeSubreddit) || []);
+    const savedPosts = new Set(libraryState.items.filter(item => item.kind === 'post').map(item => item.id));
     const sourceKey = redditSearch ? `search:${redditSearch.query}` : activeSubreddit;
     if (flairSource !== sourceKey) { selectedFlair = ''; flairSource = sourceKey; }
     const flairs = [...new Set(sourceThreads.map((thread) => thread.flair).filter(Boolean))].sort();
@@ -1621,6 +1837,17 @@
       if (isExternalWebLink(thread.link_url)) meta.append(element('span', 'thread-domain', safeDomain(thread.link_url)));
       open.append(thumb, element('span', 'thread-open-copy'));
       open.lastChild.append(title);
+      if (thread.body && !thread.body.startsWith('https://www.reddit.com/r/')) {
+        const excerpt = element('span', 'feed-excerpt', thread.body.slice(0, 360));
+        excerpt.setAttribute('aria-hidden', 'true');
+        open.lastChild.append(excerpt);
+      }
+      if (savedPosts.has(thread.id)) {
+        meta.append(element('span', 'feed-saved', 'Saved'));
+      }
+      if (thread.link_url && safeHttpsUrl(thread.link_url) && isExternalWebLink(thread.link_url)) {
+        meta.append(chooseLinkButton(thread.link_url));
+      }
       const main = element('div', 'thread-main');
       main.append(open, meta);
       open.addEventListener('click', (event) => {
@@ -1654,7 +1881,7 @@
         const external = element('button', 'link-button open-web-link', 'Open link');
         external.type = 'button';
         external.setAttribute('aria-label', `Open external link for ${thread.title}`);
-        external.addEventListener('click', (event) => { event.stopPropagation(); void openWebLink(thread.link_url); });
+        external.addEventListener('click', (event) => { event.stopPropagation(); void openWebLink(thread.link_url, event.shiftKey); });
         actions.append(external);
       }
       if (cue) {
@@ -1809,7 +2036,7 @@
       button.disabled = true;
       button.textContent = 'Saving…';
       try {
-        const collection = content === 'article' ? 'Articles' : 'Media';
+        const collection = defaultCollection(content);
         await runLibraryMutation('save_cached_content', { id, content, collection }, 'Saved an offline copy to the Library.');
         button.textContent = 'Saved to Library';
       } catch (error) {
@@ -1837,11 +2064,19 @@
       if (state.article.url) panel.append(element('p', 'link-article-domain muted small', safeDomain(state.article.url)));
       const body = element('div', 'link-article-body');
       appendLinkedText(body, state.article.body || 'No readable article text was found.');
-      panel.append(body);
+      if (preferences.articleDisplay === 'preview') {
+        const preview = element('details', 'article-preview');
+        preview.append(element('summary', '', 'Show article text'), body);
+        const excerpt = element('p', 'article-excerpt', (state.article.body || '').slice(0, 320));
+        preview.addEventListener('toggle', () => { excerpt.hidden = preview.open; });
+        panel.append(excerpt, preview);
+      } else panel.append(body);
       const openSource = element('button', 'link-button open-web-link', 'Open original link');
       openSource.type = 'button';
-      openSource.addEventListener('click', () => void openWebLink(state.article.url || thread.link_url));
-      panel.append(saveCopyButton(thread.id, 'article', 'Save article text'), openSource);
+      openSource.addEventListener('click', event => void openWebLink(state.article.url || thread.link_url, event.shiftKey));
+      const tools = element('div', 'feed-tools');
+      tools.append(readingButton(state.article), saveCopyButton(thread.id, 'article', 'Save article text'), openSource);
+      panel.insertBefore(tools, panel.querySelector('.article-excerpt, .link-article-body'));
     }
     return panel;
   }
@@ -1869,7 +2104,11 @@
         const link = element('a', 'reader-text-link', candidate);
         link.href = url;
         link.setAttribute('aria-label', `Open link ${safeDomain(url)}`);
-        link.addEventListener('click', (event) => { event.preventDefault(); void openTextLink(url, event.metaKey || event.ctrlKey); });
+        link.addEventListener('click', (event) => {
+          event.preventDefault();
+          if (event.shiftKey && isExternalWebLink(url)) chooseLink(url);
+          else void openTextLink(url, event.metaKey || event.ctrlKey);
+        });
         link.addEventListener('auxclick', (event) => { if (event.button === 1) { event.preventDefault(); void openTextLink(url, true); } });
         container.append(link);
       }
@@ -1920,7 +2159,7 @@
       slot = element('div', 'reader-article-slot');
       ui.view.querySelector('.reader-media-slot').before(slot);
     }
-    if (state.status === 'idle') void loadArticle(state, articleVisit.cachedOnly);
+    if (state.status === 'idle') void loadArticle(state, articleVisit.cachedOnly || preferences.articleDisplay === 'manual');
     else slot.replaceChildren(renderLinkArticle(thread, state));
   }
 
@@ -1971,9 +2210,74 @@
     }
   }
 
-  async function openWebLink(url) {
-    try { await invoke('open_web_link', { url }); }
-    catch (error) { toast(`Could not open link. ${explainError(error)}`); }
+  function actionButton(label, action, style = 'button secondary') {
+    const button = element('button', style, label);
+    button.type = 'button';
+    button.addEventListener('click', action);
+    return button;
+  }
+
+  function defaultCollection(kind) {
+    const value = kind === 'article' ? preferences.articleCollection : preferences.mediaCollection;
+    return (typeof value === 'string' && value.trim()) || (kind === 'article' ? 'Articles' : 'Media');
+  }
+
+  function readingButton(article) {
+    return actionButton('Reading view', () => {
+      const dialog = $('#article-reader');
+      $('#article-heading').textContent = article.title || 'Article';
+      $('#article-domain').textContent = safeDomain(article.url || article.link_url);
+      const text = $('#article-text');
+      text.replaceChildren();
+      for (const paragraph of article.body.split(/\n\s*\n/)) {
+        const p = element('p');
+        appendLinkedText(p, paragraph);
+        text.append(p);
+      }
+      dialog.showModal();
+      dialog.scrollTop = 0;
+    });
+  }
+
+  function isYouTube(url) {
+    return ['www.youtube.com', 'youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(safeDomain(url));
+  }
+
+  function chooseLinkButton(url) {
+    return actionButton('Open with…', () => chooseLink(url), 'link-button choose-link');
+  }
+
+  function chooseLink(url) {
+    const dialog = $('#link-picker');
+    $('#link-target').textContent = url;
+    const options = $('#link-options');
+    options.replaceChildren();
+    const destinations = [['reader', 'Hrungnir'], ['browser', 'Default browser']];
+    if (isYouTube(url)) destinations.unshift(['muninn', 'Muninn']);
+    for (const [value, label] of destinations) {
+      options.append(actionButton(label, () => {
+        dialog.close();
+        void openWebLink(url, false, value);
+      }));
+    }
+    if (isExternalWebLink(url)) options.append(actionButton('Save offline…', () => {
+      dialog.close();
+      if ($('#article-reader').open) $('#article-reader').close();
+      openLibraryLinkForm({ link_url: url });
+    }));
+    dialog.showModal();
+  }
+
+  async function openWebLink(url, choose = false, override = null) {
+    const youtube = isYouTube(url) && preferences.youtubeDestination !== 'inherit';
+    const destination = override || (youtube ? preferences.youtubeDestination : preferences.webDestination);
+    if (choose || destination === 'ask') return chooseLink(url);
+    try {
+      await invoke('open_web_link', destination === 'reader' ? { url } : { url, destination });
+    } catch (error) {
+      toast(`Could not open link. ${explainError(error)}`);
+      if (destination === 'muninn') chooseLink(url);
+    }
   }
 
   async function openTextLink(value, background = false) {
@@ -2469,7 +2773,7 @@
         const openSource = element('button', 'link-button open-web-link', 'Open original link');
         openSource.type = 'button';
         openSource.setAttribute('aria-label', `Open original link for ${thread.title}`);
-        openSource.addEventListener('click', () => void openWebLink(sourceUrl));
+        openSource.addEventListener('click', event => void openWebLink(sourceUrl, event.shiftKey));
         card.append(openSource);
       }
       if (url && (kind === 'image' || kind === 'video' || kind === 'audio')) card.append(failure);
@@ -2515,10 +2819,19 @@
     copy.addEventListener('click', () => void copyThreadLink(thread));
     const original = element('a', 'original-thread-link', 'Open on Reddit');
     original.href = threadPermalink(thread);
-    original.addEventListener('click', (event) => { event.preventDefault(); void openWebLink(original.href); });
+    original.addEventListener('click', (event) => { event.preventDefault(); void openWebLink(original.href, event.shiftKey); });
     topline.append(copy, original);
     ui.view.append(topline, element('h1', '', thread.title));
     ui.view.append(renderReaderLibraryActions(thread));
+    if (isSubredditListingThread(thread)) {
+      topline.append(actionButton('Connections', () => showConnections('post', thread.id), 'link-button'));
+    }
+    if (isExternalWebLink(thread.link_url)) {
+      const links = element('div', 'feed-tools reader-link-tools');
+      links.append(actionButton('Open ' + safeDomain(thread.link_url), event => void openWebLink(thread.link_url, event.shiftKey), 'link-button'),
+        chooseLinkButton(thread.link_url));
+      ui.view.append(links);
+    }
     const body = element('p', 'thread-body');
     appendLinkedText(body, thread.body);
     if (thread.body) ui.view.append(body);
@@ -4950,6 +5263,7 @@
       tabs[next].scrollIntoView({ block: 'nearest', inline: 'nearest' });
       tabs[next].click();
     }));
+    bindReaderOptions();
     ui.settingsOpen.addEventListener('click', openSettings);
     $('#check-updates').addEventListener('click', () => void checkForUpdates());
     $('#install-update').addEventListener('click', () => void installAppUpdate());
