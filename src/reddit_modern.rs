@@ -655,6 +655,12 @@ fn collect_comments_inner(document: &Html, thread: &mut Thread, detail_page: boo
                 .unwrap_or(if detail_page { &post_id } else { "" })
                 .to_owned(),
             source_parent_id: None,
+            score: comment.value().attr("score").and_then(|n| n.parse().ok()),
+            created: comment.value().attr("created").or_else(|| {
+                comment.select(&selector("faceplate-timeago[ts], time[datetime]"))
+                    .find(|time| nearest(*time, "shreddit-comment") == Some(comment))
+                    .and_then(|time| time.attr("ts").or_else(|| time.attr("datetime")))
+            }).filter(|s| !s.is_empty() && s.len() <= 40).map(str::to_owned),
             body,
             author: comment
                 .value()

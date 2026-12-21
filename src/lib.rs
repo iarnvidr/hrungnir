@@ -40,6 +40,10 @@ pub struct Comment {
     /// `parent_id` is the synthetic display edge to the post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,

@@ -69,6 +69,10 @@ struct SchemaOneComment {
     // Not a recognized input key, even when explicitly set to null.
     #[serde(skip)]
     source_parent_id: Option<String>,
+    #[serde(skip)]
+    score: Option<i32>,
+    #[serde(skip)]
+    created: Option<String>,
     body: String,
     #[serde(default)]
     author: Option<String>,
@@ -412,10 +416,12 @@ pub fn export(root: &Path, output: &Path) -> Result<Value> {
         }
     }
     // Older schema-1 importers reject unknown comment fields. Keep the display
-    // parent and omit source ancestry only from this archive's thread copies.
+    // parent and omit source ancestry and sort metadata in archive copies only.
     for thread in &mut m.threads {
         for comment in &mut thread.comments {
             comment.source_parent_id = None;
+            comment.score = None;
+            comment.created = None;
         }
     }
     let manifest = serde_json::to_vec(&m)?;

@@ -38,7 +38,18 @@ pub(crate) fn comment_text(node: ElementRef<'_>) -> String {
                 match el.value().name() {
                     "script" | "style" | "template" | "noscript" | "shreddit-comment" => {}
                     "shreddit-player" | "shreddit-video" | "video" | "reddit-video" => {
-                        out.push_str(" [Video unavailable offline] ");
+                        // Keep a public Reddit video link when the HTML contains one.
+                        // A bare player with no source still has replies and a permalink.
+                        let source = el.attr("src").or_else(|| el.select(&selector("source[src]"))
+                            .next().and_then(|source| source.attr("src")));
+                        let clip = source.and_then(|s| s.strip_prefix("https://v.redd.it/"))
+                            .and_then(|s| s.split(['/', '?', '#']).next())
+                            .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+                        if let Some(id) = clip {
+                            out.push_str(&format!(" https://v.redd.it/{id} "));
+                        } else {
+                            out.push_str(" [Video unavailable offline] ");
+                        }
                     }
                     _ => walk(el, out, depth + 1),
                 }
@@ -60,6 +71,8 @@ pub(crate) fn comment_text(node: ElementRef<'_>) -> String {
 
 #[test]
 fn comment_player_chrome_is_not_authored_text() {
+    let player = Html::parse_fragment(r#"<div>Replay <video><source src="https://v.redd.it/abc123/DASH_720.mp4"></video></div>"#);
+    assert_eq!(comment_text(player.select(&selector("div")).next().unwrap()), "Replay https://v.redd.it/abc123");
     let html = Html::parse_fragment(
         r#"<div><code>.demo { color: red; }</code><style>hidden</style>
         <shreddit-player><style>.buffering-track-fill{}</style>
@@ -864,6 +877,12 @@ fn parse_page(response: crate::response_capture::CapturedResponse, native: bool)
                         id: comment_id.into(),
                         parent_id,
                         source_parent_id: None,
+                        score: comment.attr("data-score").and_then(|n| n.parse().ok()),
+                        created: comment.select(&selector("time[datetime]")).find(|time| {
+                            time.ancestors().filter_map(ElementRef::wrap)
+                                .find(|ancestor| ancestor.value().classes().any(|class| class == "comment")) == Some(comment)
+                        }).and_then(|time| time.attr("datetime"))
+                            .filter(|s| !s.is_empty() && s.len() <= 40).map(str::to_owned),
                         body,
                         author: comment.select(&selector(".author")).find(|node| {
                             node.ancestors().filter_map(ElementRef::wrap)

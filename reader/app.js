@@ -2383,7 +2383,8 @@
   }
 
   function eligibleArticleSource(thread) {
-    if (!thread || !isExternalWebLink(thread.link_url) || mediaHintsByThread.has(thread.id) ||
+    if (!thread || /\bgoal[ -]?clip\b/i.test(thread.flair || '') ||
+        !isExternalWebLink(thread.link_url) || mediaHintsByThread.has(thread.id) ||
         mediaByThread.get(thread.id)?.length) return null;
     return thread.link_url;
   }
@@ -2619,10 +2620,16 @@
   }
   const focusedRepliesInFlight = new Map();
 
+  function readableComment(text) {
+    // Older cached comments may contain the player's entire failure UI.
+    // Require both the specific rule and error message to preserve authored CSS.
+    return (text || '').replace(/\.buffering-track-fill\s*\{\s*stroke-dasharray:\s*100;\s*stroke-dashoffset:\s*50;\s*\}\s*Sorry, something went wrong when loading this video\.\s*View in app/g, '[Video unavailable offline]');
+  }
+
   function fillCommentParentPeek(peek, thread, parentId) {
     const parent = findComment(thread, parentId);
     peek.replaceChildren();
-    appendLinkedText(peek, (parent ? parent.body : thread.body) || '(empty parent text)');
+    appendLinkedText(peek, (parent ? readableComment(parent.body) : thread.body) || '(empty parent text)');
   }
 
   function renderComment(thread, comment, byParent, depth, flat = false, ancestors = new Set()) {
@@ -2635,20 +2642,27 @@
     const identity = element('span', 'comment-identity');
     identity.append(element('strong', '', comment.author || 'Comment'));
     if (comment.author_flair) identity.append(element('span', 'post-flair comment-flair', comment.author_flair));
-    head.append(identity, element('span', '', comment.score === undefined ? '' : `${comment.score} points`));
+    const stamp = commentTime(comment);
+    if (stamp != null) {
+      const time = element('time', 'small muted', new Date(stamp).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
+      time.dateTime = new Date(stamp).toISOString();
+      identity.append(time);
+    }
+    head.append(identity, element('span', '', Number.isInteger(comment.score) ? `${comment.score} points` : ''));
     const content = element('div', 'comment-content');
     const body = element('p', 'comment-body');
-    // Older captures sometimes consist entirely of the Reddit player error.
-    // Keep the original inspectable and never rewrite stored comment text.
-    const playerError = /^\.buffering-track-fill\s*\{\s*stroke-dasharray:\s*100;\s*stroke-dashoffset:\s*50;\s*\}\s*Sorry, something went wrong when loading this video\.\s*View in app$/;
-    if (playerError.test(comment.body?.trim())) {
-      const original = element('details', 'comment-video');
-      original.append(element('summary', '', 'Video unavailable · Show captured text'), element('p', '', comment.body));
-      content.append(original);
+    const text = readableComment(comment.body);
+    if (text.includes('[Video unavailable offline]') && /^t3_[a-z0-9]+$/i.test(thread.id) && /^t1_[a-z0-9]+$/i.test(comment.id)) {
+      const link = element('a', 'comment-video', 'Open video comment on Reddit');
+      link.href = `https://www.reddit.com/comments/${thread.id.slice(3)}/_/${comment.id.slice(3)}/`;
+      link.addEventListener('click', event => { event.preventDefault(); void openWebLink(link.href, event.shiftKey); });
+      const caption = text.replaceAll('[Video unavailable offline]', '').trim();
+      if (caption) appendLinkedText(body, caption + ' ');
+      body.append(link);
     } else {
-      appendLinkedText(body, comment.body);
-      content.append(body);
+      appendLinkedText(body, text);
     }
+    content.append(body);
     const actions = element('div', 'comment-actions');
     const children = flat ? [] : (byParent.get(comment.id) || []);
     const collapse = element('button', '', children.length ? `− hide ${children.length} ${children.length === 1 ? 'reply' : 'replies'}` : 'no replies');
@@ -2742,9 +2756,10 @@
         reply.remove();
       }
     }
+    updateBranchAction(discussion);
   }
 
-  async function fetchFocusedReplies(postId, commentId) {
+  async function fetchFocusedReplies(postId, commentId, fromHeader = false) {
     const initialThread = threadCache.get(postId) || (snapshot && snapshot.threads?.find((item) => item.id === postId));
     const visit = searchVisitGeneration;
     const operation = operationSequence;
@@ -2757,6 +2772,9 @@
     let expectedOwners = ownerGeneration(postId);
     const flight = {};
     focusedRepliesInFlight.set(postId, flight);
+    updateBranchAction(discussion);
+    const summary = discussion.querySelector('.discussion-refresh-status');
+    const author = findComment(initialThread, commentId)?.author;
     const ownsDiscussion = () => searchVisitGeneration === visit && operationSequence === operation &&
       ownerGeneration(postId) === expectedOwners && activeId === postId &&
       !ui.readerPanel.hidden && !mountedView.hidden && discussion.isConnected && mountedView.contains(discussion) &&
@@ -2771,6 +2789,11 @@
       }
       status.classList.toggle('error', error);
       status.textContent = message;
+      if (fromHeader && summary) {
+        summary.hidden = false;
+        summary.classList.toggle('error', error);
+        summary.textContent = (author ? 'Replies to ' + author + ' · ' : '') + message;
+      }
     };
     button.setAttribute('aria-disabled', 'true');
     showReplyStatus('Loading replies…');
@@ -2911,7 +2934,10 @@
         collapse.setAttribute('aria-expanded', String(!collapsed));
         parentChildren.hidden = collapsed;
       }
-      if (repairs.size) {
+      if (!checkedBranches.has(discussion)) checkedBranches.set(discussion, new Set());
+      checkedBranches.get(discussion).add(commentId);
+      orderComments(discussion, thread);
+      if (repairs.size || discussion.dataset.sorted) {
         if (discussion.contains(active)) {
           let target = active;
           for (let hidden = target.closest('.children[hidden]'); hidden; hidden = target.closest('.children[hidden]')) {
@@ -2927,6 +2953,12 @@
     } finally {
       if (focusedRepliesInFlight.get(postId) === flight) {
         focusedRepliesInFlight.delete(postId);
+        if (discussion.isConnected) {
+          updateBranchAction(discussion);
+          if (fromHeader && discussion.querySelector('.next-branch')?.hidden) {
+            discussion.querySelector('.discussion-refresh')?.focus({ preventScroll: true });
+          }
+        }
         if (button.isConnected) {
           button.removeAttribute('aria-disabled');
           if (!ownsDiscussion() && button.nextElementSibling?.dataset.testid === `focused-replies-status-${commentId}`) {
@@ -3328,7 +3360,8 @@
     }
     if (isExternalWebLink(thread.link_url)) {
       const links = element('div', 'feed-tools reader-link-tools');
-      links.append(actionButton('Open ' + safeDomain(thread.link_url), event => void openWebLink(thread.link_url, event.shiftKey), 'link-button'),
+      const externalClip = /\bgoal[ -]?clip\b/i.test(thread.flair || '') && !mediaHintsByThread.has(thread.id);
+      links.append(actionButton((externalClip ? 'Watch clip on ' : 'Open ') + safeDomain(thread.link_url), event => void openWebLink(thread.link_url, event.shiftKey), 'link-button'),
         chooseLinkButton(thread.link_url));
       actions.append(links);
     }
@@ -3695,6 +3728,112 @@
     return Boolean(thread && !['linked', 'linked_bookmark'].includes(thread.source));
   }
 
+  function commentTime(comment) {
+    if (!comment.created) return null;
+    const value = /^\d{10}(?:\d{3})?$/.test(comment.created)
+      ? Number(comment.created) * (comment.created.length === 10 ? 1000 : 1)
+      : Date.parse(comment.created);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  // Reorder only siblings. Keep the cached order intact so it can be restored,
+  // and move existing nodes so collapsed branches and reply controls survive.
+  function orderComments(section, thread) {
+    const select = section.querySelector('.comment-sort');
+    if (!select) return;
+    const comments = thread.comments || [];
+    const scores = comments.some(c => Number.isInteger(c.score));
+    const dates = comments.some(c => commentTime(c) != null);
+    for (const option of select.options) {
+      option.disabled = option.value === 'top' ? !scores : ['new', 'old'].includes(option.value) && !dates;
+    }
+    const selected = [...select.options].find(o => !o.disabled && o.value === preferences.commentSort);
+    const mode = select.value = selected?.value || 'source';
+    section.querySelector('.comment-sort-note').textContent = !scores || !dates
+      ? 'Refresh to check for missing scores or dates.' : 'Missing values sort last.';
+    if (mode === 'source' && !section.dataset.sorted) return;
+    section.dataset.sorted = mode === 'source' ? '' : mode;
+    const groups = makeCommentTree(thread);
+    const nodes = new Map([...section.querySelectorAll('.comment')].map(n => [n.dataset.commentId, n]));
+    const key = c => {
+      if (mode === 'replies') return -(groups.get(c.id)?.length || 0);
+      if (mode === 'top') return Number.isInteger(c.score) ? -c.score : Infinity;
+      const stamp = commentTime(c);
+      return stamp == null ? Infinity : mode === 'new' ? -stamp : stamp;
+    };
+    for (const siblings of groups.values()) {
+      if (siblings.length < 2) continue;
+      if (mode !== 'source') siblings.sort((a, b) => key(a) - key(b));
+      const list = nodes.get(siblings[0].id)?.parentElement;
+      if (!list) continue;
+      let next = list.firstElementChild;
+      for (const item of siblings) {
+        const node = nodes.get(item.id);
+        if (node?.parentElement !== list) continue;
+        if (node !== next) list.insertBefore(node, next);
+        else next = next.nextElementSibling;
+      }
+    }
+  }
+
+  const checkedBranches = new WeakMap();
+  function updateBranchAction(section) {
+    const next = section?.querySelector('.next-branch');
+    if (!next) return;
+    const checked = checkedBranches.get(section) || new Set();
+    const available = [...section.querySelectorAll('.comment-actions > button[data-testid^="focused-replies-"]')]
+      .map(button => button.closest('.comment').dataset.commentId).filter(id => !checked.has(id));
+    next.hidden = !available.length;
+    next.dataset.commentId = available[0] || '';
+    next.textContent = 'Check next branch (' + available.length + ')';
+    const id = section.dataset.threadId;
+    const busy = focusedRepliesInFlight.has(id) || discussionRefreshInFlight.has(id);
+    next.setAttribute('aria-disabled', String(busy));
+    const refresh = section.querySelector('.discussion-refresh');
+    if (refresh) refresh.setAttribute('aria-disabled', String(busy));
+    const hint = section.querySelector('.branch-help');
+    if (hint) hint.textContent = available.length
+      ? 'Check next branch asks Reddit for replies to one comment. The number counts unchecked branches.'
+      : checked.size ? 'All available branches checked. You can recheck individual comments below.'
+      : 'No individual reply branches are available to check.';
+  }
+
+  function discussionTools(section, thread) {
+    const controls = element('div', 'comment-tools');
+    const label = element('label', 'comment-sort-label', 'Sort downloaded comments');
+    const select = element('select', 'comment-sort');
+    for (const [value, name] of [['source', 'Downloaded order'], ['top', 'Top score'], ['new', 'Newest'], ['old', 'Oldest'], ['replies', 'Most direct replies']]) {
+      select.add(new Option(name, value));
+    }
+    select.addEventListener('change', () => {
+      preferences.commentSort = select.value;
+      savePreferences();
+      orderComments(section, threadCache.get(thread.id) || thread);
+      updateBranchAction(section);
+    });
+    label.append(select);
+    controls.append(label);
+    const note = element('span', 'comment-sort-note small muted');
+    controls.append(note);
+    if (invoke) {
+      const next = element('button', 'button secondary next-branch');
+      next.type = 'button';
+      next.hidden = true;
+      next.addEventListener('click', () => {
+        if (next.dataset.commentId && next.getAttribute('aria-disabled') !== 'true') {
+          void fetchFocusedReplies(thread.id, next.dataset.commentId, true);
+        }
+      });
+      controls.append(next);
+    }
+    section.append(controls);
+    if (section.querySelector('.discussion-refresh')) {
+      const help = element('p', 'small muted discussion-help', 'Refresh checks the main thread. ');
+      help.append(element('span', 'branch-help'));
+      section.append(help);
+    }
+  }
+
   function updateDiscussionSummary(section, thread) {
     const downloaded = thread.comments?.length || 0;
     const total = thread.comment_count;
@@ -3706,15 +3845,15 @@
       : thread.comments_status === 'not_loaded' ? 'Comments' : `${downloaded} downloaded`;
     const partial = ['partial_browser', 'partial_proxy'].includes(thread.comments_status);
     let note = section.querySelector('.partial-comments-note');
-    if (!partial) { header.removeAttribute('title'); note?.remove(); return; }
+    if (!partial || (hasTotal && total === downloaded)) { header.removeAttribute('title'); note?.remove(); return; }
     header.title = 'Some additional replies may be unavailable.';
     if (!note) {
       note = element('p', 'muted comment-note partial-comments-note');
       section.querySelector('.discussion-refresh-status').after(note);
     }
     note.textContent = hasTotal && total > downloaded
-      ? `Downloaded ${downloaded} of ${total} comments reported by Reddit. Some replies may be unavailable.`
-      : 'This discussion is partial. Some replies may be unavailable.';
+      ? `Downloaded ${downloaded} of ${total} comments reported by Reddit. The rest may include hidden or removed replies.`
+      : 'Only downloaded comments are shown. Reddit may have more replies.';
   }
 
   function renderDiscussion(thread) {
@@ -3738,6 +3877,7 @@
       heading.append(refresh);
     }
     section.append(heading);
+    if (comments.length) discussionTools(section, thread);
     const status = element('p', `small muted discussion-refresh-status${refreshState.error ? ' error' : ''}`, refreshState.message || '');
     status.hidden = !refreshState.message;
     status.setAttribute('role', 'status');
@@ -3754,6 +3894,8 @@
       const byParent = makeCommentTree(thread);
       for (const root of (byParent.get(thread.id) || [])) list.append(renderComment(thread, root, byParent, 0));
       section.append(list);
+      orderComments(section, thread);
+      updateBranchAction(section);
     } else {
       const note = hasTotalComments && totalComments > 0
         ? `No replies are available in the downloaded text. Reddit reports ${totalComments} comments.`
@@ -3791,6 +3933,7 @@
     discussionRefreshStates.set(id, { loading: true, message: 'Refreshing discussion from Reddit.', error: '' });
     const section = ui.view.querySelector('#discussion-comments');
     const refreshButton = section?.querySelector('.discussion-refresh');
+    updateBranchAction(section);
     const status = section?.querySelector('.discussion-refresh-status');
     if (refreshButton) { refreshButton.setAttribute('aria-disabled', 'true'); refreshButton.textContent = 'Refreshing…'; }
     if (status) { status.hidden = false; status.classList.remove('error'); status.textContent = 'Refreshing discussion from Reddit.'; }
@@ -3835,7 +3978,10 @@
         if (currentButton) { currentButton.setAttribute('aria-disabled', 'false'); currentButton.textContent = 'Retry refresh'; }
       }
     } finally {
-      if (discussionRefreshInFlight.get(id) === flight) discussionRefreshInFlight.delete(id);
+      if (discussionRefreshInFlight.get(id) === flight) {
+        discussionRefreshInFlight.delete(id);
+        if (activeId === id) updateBranchAction(ui.view.querySelector('#discussion-comments'));
+      }
     }
   }
 
