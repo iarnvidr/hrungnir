@@ -287,9 +287,54 @@ where
 }
 
 static WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+// The reader supplies a preference, never an executable or a custom scheme.
+fn handoff_url(input: &str, destination: &str) -> Result<tauri::Url, String> {
+    let mut target = reddit_offline::linked_content::public_url(input)?;
+    let original = tauri::Url::parse(input).map_err(|e| e.to_string())?;
+    target.set_fragment(original.fragment());
+    match destination {
+        "browser" => Ok(target),
+        "muninn" => {
+            if !matches!(
+                target.host_str(),
+                Some("www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be")
+            ) {
+                return Err("Muninn accepts YouTube links only".into());
+            }
+            let mut link = tauri::Url::parse("muninn://open").map_err(|e| e.to_string())?;
+            link.query_pairs_mut().append_pair("url", target.as_str());
+            Ok(link)
+        }
+        _ => Err("Unknown link destination".into()),
+    }
+}
+
 #[tauri::command]
-pub async fn open_web_link(app: tauri::AppHandle, url: String) -> Result<String, String> {
-    open_window(app, url, None).await
+pub async fn open_web_link(
+    app: tauri::AppHandle,
+    url: String,
+    destination: Option<String>,
+) -> Result<String, String> {
+    let destination = destination.as_deref().unwrap_or("reader");
+    if destination == "reader" {
+        return open_window(app, url, None).await;
+    }
+    let link = handoff_url(&url, destination)?;
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new(opener).arg(link.as_str()).status()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("Could not open {destination}. Check the app is installed."));
+    }
+    Ok(destination.into())
 }
 
 #[tauri::command]
@@ -407,6 +452,22 @@ mod tests {
     use std::{fs, future, sync::atomic::AtomicUsize};
 
     const ID: &str = "t3_article";
+    #[test]
+    fn external_links_preserve_the_target_and_only_route_youtube_to_muninn() {
+        let url = "https://www.youtube.com/watch?v=abc&list=xyz&t=90#detail";
+        assert_eq!(handoff_url(url, "browser").unwrap().as_str(), url);
+        let link = handoff_url(url, "muninn").unwrap();
+        assert_eq!(link.scheme(), "muninn");
+        assert_eq!(link.host_str(), Some("open"));
+        assert_eq!(link.query_pairs().count(), 1);
+        assert_eq!(link.query_pairs().next().unwrap().1, url);
+        assert!(handoff_url("https://youtu.be/abc", "muninn").is_ok());
+        assert!(handoff_url("https://youtube.com.example.org", "muninn").is_err());
+        assert!(handoff_url("https://user@youtube.com", "muninn").is_err());
+        assert!(handoff_url("file:///tmp/foo", "browser").is_err());
+        assert!(handoff_url("https://localhost/", "browser").is_err());
+        assert!(handoff_url(url, "custom").is_err());
+    }
     const SOURCE: &str = "https://example.org/article";
     const BODY: &str =
         "Readable article text already on disk. It should not depend on the publisher being reachable.";
