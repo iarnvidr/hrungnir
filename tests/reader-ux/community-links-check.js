@@ -114,6 +114,14 @@ async (page) => {
     document.querySelector('.index-post[aria-current]')?.dataset.post === 't3_article' &&
     document.querySelector('.thread-item') === window.__firstFeedRow), 'opening a post lost the feed or reading index');
   await page.screenshot({path:'artifacts/reader-ux/reading-desktop.png'});
+  await page.locator('#focus-reading').click();
+  assert(await page.evaluate(() => !document.querySelector('.rail').getClientRects().length &&
+    document.querySelector('#reading-index').hidden && document.querySelector('[data-comment-id="t1_first"]')),
+    'focus mode did not isolate the open discussion');
+  await page.screenshot({path:'artifacts/reader-ux/reading-focus.png'});
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('#reading-index').hidden &&
+    !document.querySelector('#reader-panel').hidden);
   const before = await page.evaluate(() => window.__ux.calls.filter(c=>c.command === 'fetch_thread').length);
   await page.locator('#index-filter').fill('episode discussion');
   assert(await page.locator('.index-post').count() === 1 && await page.evaluate(n =>

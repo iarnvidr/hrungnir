@@ -824,6 +824,7 @@
 
   function setTab(tab, persist = true) {
     const active = ['browse', 'reader', 'library'].includes(tab) ? tab : 'browse';
+    if (active !== 'reader' && document.body.classList.contains('focus-reading')) setReadingFocus(false);
     const nextView = active === 'browse' ? `browse:${redditSearch ? `search:${redditSearch.cached ? 'cache' : redditSearch.subreddit || 'all'}:${redditSearch.query}` : activeSubreddit}` : active === 'reader' ? `reader:${activeId}` : active;
     const changed = scrollView !== nextView;
     if (changed) {
@@ -3118,7 +3119,8 @@
     toggle.hidden = $('.reading-stepper').hidden = !available;
     $('#jump-comments').disabled = $('#jump-post').disabled = ui.view.hidden;
     const wide = ui.readerPanel.clientWidth >= 860;
-    const show = available && (wide ? preferences.showPostIndex !== false : ui.readerPanel.classList.contains('index-open'));
+    const show = available && !document.body.classList.contains('focus-reading') &&
+      (wide ? preferences.showPostIndex !== false : ui.readerPanel.classList.contains('index-open'));
     panel.hidden = !show;
     toggle.setAttribute('aria-pressed', String(show));
     if (!available) return;
@@ -3232,8 +3234,26 @@
     }).observe(ui.view, {childList:true, subtree:true});
   }
 
+  function setReadingFocus(focus) {
+    const button = $('#focus-reading');
+    const anchor = ui.view.querySelector('.comment.anchor-target > .comment-card') || ui.view;
+    const before = anchor.getBoundingClientRect().top;
+    document.body.classList.toggle('focus-reading', focus);
+    button.setAttribute('aria-pressed', String(focus));
+    button.textContent = focus ? 'Exit focus' : 'Focus';
+    button.title = focus ? 'Restore the workspace' : 'Hide tabs, communities and search';
+    syncReadingIndex();
+    if (window.scrollY > 0) window.scrollBy(0, anchor.getBoundingClientRect().top - before);
+  }
+
   function setupReadingControls() {
     setupReplySearch();
+    $('#focus-reading').addEventListener('click', () => setReadingFocus(!document.body.classList.contains('focus-reading')));
+    ui.view.addEventListener('focusin', e => {
+      if (!e.target.matches('button, input, select, summary, a')) return;
+      const top = $('.reading-bar').getBoundingClientRect().bottom;
+      if (e.target.getBoundingClientRect().top < top) e.target.scrollIntoView({block:'center'});
+    });
     $('#reading-back').addEventListener('click', returnToPostList);
     $('#previous-post').addEventListener('click', () => stepPost(-1));
     $('#next-post').addEventListener('click', () => stepPost(1));
@@ -5500,6 +5520,7 @@
   }
 
   function focusSearch() {
+    if (document.body.classList.contains('focus-reading')) setReadingFocus(false);
     for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
     ui.cacheSearch.focus();
     ui.cacheSearch.select();
@@ -5560,6 +5581,11 @@
     if (event.shiftKey && ['h', 'j', 'k', 'l'].includes(key)) {
       event.preventDefault();
       switchNavigationTab(target, key === 'h' || key === 'k' ? -1 : 1);
+      return;
+    }
+    if (key === 'Escape' && document.body.classList.contains('focus-reading')) {
+      event.preventDefault();
+      setReadingFocus(false);
       return;
     }
     if (key === '/') { event.preventDefault(); focusSearch(); return; }

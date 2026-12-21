@@ -988,6 +988,19 @@ body {
 .reading-page .thread-body, .reading-page .comment-body { font-size: 1.12em; line-height: 1.62; overflow-wrap: anywhere; }
 .reading-page .thread-body { margin-block: 18px; }
 .reading-page :is(.thread-view, h1, .discussion-comments, .comment-card, .comment, .anchor-target) { scroll-margin-block-start: calc(var(--index-top) + 12px); }
+.reading-page :is(button, input, select, summary, a) { scroll-margin-block-start: calc(var(--index-top) + 12px); }
+.reading-page :is(button, input, select, summary, a):focus-visible { outline-offset: 2px; }
+.reading-page .reading-actions .reader-save-fields { max-height: 48dvh; overflow-y: auto; }
+html:root[data-post-tabs][data-subreddit-tabs] body.focus-reading {
+  grid-template-columns: minmax(0,1fr);
+  grid-template-areas: "feedback" "main"; grid-template-rows: auto 1fr;
+}
+body.focus-reading > :is(.workspace-tabs, .masthead, .rail), .focus-reading #reading-index-toggle { display: none; }
+.focus-reading #reader-panel { --reader-top: 0px; }
+.focus-reading .reading-bar { max-width: 90ch; margin-inline: auto; }
+.focus-reading .reading-page { padding-top: 36px; }
+.focus-reading #focus-reading { color: var(--link); }
+body.focus-reading .thread-view { max-width: 76ch; }
 .reading-page .comments-heading { border-bottom: 1px solid var(--line); padding-bottom: 8px; }
 .reading-page .comment-list { gap: 6px; }
 .reading-page .comment-list > .comment { padding: 14px 0 8px; border: 0; border-bottom: 1px solid var(--line); }
