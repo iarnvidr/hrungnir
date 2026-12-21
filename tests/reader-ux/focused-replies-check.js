@@ -586,5 +586,14 @@ async (page) => {
   assert(cost.down === 't1_child' && cost.up === 't1_clip' && cost.skip === 't1_code' && cost.back === 't1_clip',
     'navigation missed a reply or entered a folded branch');
   assert(cost.reads <= 8, 'keyboard navigation measured unrelated comment rows');
+  await page.locator('#find-replies').click();
+  await page.locator('#reply-query').fill('grow light');
+  assert(await page.evaluate(() => document.querySelector('.reply-match')?.parentElement.dataset.commentId === 't1_child' &&
+    document.querySelector('[data-testid="collapse-t1_clip"]').getAttribute('aria-expanded') === 'true'),
+    'reply search did not reveal the collapsed branch');
+  await page.locator('#reply-query').fill('more advice');
+  await page.locator('#reply-next').click();
+  assert(await page.evaluate(() => document.querySelector('#reply-count').textContent === '2 / 100'), 'reply search did not advance');
+  await page.locator('#reply-close').click();
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }
