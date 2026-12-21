@@ -745,6 +745,9 @@ body {
 :root[data-feed-style=cards] .thread-meta .thread-comment-count { margin-inline-start: auto; }
 .settings-dialog.wide-dialog { width: min(940px, calc(100vw - 24px)); max-height: 88vh; }
 .directory-filter { width: 100%; padding: 10px; }
+.local-posts { display: grid; min-width: 0; gap: 6px; margin-top: 12px; }
+.local-post { display: grid; gap: 5px; background: var(--bg); color: var(--text); font: inherit; text-align: left; padding: 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+.local-post:hover, .local-post:focus-visible { background: var(--accent-soft); border-color: var(--accent); }
 .directory-row { border-bottom: 1px solid var(--line); padding-block: 4px; }
 .directory-row .directory-name { flex: 1; text-align: left; font-size: 1em; overflow-wrap: anywhere; }
 .directory-row .subreddit-star { position: static; width: 36px; }

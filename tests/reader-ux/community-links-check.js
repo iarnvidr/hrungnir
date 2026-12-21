@@ -30,6 +30,10 @@ async (page) => {
   await page.locator('.graph-node').click();
   assert(await page.evaluate(() => document.querySelector('.graph-branches').textContent.includes('example.org')),
     'post did not point to its source');
+  await page.getByRole('button', {name: 'Back', exact: true}).click();
+  await page.getByRole('button', {name: 'Local feed', exact: true}).click();
+  await page.locator('#explore .directory-filter').fill('episode discussion');
+  assert(await page.locator('.local-post').count() === 1, 'cached community filter');
   await page.locator('#explore [data-dismiss]').click();
   assert(await page.evaluate(() => !window.__ux.calls.some(c => ['fetch_subreddit','fetch_thread'].includes(c.command))),
     'graph navigation fetched a source');

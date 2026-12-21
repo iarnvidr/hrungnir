@@ -23,7 +23,7 @@ Get the app ZIP and its SHA-256 file from the [latest release](https://github.co
 1. Download both files into the same folder. Verify the ZIP before extracting it:
 
    ```sh
-   shasum -a 256 -c Hrungnir-0.6.21-macos-arm64.zip.sha256
+   shasum -a 256 -c Hrungnir-0.6.22-macos-arm64.zip.sha256
    ```
 
    The result should end in `OK`.
@@ -63,6 +63,7 @@ Data is stored in `~/Library/Application Support/io.github.iarnvidr.hrungnir/`.
 
 - **Communities** filters favorites, recent visits and subreddits with local posts.
   Select a name to browse live or its local count to inspect cached posts.
+  **Local feed** lets you filter titles and sort by capture time or Reddit comment count.
 - **Connections** links a community, post, source website and saved collection.
   Focus or hover over a node to preview it. Select a node to explore its neighbors.
   **Read cached post** opens the local discussion without fetching it again.

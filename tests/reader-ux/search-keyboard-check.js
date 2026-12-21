@@ -163,6 +163,11 @@ async (page) => {
   await search.focus();
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.querySelector('#reader-feedback .feedback-action')?.textContent === 'Search all downloaded posts');
+  assert(await page.evaluate(() => {
+    const action = document.querySelector('#reader-feedback .feedback-action');
+    const box = action.getBoundingClientRect();
+    return action.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  }), 'recovery button obscured after a failed repeat query');
   const deniedCalls = await page.evaluate(() => window.__ux.calls.filter(call => call.command === 'search_reddit').length);
   await page.locator('#reader-feedback .feedback-action').click();
   await page.waitForFunction(() => document.querySelectorAll('#thread-list .cache-search-hit').length === 1);

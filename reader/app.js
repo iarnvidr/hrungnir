@@ -1306,7 +1306,9 @@
     const suggestedUrl = String(thread && thread.link_url || '').trim();
     if (suggestedUrl) ui.saveLinkUrl.value = suggestedUrl;
     const hint = thread && mediaHintsByThread.get(thread.id);
-    ui.saveLinkKind.value = ['video', 'image'].includes(hint?.kind) ? hint.kind : isYouTube(suggestedUrl) ? 'video' : 'article';
+    const suggestedKind = isYouTube(suggestedUrl) ? 'video'
+      : /\.(?:png|jpe?g|gif|webp|avif)(?:[?#]|$)/i.test(suggestedUrl) ? 'image' : 'article';
+    ui.saveLinkKind.value = ['video', 'image'].includes(hint?.kind) ? hint.kind : suggestedKind;
     const url = ui.saveLinkUrl.value.trim();
     const kind = ui.saveLinkKind.value;
     const existing = libraryState.items.find((item) => item.kind === kind && String(item.thread && item.thread.link_url || '').trim() === url);
@@ -1396,6 +1398,12 @@
     for (const button of document.querySelectorAll('button[data-dismiss]')) {
       button.addEventListener('click', () => button.closest('dialog').close());
     }
+    ui.saveLinkKind.addEventListener('change', () => {
+      const current = ui.saveLinkCollection.value.trim();
+      if (!current || ['Saved', defaultCollection('article'), defaultCollection('media')].includes(current)) {
+        ui.saveLinkCollection.value = defaultCollection(ui.saveLinkKind.value);
+      }
+    });
     $('#community-directory').addEventListener('click', showCommunityDirectory);
     $('#open-connections').addEventListener('click', () => {
       const first = ui.list.querySelector('[data-thread-id]')?.dataset.threadId;
@@ -1485,7 +1493,7 @@
         visit.title = 'Browse live';
         const cached = index.community.get(name)?.length || 0;
         row.append(star, visit);
-        if (cached) row.append(actionButton(cached + ' local', () => showConnections('community', name), 'link-button'));
+        if (cached) row.append(actionButton(cached + ' local', () => showConnections('community', name, 0, index), 'link-button'));
         else row.append(actionButton('Browse live', () => visitCommunity(name), 'link-button'));
         list.append(row);
       }
@@ -1502,12 +1510,57 @@
     filter.focus();
   }
 
+  function localPosts(name, related, index) {
+    const panel = explorePanel('On this device · r/' + name);
+    const controls = element('div', 'feed-tools');
+    const order = element('select', 'select-control');
+    order.setAttribute('aria-label', 'Order local posts');
+    order.append(new Option('Recently cached', 'recent'), new Option('Most comments', 'comments'));
+    controls.append(actionButton('Connections', () => showConnections('community', name, 0, index)),
+      actionButton('Browse live', () => visitCommunity(name)), order);
+    const filter = element('input', 'directory-filter');
+    filter.type = 'search';
+    filter.placeholder = 'Filter cached titles';
+    filter.setAttribute('aria-label', filter.placeholder);
+    const list = element('div', 'local-posts');
+    const drawLocal = () => {
+      const query = filter.value.trim().toLowerCase();
+      const matches = related.filter(t => t.title.toLowerCase().includes(query));
+      matches.sort((a, b) => (order.value === 'comments' ? (b.count ?? -1) - (a.count ?? -1) : 0) || b.captured - a.captured);
+      list.replaceChildren();
+      if (!matches.length) list.append(element('p', 'muted', 'No matching posts on this device.'));
+      for (const post of matches) {
+        const row = actionButton('', () => {
+          $('#explore').close();
+          void openCachedSearchHit({ id: post.id });
+        }, 'local-post');
+        const details = ['r/' + post.community, post.domain, post.collection];
+        if (Number.isSafeInteger(post.count)) details.push(post.count + ' comments on Reddit');
+        row.append(element('small', 'muted', details.filter(Boolean).join(' · ')), element('strong', '', post.title));
+        list.append(row);
+      }
+    };
+    filter.addEventListener('input', drawLocal);
+    order.addEventListener('change', drawLocal);
+    panel.append(controls, filter, list);
+    drawLocal();
+    filter.focus();
+  }
+
   // A bounded one-hop graph. Only the selected node's neighborhood is mounted.
-  function showConnections(kind, key, page = 0, index = communityIndex()) {
+  function showConnections(kind, key, page = 0, index = communityIndex(), trail = []) {
     const panel = explorePanel('Connections');
     const post = kind === 'post' ? index.posts.get(key) : null;
     const controls = element('div', 'feed-tools');
+    const follow = item => showConnections(item.kind, item.key, 0, index, [...trail.slice(-29), {kind, key, page}]);
+    if (trail.length) controls.append(actionButton('Back', () => {
+      const last = trail[trail.length - 1];
+      showConnections(last.kind, last.key, last.page, index, trail.slice(0, -1));
+    }));
     controls.append(actionButton('All communities', showCommunityDirectory));
+    if (kind === 'community' && index.community.has(key)) {
+      controls.append(actionButton('Local feed', () => localPosts(key, index.community.get(key), index)));
+    }
     if (kind === 'community' && key) controls.append(actionButton('Browse live', () => visitCommunity(key)));
     const open = id => {
       $('#explore').close();
@@ -1541,12 +1594,12 @@
       if (t) {
         if (t.body) preview.append(element('p', 'node-excerpt', t.body.slice(0, 320)));
         preview.append(actionButton('Read cached post', () => open(t.id)));
-      } else preview.append(actionButton('Explore posts', () => showConnections(item.kind, item.key, 0, index)));
+      } else preview.append(actionButton('Explore posts', () => follow(item)));
     }
     const size = 6;
     const visible = neighbors.slice(page * size, (page + 1) * size);
     for (const item of visible) {
-      const node = actionButton('', () => showConnections(item.kind, item.key, 0, index), 'graph-node');
+      const node = actionButton('', () => follow(item), 'graph-node');
       node.append(element('span', '', item.label), element('small', '', item.note));
       node.title = item.label;
       node.addEventListener('focus', () => previewItem(item));
@@ -1556,7 +1609,7 @@
     if (visible.length) previewItem(visible[0]);
     else nodes.append(element('p', 'small muted', 'No local posts here yet. Browse live to add some.'));
     if (neighbors.length > size) {
-      const move = delta => showConnections(kind, key, page + delta, index);
+      const move = delta => showConnections(kind, key, page + delta, index, trail);
       const prev = actionButton('Previous', () => move(-1));
       const next = actionButton('Next', () => move(1));
       prev.disabled = !page;
@@ -5091,9 +5144,13 @@
   async function submitHeaderSearch() {
     const query = ui.cacheSearch.value.trim();
     const navigation = keyboardNavigationSequence;
+    const previousResults = redditSearch;
     cancelCacheSearch({ hide: true });
     await searchReddit(query, 'relevance', 'all');
-    if (!ui.browsePanel.hidden && redditSearch?.query === query && navigation === keyboardNavigationSequence) {
+    // A failed retry keeps the previous results. Focusing them would scroll
+    // the recovery buttons behind the sticky controls.
+    if (redditSearch !== previousResults && !ui.browsePanel.hidden &&
+        redditSearch?.query === query && navigation === keyboardNavigationSequence) {
       document.querySelector('.search-options').open = false;
       focusFirstListing();
     }
