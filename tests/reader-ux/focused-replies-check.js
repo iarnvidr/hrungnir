@@ -43,7 +43,7 @@ async (page) => {
     ]}, added:1};
   });
   await page.evaluate(() => { window.__ux.search.holdCommentPage = true; });
-  await page.evaluate(() => document.querySelector('.next-branch').click());
+  await page.evaluate(() => document.querySelector('[data-testid="focused-replies-t1_parent"]').click());
   await page.waitForFunction(() => typeof window.__ux.search.releaseCommentPage === 'function');
   await page.evaluate(() => window.__ux.search.releaseCommunity());
   await page.waitForFunction(() => window.__ux.search.completedCommunities.includes('space'));
@@ -58,9 +58,8 @@ async (page) => {
   assert(await page.locator('[data-comment-id="t1_nested"].depth-2').count() === 1, 'appended grandchild did not match its mounted depth');
   const summary = await page.locator('#discussion-comments .comments-header').evaluate(node => node.textContent);
   assert(summary.includes('3 downloaded'), `downloaded reply count was not updated: ${summary}`);
-  assert(await page.evaluate(() => document.querySelector('.next-branch').hidden &&
-    document.querySelector('.discussion-refresh-status').textContent.includes('Loaded 1 reply')),
-    'checking a branch should show the outcome and advance past the checked parent');
+  assert(await page.evaluate(() => document.querySelector('.next-branch').hidden),
+    'checking a branch should advance past the checked parent');
   assert((await page.locator('[data-testid="focused-replies-t1_parent"]').innerText()) === 'Check for more replies', 'reply action must distinguish updates from local expansion');
   assert(await page.locator('#thread-view .comment').count() === 3, 'nested reply was not appended under existing child');
   assert((await page.locator('[data-testid="collapse-t1_parent"]').innerText()).includes('hide 1 reply'), 'existing collapse state/count was not preserved');
@@ -627,5 +626,16 @@ async (page) => {
   await page.locator('#reply-next').click();
   assert(await page.evaluate(() => document.querySelector('#reply-count').textContent === '2 / 100'), 'reply search did not advance');
   await page.locator('#reply-close').click();
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    search.holdCommentPage = false;
+    search.commentPage = {thread:{id:'t3_article', missing:[], comments_status:'partial_proxy',
+      comments:[...search.comments, {id:'t1_added', parent_id:'t1_clip', body:'Another tip.'}]}, added:1};
+  });
+  await page.locator('.next-branch').click();
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_added"]'));
+  assert(await page.evaluate(() => document.querySelector('.next-branch').hidden &&
+    document.querySelector('.discussion-refresh-status').textContent.includes('Loaded 1 reply')),
+    'header check should report the number of replies and advance past the checked branch');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }

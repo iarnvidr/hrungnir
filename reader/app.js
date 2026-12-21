@@ -2954,8 +2954,9 @@
       if (focusedRepliesInFlight.get(postId) === flight) {
         focusedRepliesInFlight.delete(postId);
         if (discussion.isConnected) {
+          const heldFocus = document.activeElement === discussion.querySelector('.next-branch');
           updateBranchAction(discussion);
-          if (fromHeader && discussion.querySelector('.next-branch')?.hidden) {
+          if (heldFocus && discussion.querySelector('.next-branch')?.hidden) {
             discussion.querySelector('.discussion-refresh')?.focus({ preventScroll: true });
           }
         }
@@ -3749,8 +3750,8 @@
     }
     const selected = [...select.options].find(o => !o.disabled && o.value === preferences.commentSort);
     const mode = select.value = selected?.value || 'source';
-    section.querySelector('.comment-sort-note').textContent = !scores || !dates
-      ? 'Refresh to check for missing scores or dates.' : 'Missing values sort last.';
+    select.title = !scores || !dates
+      ? 'Refresh the thread to check for missing scores or dates.' : 'Comments with missing values sort last.';
     if (mode === 'source' && !section.dataset.sorted) return;
     section.dataset.sorted = mode === 'source' ? '' : mode;
     const groups = makeCommentTree(thread);
@@ -3786,6 +3787,7 @@
     next.hidden = !available.length;
     next.dataset.commentId = available[0] || '';
     next.textContent = 'Check next branch (' + available.length + ')';
+    next.title = 'Ask Reddit for replies to one comment. ' + available.length + ' unchecked.';
     const id = section.dataset.threadId;
     const busy = focusedRepliesInFlight.has(id) || discussionRefreshInFlight.has(id);
     next.setAttribute('aria-disabled', String(busy));
@@ -3793,15 +3795,16 @@
     if (refresh) refresh.setAttribute('aria-disabled', String(busy));
     const hint = section.querySelector('.branch-help');
     if (hint) hint.textContent = available.length
-      ? 'Check next branch asks Reddit for replies to one comment. The number counts unchecked branches.'
+      ? 'Check one reply branch at a time.'
       : checked.size ? 'All available branches checked. You can recheck individual comments below.'
       : 'No individual reply branches are available to check.';
   }
 
   function discussionTools(section, thread) {
     const controls = element('div', 'comment-tools');
-    const label = element('label', 'comment-sort-label', 'Sort downloaded comments');
-    const select = element('select', 'comment-sort');
+    const label = element('label', 'comment-sort-label', 'Sort offline');
+    const select = element('select', 'select-control comment-sort');
+    select.setAttribute('aria-label', 'Sort downloaded comments');
     for (const [value, name] of [['source', 'Downloaded order'], ['top', 'Top score'], ['new', 'Newest'], ['old', 'Oldest'], ['replies', 'Most direct replies']]) {
       select.add(new Option(name, value));
     }
@@ -3813,8 +3816,6 @@
     });
     label.append(select);
     controls.append(label);
-    const note = element('span', 'comment-sort-note small muted');
-    controls.append(note);
     if (invoke) {
       const next = element('button', 'button secondary next-branch');
       next.type = 'button';
@@ -3828,7 +3829,7 @@
     }
     section.append(controls);
     if (section.querySelector('.discussion-refresh')) {
-      const help = element('p', 'small muted discussion-help', 'Refresh checks the main thread. ');
+      const help = element('p', 'small muted discussion-help', 'Refresh checks the main thread for new comments. ');
       help.append(element('span', 'branch-help'));
       section.append(help);
     }

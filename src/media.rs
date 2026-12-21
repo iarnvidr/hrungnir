@@ -191,9 +191,8 @@ fn streama_id(url: &url::Url) -> Result<&str, String> {
     }
     let path = url.path().trim_end_matches('/');
     let id = path.strip_prefix("/embed/").or_else(|| {
-        path.strip_suffix("/watch")?.strip_prefix("/en/").or_else(|| {
-            path.strip_suffix("/watch")?.strip_prefix('/')
-        })
+        let watch = path.strip_suffix("/watch")?;
+        watch.strip_prefix("/en/").or_else(|| watch.strip_prefix('/'))
     }).ok_or("Unsupported Streama video URL")?;
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return Err("Invalid Streama video identifier".into());
@@ -213,12 +212,49 @@ fn streama_video_url(bytes: &[u8]) -> Result<String, String> {
         .and_then(|name| name.strip_suffix(".mp4")).unwrap_or_default();
     if url.scheme() != "https" || url.host_str() != Some("s3.us-east-1.wasabisys.com")
         || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
-        || url.query().is_some() || url.fragment().is_some() || file.is_empty() || file.len() > 256
+        || url.fragment().is_some() || file.is_empty() || file.len() > 256
         || !file.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
     {
         return Err("Unexpected Streama player source".into());
     }
     Ok(url.to_string())
+}
+
+// The public player supplies a temporary URL. Stream it directly to the
+// unpublished staging directory. Never pass it to subprocesses or logs.
+pub(crate) async fn download_streama(
+    client: &reqwest::Client,
+    url: &url::Url,
+    target: &Path,
+) -> Result<bool, String> {
+    use tokio::io::AsyncWriteExt;
+    if !url.host_str().is_some_and(streama_host) {
+        return Ok(false);
+    }
+    let source = downloader_source(client, url).await?;
+    let mut response = client.get(&source).send().await.map_err(|e| e.without_url().to_string())?;
+    if !response.status().is_success() || response.url().as_str() != source {
+        return Err(format!("Streama clip is unavailable ({})", response.status()));
+    }
+    if response.content_length().is_some_and(|n| n > FILE_LIMIT) {
+        return Err("Media exceeds 128 MiB".into());
+    }
+    let mut output = tokio::fs::File::create(target).await.map_err(|e| e.to_string())?;
+    let mut prefix = Vec::with_capacity(12);
+    let mut size = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
+        size += chunk.len() as u64;
+        if size > FILE_LIMIT {
+            return Err("Media exceeds 128 MiB".into());
+        }
+        prefix.extend_from_slice(&chunk[..chunk.len().min(12 - prefix.len())]);
+        output.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    }
+    if prefix.get(4..8) != Some(&b"ftyp"[..]) {
+        return Err("Streama did not return an MP4 video".into());
+    }
+    output.flush().await.map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 pub(crate) async fn downloader_source(
@@ -890,6 +926,11 @@ pub async fn download(
             "media.start",
             serde_json::json!({"thread_id":thread.id,"index":index,"host":url.host_str()}),
         );
+        let clip = format!("asset-{index}.mp4");
+        if download_streama(&client, &url, &directory.join(&clip)).await? {
+            files.push(clip);
+            continue;
+        }
         let ext = url
             .path()
             .rsplit('.')
@@ -1106,10 +1147,12 @@ mod player_tests {
         let html = |s: &str| format!(r#"<video src="preview.mp4"></video><video id="playbob-video" src="{s}"></video>"#);
         assert_eq!(streama_video_url(html(src).as_bytes()).unwrap(), src);
         for other in [src.replace("guests", "private"), src.replace(".com/", ".com.example/"),
-            src.replace("https:", "http:"), src.replace("clip", "other/clip"), format!("{src}?q=1")] {
+            src.replace("https:", "http:"), src.replace("clip", "other/clip"), format!("{src}#frag")] {
             assert!(streama_video_url(html(&other).as_bytes()).is_err());
         }
         assert!(streama_video_url(b"<video src='preview.mp4'></video>").is_err());
+        let signed = html(&format!("{src}?a=1&amp;b=2"));
+        assert_eq!(streama_video_url(signed.as_bytes()).unwrap(), format!("{src}?a=1&b=2"));
     }
 
     #[test]

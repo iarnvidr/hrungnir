@@ -664,6 +664,9 @@ async fn acquire(
         )
         .await
         .map_err(|e| e.to_string())?;
+    if crate::media::download_streama(&client, url, &dir.join("video.mp4")).await? {
+        return Ok((format!("Streama clip {}", url.path()), format!("Saved video from {url}"), vec!["video.mp4".into()]));
+    }
     let source = crate::media::downloader_source(&client, &url).await?;
     let output = tokio::time::timeout(
         Duration::from_secs(180),
