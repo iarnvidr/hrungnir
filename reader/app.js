@@ -2627,7 +2627,8 @@
     if (!flat && invoke && Array.isArray(focusedIds) && focusedIds.includes(comment.id)) {
       actions.append(focusedReplyButton(thread.id, comment.id, children.length));
     }
-    if (!flat && comment.parent_id !== thread.id) {
+    // A reply with a missing parent is mounted at the root until repair.
+    if (!flat && (comment.source_parent_id || comment.parent_id) !== thread.id) {
       const parentButton = element('button', '', 'Preview parent');
       parentButton.type = 'button';
       parentButton.dataset.testid = `parent-${comment.id}`;
