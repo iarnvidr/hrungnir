@@ -23,6 +23,7 @@ fn main() {
             "fetch_link_previews",
             "fetch_thread",
             "video_stream_candidate",
+            "fetch_comment_video",
             "fetch_comment_page",
             "app_diagnostics",
             "trust_source_certificate",
