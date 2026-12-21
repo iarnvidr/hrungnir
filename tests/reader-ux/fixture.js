@@ -60,7 +60,7 @@
     configurable: true,
     get() { return this.dataset.uxStreamSrc || mediaSrc.get.call(this); },
     set(value) {
-      if (this.getAttribute('aria-label') === 'Reddit video stream player') this.dataset.uxStreamSrc = String(value);
+      if (this.getAttribute('aria-label') === 'Reddit video stream player' || this.classList.contains('comment-player')) this.dataset.uxStreamSrc = String(value);
       else mediaSrc.set.call(this, value);
     },
   });
@@ -238,6 +238,11 @@
         } else throw new Error('Unknown fixture cursor');
         if (search.holdPageReply) await new Promise(resolve => { search.releasePageReply = resolve; });
         return result;
+      }
+      if (command === 'fetch_comment_video') {
+        if (args.cached_only) return null;
+        if (args.comment_id === 't1_missing') throw new Error('Removed');
+        return {kind:'video', name:'asset-0.mp4', url:`http://127.0.0.1:8080/${'a'.repeat(64)}/t3_comment_article_clip/asset-0.mp4`};
       }
       if (command === 'fetch_comment_page') {
         if (search.holdCommentPage) await new Promise(resolve => { search.releaseCommentPage = resolve; });

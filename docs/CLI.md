@@ -29,11 +29,14 @@ hrungnir --cli cache settings 72
 hrungnir --cli doctor
 hrungnir --cli fetch-post https://www.reddit.com/r/soccer/comments/example/
 hrungnir --cli media fetch t3_example
+hrungnir --cli media fetch t3_example t1_comment
 hrungnir --cli media status
 hrungnir --cli media status t3_example
 ```
 
 ## Download post media
+
+Supply a comment ID to download a Reddit video captured from that specific comment. The clip has its own cache entry so the post’s gallery stays intact. A comment captured before 0.6.26 may need a discussion refresh to recover the video address.
 
 `media fetch POST_ID` runs the reader’s media downloader on one already cached post and returns its local assets. A valid cached copy is reused. This uses the ordinary media cache and does not pin the clip or add a Library item. Run `fetch-post` first to acquire the discussion. Use `library save-media POST_ID` to keep a separate offline copy.
 

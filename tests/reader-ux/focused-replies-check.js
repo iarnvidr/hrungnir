@@ -570,15 +570,22 @@ async (page) => {
   await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
   await page.evaluate(() => window.__ux.releasePost('t3_article'));
   await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_more99"]'));
+  await page.evaluate(() => document.querySelector('[data-comment-id="t1_clip"]').scrollIntoView({block:'center'}));
+  await page.waitForFunction(() => document.querySelector('.comment-video video'));
   assert(await page.evaluate(() => document.querySelector('#discussion-comments .comments-header').textContent === '103 downloaded' &&
     !document.querySelector('[data-testid="parent-t1_clip"]') && document.querySelector('[data-testid="parent-t1_child"]') !== null),
     'stale source count or redundant post-level parent preview');
   assert(await page.evaluate(() => {
     const clip = document.querySelector('[data-comment-id="t1_clip"]');
-    return clip.querySelector('a.comment-video')?.href.endsWith('/comments/article/_/clip/') &&
+    const video = clip.querySelector('.comment-video video');
+    const request = window.__ux.calls.find(c => c.command === 'fetch_comment_video');
+    return video?.controls && video.playsInline && !video.autoplay &&
+      video.src.endsWith('/t3_comment_article_clip/asset-0.mp4') &&
+      request?.args.post_id === 't3_article' && request.args.comment_id === 't1_clip' &&
+      !('url' in request.args) && !clip.querySelector('a.comment-video') &&
       !clip.textContent.includes('stroke-dashoffset') && !clip.textContent.includes('View in app') &&
       document.querySelector('[data-comment-id="t1_code"] .comment-body').innerText.includes('stroke-dasharray');
-  }), 'replace cached player failures with a permalink and retain authored CSS');
+  }), 'recover old player failures inline, preserve replies and retain authored CSS');
   assert(await page.evaluate(() => {
     const calls = window.__ux.calls.length;
     const select = document.querySelector('.comment-sort');

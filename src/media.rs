@@ -7,7 +7,7 @@ use std::time::Duration;
 const FILE_LIMIT: u64 = 128 * 1024 * 1024;
 const CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 pub(crate) const VIDEO_FORMAT: &str =
-    "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=mp4]/b[ext=mp4]/best";
+    "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=mp4]/b[ext=mp4]/best/bv[ext=mp4]";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MediaAsset {
@@ -51,6 +51,60 @@ fn reddit_video_manifest(value: &str) -> Option<url::Url> {
     url.set_path(&path);
     url.set_fragment(None);
     Some(url)
+}
+
+// Comment players can use /link/<post>/asset/<clip>/... as well as /<clip>/...
+// Keep the full path and player parameters. A first-segment-only URL loses the clip.
+pub(crate) fn comment_video_source(value: &str) -> Option<String> {
+    if value.len() > 2048 || value.contains('\\') || value.contains("/../") {
+        return None;
+    }
+    let mut url = url::Url::parse(value).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("v.redd.it")
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let mut parts: Vec<_> = url.path().trim_end_matches('/').strip_prefix('/')?.split('/').collect();
+    let file = parts.last().copied()?;
+    let has_file = matches!(file, "HLSPlaylist.m3u8" | "DASHPlaylist.mpd")
+        || (file.ends_with(".mp4") && file.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)));
+    if has_file {
+        parts.pop();
+    }
+    let valid_id = |s: &str| !s.is_empty() && s.len() <= 64
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    match parts.as_slice() {
+        [id] if *id != "link" && valid_id(id) => {}
+        ["link", post, "asset", id] if valid_id(post) && valid_id(id) => {}
+        _ => return None,
+    }
+    if !has_file {
+        let path = format!("{}/HLSPlaylist.m3u8", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+    }
+    Some(url.into())
+}
+
+/// Project a single captured comment into the ordinary bounded media cache.
+/// The UI supplies only IDs. Never let a comment replace its post's gallery.
+pub fn comment_video(mut post: Thread, comment_id: &str) -> Result<Thread, String> {
+    let short = |s: &str, prefix: &str| s.strip_prefix(prefix).is_some_and(|id|
+        !id.is_empty() && id.len() <= 29 && id.bytes().all(|c| c.is_ascii_alphanumeric()));
+    if !short(&post.id, "t3_") || !short(comment_id, "t1_")
+        || !matches!(post.source.as_deref(), Some("browser" | "proxy"))
+    {
+        return Err("Invalid Reddit video comment".into());
+    }
+    let source = post.comments.iter().find(|c| c.id == comment_id)
+        .and_then(|c| c.video_url.as_deref()).and_then(comment_video_source)
+        .ok_or("Refresh the discussion to recover this video")?;
+    post.id = format!("t3_comment_{}_{}", &post.id[3..], &comment_id[3..]);
+    post.link_url = None;
+    post.media_urls = vec![source];
+    post.comments.clear();
+    Ok(post)
 }
 
 fn source_identity(value: &str) -> String {
@@ -1133,6 +1187,20 @@ mod eviction_order_tests {
 #[cfg(test)]
 mod player_tests {
     use super::*;
+
+    #[test]
+    fn reddit_comment_video_preserves_nested_asset_paths() {
+        let base = "https://v.redd.it/link/abc123/asset/xyz987";
+        let manifest = format!("{base}/HLSPlaylist.m3u8");
+        assert_eq!(comment_video_source(base).unwrap(), manifest);
+        let signed = format!("{manifest}?f=sd,subsAll&v=1");
+        assert_eq!(comment_video_source(&signed).unwrap(), signed);
+        for bad in ["https://v.redd.it/link", "https://v.redd.it/link/post/asset/",
+            "https://v.redd.it.example/abc", "https://user@v.redd.it/abc", "http://v.redd.it/abc",
+            "https://v.redd.it:8443/abc", "https://v.redd.it/abc/file.html"] {
+            assert!(comment_video_source(bad).is_none());
+        }
+    }
 
     #[test]
     fn streama_only_uses_the_embedded_player_and_public_clip_bucket() {
