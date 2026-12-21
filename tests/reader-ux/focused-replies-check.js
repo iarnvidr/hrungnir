@@ -317,8 +317,22 @@ async (page) => {
     await page.locator('#search-scope').selectOption('cache');
     await page.locator('#header-search-submit').click();
     await page.waitForFunction(() => document.querySelector('#thread-list .cache-search-hit'));
+    if (refreshFirst) await page.evaluate(() => {
+      const schedule = window.requestAnimationFrame;
+      window.requestAnimationFrame = callback => {
+        window.requestAnimationFrame = schedule;
+        window.__delayedCommentJump = callback;
+        return 0;
+      };
+    });
     await page.locator('#thread-list .cache-search-hit').click();
     await page.waitForFunction(() => document.querySelector('#connection-status')?.textContent.includes('Opened cached post') && document.querySelector('[data-testid="focused-replies-t1_parent"]'));
+    if (refreshFirst) assert(await page.evaluate(() => {
+      const button = document.querySelector('.discussion-refresh');
+      button.focus();
+      window.__delayedCommentJump(performance.now());
+      return document.activeElement === button;
+    }), 'deferred comment navigation took focus from Refresh');
     await page.evaluate(() => {
       const search = window.__ux.search;
       search.focusedCommentIds = [];

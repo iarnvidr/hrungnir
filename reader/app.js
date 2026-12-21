@@ -3349,9 +3349,14 @@
     const visit = searchVisitGeneration;
     const operation = operationSequence;
     if (sharedAnchor && anchor === thread.id) ui.view.focus({ preventScroll: true });
+    const focusAtSchedule = document.activeElement;
     if (anchor && anchor !== thread.id) requestAnimationFrame(() => {
       if (ui.readerPanel.hidden || ui.view.hidden || activeId !== thread.id || visit !== searchVisitGeneration ||
           operation !== operationSequence || anchorGeneration !== explicitAnchorGeneration) return;
+      // The user can reach a control before the deferred anchor scroll runs.
+      // Do not move focus in the middle of its keyboard or pointer activation.
+      const focused = document.activeElement;
+      if (focused !== focusAtSchedule && focused?.matches('button, input, select, textarea, a, summary, [contenteditable="true"]')) return;
       // Discussion refresh can replace the comment section within the same visit.
       const selector = `[data-comment-id="${CSS.escape(anchor)}"]`;
       let target = ui.view.querySelector(selector);
