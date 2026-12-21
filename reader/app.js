@@ -3269,6 +3269,12 @@
     $('#index-filter').addEventListener('input', () => syncReadingIndex(true));
     $('#index-filter').addEventListener('keydown', e => {
       if (e.key === 'Enter' && readingMatch.length) readFromFeed(readingMatch[0].id);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        $('#index-filter').value = '';
+        syncReadingIndex(true);
+        ui.view.focus({preventScroll:true});
+      }
     });
     for (const [id, selector] of [['jump-post', 'h1'], ['jump-comments', '#discussion-comments']]) {
       $('#' + id).addEventListener('click', () => {

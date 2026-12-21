@@ -122,11 +122,22 @@ async (page) => {
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('#reading-index').hidden &&
     !document.querySelector('#reader-panel').hidden);
+  await page.evaluate(() => window.__ux.emit('tab-shortcut', 'settings'));
+  await page.locator('#subreddit-tabs-layout').selectOption('horizontal');
+  await page.locator('#post-tabs-layout').selectOption('vertical');
+  await page.locator('#settings-close').click();
+  await page.locator('#focus-reading').click();
+  assert(await page.evaluate(() => ['.workspace-tabs', '.rail', '.masthead'].every(s =>
+    !document.querySelector(s).getClientRects().length)), 'alternate orientation obscured focus mode');
+  await page.locator('#focus-reading').click();
+  await page.waitForFunction(() => document.querySelector('.rail').getClientRects().length &&
+    document.querySelector('.workspace-tabs').getClientRects().length);
   const before = await page.evaluate(() => window.__ux.calls.filter(c=>c.command === 'fetch_thread').length);
   await page.locator('#index-filter').fill('episode discussion');
   assert(await page.locator('.index-post').count() === 1 && await page.evaluate(n =>
     window.__ux.calls.filter(c=>c.command === 'fetch_thread').length === n, before), 'filter changed the source');
-  await page.locator('#index-filter').fill('');
+  await page.locator('#index-filter').press('Escape');
+  assert(await page.locator('.index-post').count() === 28, 'clearing index filter lost the original feed');
   await page.locator('#next-post').click();
   await page.waitForFunction(() => window.__ux.posts.has('t3_video'));
   await page.evaluate(() => window.__ux.releasePost('t3_video'));
