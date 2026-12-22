@@ -24,6 +24,7 @@ fn main() {
             "fetch_thread",
             "video_stream_candidate",
             "fetch_comment_video",
+            "fetch_comment_listing",
             "fetch_comment_page",
             "app_diagnostics",
             "trust_source_certificate",

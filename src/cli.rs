@@ -22,6 +22,7 @@ const HELP: &str = "Hrungnir --cli [--data-dir DIR] COMMAND\n\
   search-reddit QUERY [--subreddit NAME] [--sort relevance|new|top|comments] [--period PERIOD]\n\
   search-web QUERY [--subreddit NAME]  (send to DuckDuckGo for Reddit discussions)\n\
   fetch-post REDDIT_POST_URL  (open the post and cache available comments)\n\
+  fetch-comments REDDIT_POST_URL [--sort more|top|new|old|controversial|best] [--branches 0..8]\n\
   media status [POST_ID] | media fetch POST_ID [COMMENT_ID]  (download post or comment media)\n\
   diagnostics export FILE.zip\n\
 Live Reddit commands use the native Tauri/WKWebView worker; `search QUERY` stays local.\n\

@@ -596,7 +596,7 @@ async (page) => {
       return document.querySelector('.comment-list').firstElementChild.dataset.commentId;
     };
     return first('top') === 't1_code' && first('old') === 't1_clip' && first('new') === 't1_code' &&
-      first('replies') === 't1_clip' && first('source') === 't1_clip' &&
+      first('replies') === 't1_clip' && !select.textContent.includes('Downloaded order') &&
       clip.contains(document.querySelector('[data-comment-id="t1_child"]')) && calls === window.__ux.calls.length;
   }), 'offline comment sorting should preserve reply subtrees without fetching');
   await page.screenshot({path:'artifacts/reader-ux/reader-comments.png'});
@@ -644,5 +644,50 @@ async (page) => {
   assert(await page.evaluate(() => document.querySelector('.next-branch').hidden &&
     document.querySelector('.discussion-refresh-status').textContent.includes('Loaded 1 reply')),
     'header check should report the number of replies and advance past the checked branch');
+
+  // One action should merge multiple Reddit rankings with duplicates, allow
+  // cancellation, and leave the first successful result readable on error.
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  await page.evaluate(() => {
+    const search = window.__ux.search;
+    const first = {id:'t1_first', parent_id:'t3_article', score:3, body:'First'};
+    const second = {id:'t1_second', parent_id:'t3_article', score:9, body:'Popular'};
+    const nested = {id:'t1_third', parent_id:'t1_first', score:100, body:'Nested'};
+    search.comments = [first];
+    search.holdRanking = true;
+    search.rankingPages = [[second,first], [second,first,nested]];
+  });
+  await page.locator('[data-thread-id="t3_article"] .thread-open').click();
+  await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
+  await page.evaluate(() => window.__ux.releasePost('t3_article'));
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_first"]'));
+  await page.evaluate(() => { window.__ux.firstComment = document.querySelector('[data-comment-id="t1_first"]'); });
+  await page.locator('.next-branch').click();
+  await page.waitForFunction(() => typeof window.__ux.search.releaseRanking === 'function');
+  assert(await page.locator('.next-branch').innerText() === 'Stop', 'missing batch stop action');
+  await page.locator('.next-branch').click();
+  await page.evaluate(() => {
+    window.__ux.search.holdRanking = false;
+    window.__ux.search.releaseRanking();
+  });
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status').textContent.includes('Stopped'));
+  assert(await page.evaluate(() => document.querySelector('.comments-header').textContent === '2 of 3 downloaded' &&
+    document.querySelector('.comment-list').firstElementChild.dataset.commentId === 't1_second' &&
+    window.__ux.calls.filter(c => c.command === 'fetch_comment_listing').length === 1), 'stop failed to retain the first page in score order');
+  await page.evaluate(() => { window.__ux.search.failRanking = true; });
+  await page.locator('.next-branch').click();
+  await page.waitForFunction(() => document.querySelector('.discussion-refresh-status').textContent.includes('Kept 2 comments'));
+  await page.evaluate(() => { window.__ux.search.failRanking = false; });
+  await page.locator('.next-branch').click();
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_third"]'));
+  assert(await page.evaluate(() => {
+    const calls = window.__ux.calls.filter(c => c.command === 'fetch_comment_listing');
+    return calls.map(c => c.args.sort).join(',') === 'top,new,new' &&
+      document.querySelectorAll('.comment-list .comment').length === 3 &&
+      window.__ux.firstComment.contains(document.querySelector('[data-comment-id="t1_third"]')) &&
+      document.querySelector('.next-branch').hidden;
+  }), 'retry lost nesting, duplicated rows, or repeated a completed page');
   return {passed:['native focused-comment eligibility','wrong-branch response non-mutation','held same-reader round-trip stale completion','native committed reply replay with added zero','atomic source-parent repair and refresh/reopen/replay']};
 }

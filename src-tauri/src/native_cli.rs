@@ -6,6 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Manager};
 
 pub enum Command {
+    Comments { url: String, id: String, sort: String, branches: usize },
     FetchPost { url: String },
     FeedSearch {
         query: String,
@@ -122,6 +123,30 @@ pub fn dispatch(args: &[String], running_supported: bool) -> Result<Mode, String
         reddit_offline::web_search::search_url(&query, subreddit.as_deref(), false)?;
         return Ok(Mode::WebSearch { query, subreddit });
     }
+    if verb == "fetch-comments" {
+        let Some((url, options)) = args.split_first() else {
+            return Err("Usage: fetch-comments REDDIT_POST_URL [--sort SORT] [--branches 0..8]".into());
+        };
+        let link = reddit_offline::web_search::discussion(url, None)
+            .filter(|link| link.anchor.is_none()).ok_or("Expected a Reddit discussion URL")?;
+        let id = link.id.ok_or("Missing post id")?;
+        let mut sort = None;
+        let mut branches = None;
+        for pair in options.chunks(2) {
+            match pair {
+                [flag, value] if flag == "--sort" && sort.is_none()
+                    && (value == "more" || reddit_offline::browsing::comment_sort_query(value).is_some()) => {
+                    sort = Some(value.clone());
+                }
+                [flag, value] if flag == "--branches" && branches.is_none() => {
+                    branches = Some(value.parse::<usize>().ok().filter(|n| *n <= 8).ok_or("Use 0 to 8 branches")?);
+                }
+                _ => return Err("Unknown or repeated comment download option".into()),
+            }
+        }
+        let command = Command::Comments { url: link.url, id, sort: sort.unwrap_or_else(|| "more".into()), branches: branches.unwrap_or(0) };
+        return Ok(Mode::Live(Request { data_dir, command }));
+    }
     if verb == "fetch-post" {
         let [url] = args else { return Err("Usage: fetch-post REDDIT_POST_URL".into()) };
         let link = reddit_offline::web_search::discussion(url, None).ok_or("Expected a Reddit post URL")?;
@@ -229,8 +254,45 @@ pub async fn search_web(query: String, subreddit: Option<String>) -> i32 {
     exit_code(success)
 }
 
+async fn download_comments(
+    browser: &Arc<Browser>, url: &str, id: &str, sort: &str, branches: usize,
+) -> Result<reddit_offline::desktop::Snapshot, String> {
+    let sorts = if sort == "more" { vec!["top", "new", "old", "controversial", "best"] } else { vec![sort] };
+    for ranking in sorts {
+        crate::acquire_comment_listing(browser, id, ranking, Some(url)).await?;
+        let post = browser.store.read(id).map_err(|e| e.to_string())?.ok_or("Missing discussion")?;
+        eprintln!("comments: sort={ranking} cached={}", post.comments.len());
+        if post.comment_count.is_some_and(|n| n as usize <= post.comments.len()) { break; }
+    }
+    let (page, owners) = browser.store.selected_thread_snapshot(id).map_err(|e| e.to_string())?;
+    let post = page.threads.first().ok_or("Missing discussion")?;
+    let owners: std::collections::HashSet<_> = owners.into_iter().collect();
+    eprintln!("comments: eligible={}", owners.len());
+    if branches == 0 || owners.is_empty() { return Ok(page); }
+    let mut failures = 0;
+    for comment in post.comments.iter().filter(|c| owners.contains(&c.id)).take(branches) {
+        match browser.fetch_comment_page(id.to_owned(), comment.id.clone()).await {
+            Ok(result) => {
+                eprintln!("comments: added={}", result.added);
+                failures = 0;
+                if result.thread.comment_count.is_some_and(|n| n as usize <= result.thread.comments.len()) { break; }
+            }
+            Err(error) => {
+                eprintln!("Comment branch failed: {error}");
+                failures += 1;
+                if failures >= 2 { break; }
+            }
+        }
+    }
+    browser.store.selected_thread_snapshot(id).map(|(snapshot, _)| snapshot).map_err(|e| e.to_string())
+}
+
 pub async fn run(app: AppHandle, browser: Arc<Browser>, request: Request) {
     let (verb, requested, result) = match request.command {
+        Command::Comments { url, id, sort, branches } => {
+            let result = download_comments(&browser, &url, &id, &sort, branches).await;
+            ("fetch-comments", json!({"url":url,"sort":sort,"branches":branches}), result)
+        }
         Command::FetchPost { url } => {
             let result = crate::open_link_post(app.state(), app.state(), url.clone()).await;
             ("fetch-post", json!({"url":url}), result.map(|download| download.snapshot))
@@ -427,6 +489,18 @@ mod tests {
         for count in ["0", "21", "many"] {
             let args = ["fetch-reddit".into(), "soccer".into(), "--pages".into(), count.into()];
             assert!(dispatch(&args, cfg!(unix)).is_err());
+        }
+    }
+
+    #[test]
+    fn comment_cli_accepts_only_bounded_rankings_and_post_addresses() {
+        let url = "https://reddit.com/r/rust/comments/abc123/title/";
+        let args = ["fetch-comments",url,"--sort","new","--branches","3"].map(String::from);
+        assert!(matches!(live(&args).command, Command::Comments { sort, branches:3, .. } if sort == "new"));
+        for args in [vec!["fetch-comments", url, "--sort", "new&limit=1000"],
+            vec!["fetch-comments", url, "--branches", "9"], vec!["fetch-comments", url, "--sort"],
+            vec!["fetch-comments","https://reddit.com/r/rust/comments/abc123/title/c1/"]] {
+            assert!(dispatch(&args.into_iter().map(String::from).collect::<Vec<_>>(), true).is_err());
         }
     }
 
