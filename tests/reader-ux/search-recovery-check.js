@@ -137,8 +137,8 @@ async (page) => {
   await page.locator('.thread-open').first().click();
   await page.waitForFunction(() => window.__ux.posts.has('t3_article'));
   await page.evaluate(() => window.__ux.releasePost('t3_article'));
-  await page.waitForFunction(() => document.querySelector('.comments-header')?.textContent === '3 comments · 1 downloaded');
-  assert((await page.locator('.partial-comments-note').innerText()).includes('Downloaded 1 of 3 comments'), 'partial discussion does not explain the loaded-vs-source count');
+  await page.waitForFunction(() => document.querySelector('.comments-header')?.textContent === '1 of 3 downloaded');
+  assert((await page.locator('.next-branch').innerText()) === 'Download more', 'partial discussion must offer a download action');
   assert(!(await page.locator('#thread-view').innerText()).includes('No comments yet'), 'partial discussion claimed no comments exist');
   await page.locator('#tab-browse').click();
   if (!(await page.evaluate(() => window.__ux.search.pageCalls.length))) await page.locator('#listing-load-more').click();
@@ -176,7 +176,7 @@ async (page) => {
   assert(await page.locator('.thread-item[data-thread-id="t3_article"] .thread-comment-count').innerText() === '30 comments', 'listing summary did not refresh the existing post source comment total');
   assert(await page.evaluate(() => window.scrollY) === 0, 'appending a page moved the current scroll position');
   await page.locator('.thread-item[data-thread-id="t3_article"] .thread-open').click();
-  await page.waitForFunction(() => document.querySelector('.comments-header')?.textContent === '30 comments · 1 downloaded');
+  await page.waitForFunction(() => document.querySelector('.comments-header')?.textContent === '1 of 30 downloaded');
   assert((await page.locator('#discussion-comments').innerText()).includes('A useful discussion, available before the video finishes.'), 'summary update discarded the previously downloaded comment body');
   await page.locator('#tab-browse').click();
   assert((await page.locator('#listing-pagination-status').innerText()).includes('Scroll to load more'), 'continuation state is not announced');
@@ -242,7 +242,7 @@ async (page) => {
     window.__ux.search.refreshedMediaUrls = ['https://v.redd.it/updated/clip.mp4'];
   });
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => document.querySelector('.comments-header')?.textContent === '8 comments · 2 downloaded');
+  await page.waitForFunction(() => document.querySelector('.comments-header')?.textContent === '2 of 8 downloaded');
   await page.waitForFunction(() => window.__ux.search.streamCandidateCalls.filter(call => call.id === 't3_video').length > window.__ux.search.candidateCallsBeforeRefresh);
   assert((await page.locator('#thread-view').innerText()).includes('A newly downloaded reply.'), 'discussion refresh did not show new comments');
   assert(await page.evaluate(() => document.querySelector('#thread-view video') === window.__ux.videoBeforeRefresh), 'successful discussion refresh remounted the video player');

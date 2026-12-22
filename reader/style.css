@@ -918,9 +918,13 @@ body {
 .comment-tools { margin-top: .6em; }
 .comment-sort-label { font-weight: 600; }
 .comment-sort { min-width: 0; max-width: 100%; font: inherit; }
-.comment-tools .next-branch { margin-inline-start: auto; }
-.discussion-help { margin: .4em 0; }
-.discussion-comments .partial-comments-note { background: none; border: 0; padding: 0; margin: .4em 0; }
+.discussion-title { font: inherit; font-size: 1.12em; font-weight: 700; margin: 0; }
+.discussion-comments .comments-header { font: inherit; font-size: .9em; text-transform: none; border: 0; padding: 0; }
+.comment-tools .sort-explanation { flex: 1 1 16rem; }
+.comment-tools { margin-bottom: .75em; }
+.discussion-comments .next-branch[hidden] { display: none; }
+.discussion-comments .discussion-refresh-status { margin-block: .6em; }
+.discussion-comments [aria-disabled="true"] { opacity: .65; }
 @media (pointer: coarse) {
   .comment-list .comment-actions button, .map-tools .button { min-height: 44px; }
 }

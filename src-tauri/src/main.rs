@@ -1271,6 +1271,36 @@ async fn fetch_comment_video(
         .ok_or_else(|| "Reddit did not provide a playable video".into())
 }
 
+// Fetch one ranking per request so callers can report progress and stop between
+// pages. Native detail capture merges unique IDs with retained comments.
+async fn acquire_comment_listing(
+    browser: &Arc<browser::Browser>, id: &str, sort: &str, initial: Option<&str>,
+) -> Result<(), String> {
+    let _guard = browser.gate.lock().await;
+    let stored = browser.store.read(id).map_err(|e| e.to_string())?;
+    let permalink = match initial {
+        Some(link) => link,
+        None => stored.as_ref()
+            .filter(|p| p.id == id && matches!(p.source.as_deref(), Some("browser" | "proxy")))
+            .and_then(|p| p.permalink.as_deref()).ok_or("Original discussion is unavailable")?,
+    };
+    let url = reddit_offline::browsing::sorted_discussion(permalink, id, sort)
+        .map_err(|e| e.to_string())?;
+    browser.acquire(url, true).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn fetch_comment_listing(
+    browser: State<'_, Arc<browser::Browser>>,
+    store: State<'_, DesktopStore>,
+    media: State<'_, MediaStore>,
+    id: String,
+    sort: String,
+) -> Result<ThreadDownload<SelectedThreadSnapshot>, String> {
+    acquire_comment_listing(browser.inner(), &id, &sort, None).await?;
+    open_cached_thread(store, media, id).await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn fetch_comment_page(
     browser: State<'_, Arc<browser::Browser>>,
@@ -1848,6 +1878,7 @@ fn main() {
             web_links::fetch_link_previews,
             fetch_thread,
             fetch_comment_video,
+            fetch_comment_listing,
             fetch_comment_page,
             video_stream_candidate,
             app_diagnostics,

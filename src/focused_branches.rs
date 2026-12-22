@@ -67,7 +67,7 @@ impl Observation {
         browsing::strip_challenge_params(&mut actual);
         if actual.host_str() != Some("www.reddit.com")
             || actual.path() != raw_path
-            || actual.query().is_some()
+            || actual.query().is_some_and(|query| !browsing::comment_sort_request(query))
             || detail_address(&actual, thread).is_none()
             || community(thread).is_none()
         {

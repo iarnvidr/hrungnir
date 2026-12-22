@@ -244,9 +244,18 @@
         if (args.comment_id === 't1_missing') throw new Error('Removed');
         return {kind:'video', name:'asset-0.mp4', url:`http://127.0.0.1:8080/${'a'.repeat(64)}/t3_comment_article_clip/asset-0.mp4`};
       }
+      if (command === 'fetch_comment_listing') {
+        if (search.holdRanking) await new Promise(resolve => { search.releaseRanking = resolve; });
+        if (search.failRanking) throw new Error('Comments temporarily unavailable');
+        const page = search.rankingPages.shift();
+        if (!page) throw new Error('Unexpected discussion request');
+        const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: page };
+        return {snapshot:{...snap([thread]), focused_comment_ids: []}, media:[]};
+      }
       if (command === 'fetch_comment_page') {
         if (search.holdCommentPage) await new Promise(resolve => { search.releaseCommentPage = resolve; });
         search.completedCommentPages++;
+        if (search.emptyBranch === args.comment_id) throw new Error('Focused response had no usable descendants');
         return structuredClone(search.commentPage);
       }
       if (command === 'fetch_thread') {

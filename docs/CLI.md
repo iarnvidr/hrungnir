@@ -28,11 +28,16 @@ hrungnir --cli groups put "$HOME/Desktop/football-group.json"
 hrungnir --cli cache settings 72
 hrungnir --cli doctor
 hrungnir --cli fetch-post https://www.reddit.com/r/soccer/comments/example/
+hrungnir --cli fetch-comments https://www.reddit.com/r/soccer/comments/example/ --sort more --branches 6
 hrungnir --cli media fetch t3_example
 hrungnir --cli media fetch t3_example t1_comment
 hrungnir --cli media status
 hrungnir --cli media status t3_example
 ```
+
+## Download comments
+
+`fetch-comments` fetches public Reddit discussion pages and merges them by comment ID. The default `--sort more` requests Top, New, Old, Controversial and Best, stopping if the saved count reaches the reported total. Pass `--sort top`, `new`, `old`, `controversial` or `best` to request a single ranking. The optional `--branches N` also checks up to eight reply threads witnessed in the last response. Each completed request is saved before the next starts. Use `read POST_ID` for offline access. Reddit may return only a subset of its reported count.
 
 ## Download post media
 

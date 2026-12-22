@@ -2,6 +2,43 @@ use crate::{Result, Thread};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+/// Only these server-side rankings are generated for a discussion download.
+/// Keep URLs used for cache identity and comment permalinks query-free.
+pub fn comment_sort_query(sort: &str) -> Option<&'static str> {
+    match sort {
+        "top" => Some("sort=top&limit=500"),
+        "new" => Some("sort=new&limit=500"),
+        "old" => Some("sort=old&limit=500"),
+        "controversial" => Some("sort=controversial&limit=500"),
+        "best" => Some("sort=confidence&limit=500"),
+        _ => None,
+    }
+}
+
+pub fn comment_sort_request(query: &str) -> bool {
+    ["top", "new", "old", "controversial", "best"]
+        .iter().any(|sort| comment_sort_query(sort) == Some(query))
+}
+
+pub fn sorted_discussion(input: &str, id: &str, sort: &str) -> Result<String> {
+    let link = crate::app_links::parse(input)
+        .filter(|link| link.kind == "post" && link.id.as_deref() == Some(id) && link.anchor.is_none())
+        .ok_or("Expected the original Reddit discussion URL")?;
+    let query = comment_sort_query(sort).ok_or("Unknown Reddit comment sort")?;
+    Ok(format!("{}?{query}", link.url))
+}
+
+#[test]
+fn discussion_download_is_bound_to_the_post_and_a_fixed_query() {
+    let link = "https://www.reddit.com/r/rust/comments/abc123/story/";
+    assert_eq!(sorted_discussion(&format!("{link}?utm_source=test"), "t3_abc123", "new").unwrap(),
+        format!("{link}?sort=new&limit=500"));
+    assert!(sorted_discussion(link, "t3_other", "top").is_err());
+    assert!(sorted_discussion(link, "t3_abc123", "top&x=y").is_err());
+    assert!(sorted_discussion(&format!("{link}commentid/"), "t3_abc123", "new").is_err());
+    assert!(!comment_sort_request("sort=old&limit=500&extra=1"));
+}
+
 pub fn comments_ready(thread: &Thread) -> bool {
     thread.comments_status.as_deref() != Some("not_loaded")
         && (!thread.comments.is_empty()

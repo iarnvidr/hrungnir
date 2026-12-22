@@ -327,6 +327,20 @@ impl Progress {
         // redefine the initial search. `actual` is the parsed capture URL,
         // with Reddit's challenge fields already removed by the parser.
         let requested: Url = self.page_scope.parse().map_err(|_| "Invalid acquisition scope")?;
+        if requested.path().contains("/comments/")
+            && requested.query().is_some_and(reddit_offline::browsing::comment_sort_request)
+        {
+            let identity = |url: &Url| {
+                let mut url = url.clone();
+                url.set_query(None);
+                reddit_offline::app_links::parse(url.as_str())
+                    .filter(|link| link.kind == "post" && link.anchor.is_none())
+                    .map(|link| (link.subreddit.to_ascii_lowercase(), link.id))
+            };
+            if identity(&requested).is_none() || identity(&requested) != identity(actual) {
+                return Err("Reddit returned a different discussion".into());
+            }
+        }
         if !reddit_offline::browsing::search_path(requested.path()) {
             return commit();
         }
