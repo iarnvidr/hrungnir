@@ -255,6 +255,7 @@
       if (command === 'fetch_comment_page') {
         if (search.holdCommentPage) await new Promise(resolve => { search.releaseCommentPage = resolve; });
         search.completedCommentPages++;
+        if (search.emptyBranch === args.comment_id) throw new Error('Focused response had no usable descendants');
         return structuredClone(search.commentPage);
       }
       if (command === 'fetch_thread') {

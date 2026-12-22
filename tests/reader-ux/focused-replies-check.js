@@ -557,7 +557,8 @@ async (page) => {
   await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
   await page.evaluate(() => {
     const search = window.__ux.search;
-    search.focusedCommentIds = ['t1_clip'];
+    search.focusedCommentIds = ['t1_clip', 't1_code'];
+    search.emptyBranch = 't1_code';
     search.comments = [
       {id:'t1_clip', parent_id:'t3_article', author:'Gardener', body:'.buffering-track-fill { stroke-dasharray: 100; stroke-dashoffset: 50; } Sorry, something went wrong when loading this video. View in app'},
       {id:'t1_child', parent_id:'t1_clip', author:'Fern', body:'A grow light helped my plants through winter.'},
@@ -640,8 +641,10 @@ async (page) => {
       comments:[...search.comments, {id:'t1_added', parent_id:'t1_clip', body:'Another tip.'}]}, added:1};
   });
   await page.locator('.next-branch').click();
-  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_added"]'));
+  await page.waitForFunction(() => document.querySelector('[data-comment-id="t1_added"]') &&
+    window.__ux.search.completedCommentPages === 2);
   assert(await page.evaluate(() => document.querySelector('.next-branch').hidden &&
+    !document.querySelector('.discussion-refresh-status').classList.contains('error') &&
     document.querySelector('.discussion-refresh-status').textContent.includes('Loaded 1 reply')),
     'header check should report the number of replies and advance past the checked branch');
 

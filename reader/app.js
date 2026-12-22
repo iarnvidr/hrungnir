@@ -3005,8 +3005,7 @@
         collapse.setAttribute('aria-expanded', String(!collapsed));
         parentChildren.hidden = collapsed;
       }
-      if (!checkedBranches.has(discussion)) checkedBranches.set(discussion, new Set());
-      checkedBranches.get(discussion).add(commentId);
+      markBranchChecked(discussion, commentId);
       orderComments(discussion, thread);
       if (repairs.size || discussion.dataset.sorted) {
         if (discussion.contains(active)) {
@@ -3021,6 +3020,13 @@
       showReplyStatus(accepted.length ? `Loaded ${accepted.length} ${accepted.length === 1 ? 'reply' : 'replies'}.` : 'No new replies were returned.');
       return accepted.length;
     } catch (error) {
+      if (ownsDiscussion() && fromHeader && String(error).includes('Focused response had no usable descendants')) {
+        // Reddit sometimes returns only unrelated comments. Keep rejecting
+        // that page, but advance the batch. Manual retry remains available.
+        markBranchChecked(discussion, commentId);
+        showReplyStatus('No additional replies available.');
+        return 0;
+      }
       if (ownsDiscussion()) showReplyStatus(`Could not load replies: ${explainError(error)}`, true);
     } finally {
       if (focusedRepliesInFlight.get(postId) === flight) {
@@ -3824,7 +3830,9 @@
     const mode = select.value = selected?.value || (scores ? 'top' : dates ? 'new' : 'replies');
     const summary = section.querySelector('.sort-explanation');
     const description = { top: 'Highest score first', new: 'Newest first', old: 'Oldest first', replies: 'Most direct replies first' }[mode];
-    if (summary) summary.textContent = description + ' among downloaded comments. Replies stay with their parent.';
+    const missing = [!scores && 'scores', !dates && 'dates'].filter(Boolean).join(' and ');
+    if (summary) summary.textContent = description + ' among downloaded comments. Replies stay with their parent.' +
+      (missing && comments.length ? ' Refresh to check for missing ' + missing + '.' : '');
     select.title = !scores || !dates
       ? 'Refresh the thread to check for missing scores or dates.' : 'Comments with missing values sort last.';
     section.dataset.sorted = mode;
@@ -3862,6 +3870,11 @@
   const checkedRankings = new WeakMap();
   const commentDownloads = new Map();
   const rankings = { top: 'top comments', new: 'newest comments', old: 'oldest comments', controversial: 'controversial comments', best: 'best comments' };
+
+  function markBranchChecked(section, id) {
+    if (!checkedBranches.has(section)) checkedBranches.set(section, new Set());
+    checkedBranches.get(section).add(id);
+  }
 
   function remainingBranches(section) {
     const checked = checkedBranches.get(section);
@@ -3969,15 +3982,22 @@
         checked.add(sort);
         extendDiscussion(section, thread);
       }
-      const branches = remainingBranches(section).slice(0, 6);
+      // Check active discussions before spending requests on leaf comments.
+      const groups = makeCommentTree(threadCache.get(id) || {});
+      const branches = remainingBranches(section)
+        .sort((a, b) => (groups.get(b)?.length || 0) - (groups.get(a)?.length || 0)).slice(0, 6);
+      let consecutiveFailures = 0;
       for (const [i, owner] of branches.entries()) {
         if (!current() || batch.stop || section.dataset.complete === 'yes') break;
         report('Checking replies ' + (i + 1) + ' of ' + branches.length + '… ' + (count() - initial) + ' added.');
         const added = await fetchFocusedReplies(id, owner, true);
         if (added == null) {
           failures++;
-          if (failures >= 2) break;
-        } else replies += added;
+          if (++consecutiveFailures >= 2) break;
+        } else {
+          consecutiveFailures = 0;
+          replies += added;
+        }
       }
       if (!current()) return;
       const added = count() - initial;

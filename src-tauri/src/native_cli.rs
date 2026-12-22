@@ -262,20 +262,32 @@ async fn download_comments(
         crate::acquire_comment_listing(browser, id, ranking, Some(url)).await?;
         let post = browser.store.read(id).map_err(|e| e.to_string())?.ok_or("Missing discussion")?;
         eprintln!("comments: sort={ranking} cached={}", post.comments.len());
-        if post.comment_count.is_some_and(|n| n as usize <= post.comments.len()) { break; }
+        if post.comment_count.is_some_and(|n| n as usize == post.comments.len()) { break; }
     }
     let (page, owners) = browser.store.selected_thread_snapshot(id).map_err(|e| e.to_string())?;
     let post = page.threads.first().ok_or("Missing discussion")?;
     let owners: std::collections::HashSet<_> = owners.into_iter().collect();
     eprintln!("comments: eligible={}", owners.len());
-    if branches == 0 || owners.is_empty() { return Ok(page); }
+    if branches == 0 || owners.is_empty() || post.comment_count.is_some_and(|n| n as usize == post.comments.len()) {
+        return Ok(page);
+    }
+    let mut replies = std::collections::HashMap::new();
+    for comment in &post.comments {
+        *replies.entry(comment.parent_id.as_str()).or_insert(0usize) += 1;
+    }
+    let mut pending: Vec<_> = post.comments.iter().filter(|c| owners.contains(&c.id)).collect();
+    pending.sort_by_key(|c| std::cmp::Reverse(replies.get(c.id.as_str()).copied().unwrap_or(0)));
     let mut failures = 0;
-    for comment in post.comments.iter().filter(|c| owners.contains(&c.id)).take(branches) {
+    for comment in pending.into_iter().take(branches) {
         match browser.fetch_comment_page(id.to_owned(), comment.id.clone()).await {
             Ok(result) => {
                 eprintln!("comments: added={}", result.added);
                 failures = 0;
-                if result.thread.comment_count.is_some_and(|n| n as usize <= result.thread.comments.len()) { break; }
+                if result.thread.comment_count.is_some_and(|n| n as usize == result.thread.comments.len()) { break; }
+            }
+            Err(error) if error.contains("Focused response had no usable descendants") => {
+                eprintln!("comments: added=0 (no usable replies)");
+                failures = 0;
             }
             Err(error) => {
                 eprintln!("Comment branch failed: {error}");
