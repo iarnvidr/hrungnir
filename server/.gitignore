@@ -1,0 +1,6 @@
+/.env
+/state/
+/__pycache__/
+/static/*.ttf
+/static/icon*.png
+/*.tar

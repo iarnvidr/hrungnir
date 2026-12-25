@@ -1,0 +1,43 @@
+name: hrungnir-test
+x-common: &common
+  image: ${HRUNGNIR_IMAGE:?Use the Dagger-exported worker image}
+  pull_policy: never
+  restart: unless-stopped
+  user: "1000:1000"
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: local
+    options: {max-size: "5m", max-file: "2"}
+services:
+  worker:
+    <<: *common
+    cpus: 3
+    mem_limit: 3g
+    shm_size: 256m
+    pids_limit: 384
+    tmpfs: ["/tmp:size=512m,mode=1777"]
+    volumes:
+      - ./worker.py:/app/worker.py:ro
+      - ./shared.py:/app/shared.py:ro
+      - ./state/data:/data
+      - ./state/cache:/cache
+      - ./state/queue:/queue
+  reader:
+    <<: *common
+    network_mode: none
+    entrypoint: ["python3", "-B", "/app/gateway.py"]
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?Set the Tailnet host including port}
+      TAILNET_LOGIN: ${TAILNET_LOGIN:?Set the owner identity}
+    volumes:
+      - ./gateway.py:/app/gateway.py:ro
+      - ./shared.py:/app/shared.py:ro
+      - ./static:/app/static:ro
+      - ./state/cache:/cache:ro
+      - ./state/queue:/queue
+      - ./state/socket:/socket
