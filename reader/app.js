@@ -123,6 +123,11 @@
   let feedbackOwner = null;
   let statusOwner = null;
   let bulkMediaRun = null;
+  const mediaSaves = new Map();
+  const autoMedia = $('#auto-media');
+  const autoMediaScope = $('#auto-media-scope');
+  const autoAttempts = new Map();
+  let autoMediaPending = false;
   let lastTabShortcut = { action: '', origin: '', at: 0 };
   const mediaByThread = new Map();
   const mediaHintsByThread = new Map();
@@ -584,6 +589,7 @@
 
   function invalidateThreadMedia(id) {
     mediaByThread.delete(id);
+    autoAttempts.delete(id);
   }
 
   function retryMediaControl(id, failure) {
@@ -922,6 +928,12 @@
   function acceptLibraryState(state) {
     libraryState = normalizeLibraryState(state);
     libraryLoaded = true;
+    for (const [id, save] of mediaSaves) {
+      if (save.itemId && !libraryState.items.some(item => item.id === save.itemId)) {
+        mediaSaves.delete(id);
+        syncMediaButtons(id);
+      }
+    }
     for (const item of libraryState.items) {
       if (item.kind !== 'post') {
         mediaByThread.set(item.id, item.media);
@@ -2141,6 +2153,7 @@
         mediaButton.setAttribute('aria-expanded', String(expanded));
         mediaButton.addEventListener('click', () => void toggleInlineMedia(thread.id, card));
         actions.append(mediaButton);
+        if (invoke && !['linked', 'linked_bookmark'].includes(thread.source)) actions.append(mediaSaveButton(thread.id));
       }
       const inline = element('div', 'inline-media');
       inline.hidden = !inlineExpanded.has(thread.id);
@@ -2152,6 +2165,7 @@
     setReadingFeed(threads, sourceKey + ':' + selectedFlair);
     if (!appendOnly) restoreListingFocus(focusedId);
     updateListingPagination();
+    scheduleAutomaticMedia();
   }
 
   function subredditLink(name) {
@@ -2274,6 +2288,67 @@
     return '•';
   }
 
+  function mediaSaveButton(id) {
+    const button = element('button', 'button secondary save-cached-media');
+    button.type = 'button';
+    button.dataset.saveMediaFor = id;
+    button.addEventListener('click', () => void savePostMedia(id));
+    updateMediaButton(button, id);
+    return button;
+  }
+
+  function updateMediaButton(button, id) {
+    const save = mediaSaves.get(id);
+    const collection = save?.collection || defaultCollection('media');
+    button.textContent = save?.label || 'Save to Library';
+    button.title = save?.error || (save?.itemId ? 'Saved in Library · ' + collection :
+      'Download and keep an offline copy in Library · ' + collection);
+    button.disabled = Boolean(save && !save.error);
+    button.classList.toggle('save-error', Boolean(save?.error));
+  }
+
+  function syncMediaButtons(id) {
+    document.querySelectorAll('[data-save-media-for="' + CSS.escape(id) + '"]').forEach(button => updateMediaButton(button, id));
+  }
+
+  async function savePostMedia(id) {
+    if (mediaSaves.has(id) && !mediaSaves.get(id).error) return;
+    const collection = defaultCollection('media');
+    const save = { collection, label: 'Downloading…' };
+    mediaSaves.set(id, save);
+    syncMediaButtons(id);
+    try {
+      if (!(mediaByThread.get(id) || []).some(asset => localAssetUrl(asset?.url))) {
+        const download = await getThreadDownload(id);
+        if (!download.media.some(asset => localAssetUrl(asset?.url))) throw new Error('No local media was returned.');
+      }
+      // Reveal a local player for a pre-load save, without interrupting playback.
+      const region = ui.list.querySelector('[data-inline-media-for="' + CSS.escape(id) + '"]');
+      if (region && !region.querySelector('.media-section, .streaming-media-panel, .inline-media-progress')) {
+        inlineExpanded.add(id);
+        region.hidden = false;
+        region.replaceChildren(renderMedia(id, { collapsible: false, inline: true }));
+        const toggle = region.closest('.thread-item').querySelector('.inline-media-toggle');
+        if (toggle) {
+          toggle.textContent = 'Hide media';
+          toggle.setAttribute('aria-expanded', 'true');
+        }
+      }
+      if (activeId === id && ui.view.querySelector('.reader-media-pending') && !readerMediaStates.get(id)?.loading) refreshReaderMedia(id);
+      save.label = 'Saving to Library…';
+      syncMediaButtons(id);
+      const state = await runLibraryMutation('save_cached_content', { id, content: 'media', collection });
+      save.itemId = state.saved_item_id;
+      save.label = 'Saved to Library';
+      toast('Saved offline in Library · ' + collection);
+    } catch (error) {
+      save.label = 'Retry save';
+      if (String(error).includes("Download this post's media first")) invalidateThreadMedia(id);
+      save.error = 'Could not save media. ' + explainError(error);
+      toast(save.error);
+    } finally { syncMediaButtons(id); }
+  }
+
   function saveCopyButton(id, content, label) {
     const button = element('button', 'button secondary save-cached-' + content, label);
     button.type = 'button';
@@ -2333,23 +2408,29 @@
 
   function appendLinkedText(container, value) {
     const text = String(value || '');
-    const pattern = /https:\/\/[^\s<>"'`]+/gi;
+    // Reddit's text capture can pad both parts of a Markdown link with spaces.
+    // Keep the label as text and apply the same HTTPS checks as for bare links.
+    const pattern = /\[([^\[\]\n]{1,2048})\]\s*\(\s*(https:\/\/(?:[^\s()<>"'`]|\([^\s()<>"'`]*\))+)\s*\)|https:\/\/[^\s<>"'`]+/gi;
     let cursor = 0;
     for (const match of text.matchAll(pattern)) {
       const start = match.index;
-      let candidate = match[0];
-      while (/[.,;:!?]$/.test(candidate)) candidate = candidate.slice(0, -1);
-      while (candidate.endsWith(')') && (candidate.match(/\(/g) || []).length < (candidate.match(/\)/g) || []).length) candidate = candidate.slice(0, -1);
-      while (candidate.endsWith(']') && (candidate.match(/\[/g) || []).length < (candidate.match(/\]/g) || []).length) candidate = candidate.slice(0, -1);
+      const label = match[1]?.trim();
+      let candidate = match[2] || match[0];
+      if (!match[2]) {
+        while (/[.,;:!?]$/.test(candidate)) candidate = candidate.slice(0, -1);
+        while (candidate.endsWith(')') && (candidate.match(/\(/g) || []).length < (candidate.match(/\)/g) || []).length) candidate = candidate.slice(0, -1);
+        while (candidate.endsWith(']') && (candidate.match(/\[/g) || []).length < (candidate.match(/\]/g) || []).length) candidate = candidate.slice(0, -1);
+      }
       if (!candidate || start < cursor) continue;
       container.append(document.createTextNode(text.slice(cursor, start)));
       const url = safeHttpsUrl(candidate);
       if (!url) {
-        container.append(document.createTextNode(candidate));
+        container.append(document.createTextNode(match[2] ? match[0] : candidate));
       } else {
-        const link = element('a', 'reader-text-link', candidate);
+        const link = element('a', 'reader-text-link', label || candidate);
         link.href = url;
-        link.setAttribute('aria-label', `Open link ${safeDomain(url)}`);
+        link.title = url;
+        link.setAttribute('aria-label', (label ? label + ' · ' : 'Open link ') + safeDomain(url));
         link.addEventListener('click', (event) => {
           event.preventDefault();
           if (event.shiftKey && isExternalWebLink(url)) chooseLink(url);
@@ -2358,7 +2439,7 @@
         link.addEventListener('auxclick', (event) => { if (event.button === 1) { event.preventDefault(); void openTextLink(url, true); } });
         container.append(link);
       }
-      cursor = start + candidate.length;
+      cursor = start + (match[2] ? match[0].length : candidate.length);
     }
     container.append(document.createTextNode(text.slice(cursor)));
   }
@@ -3151,7 +3232,7 @@
     content.append(grid);
     if (thread && !['linked', 'linked_bookmark'].includes(thread.source) &&
         assets.some(asset => localAssetUrl(asset?.url))) {
-      content.append(saveCopyButton(threadId, 'media', assets.length > 1 ? 'Save all media' : 'Save media'));
+      content.append(mediaSaveButton(threadId));
     }
     return section;
   }
@@ -3562,7 +3643,7 @@
     button.type = 'button';
     button.disabled = Boolean(state?.loading);
     button.addEventListener('click', () => void loadReaderMedia(id));
-    panel.append(button);
+    panel.append(button, mediaSaveButton(id));
     if (state?.error) panel.append(element('p', 'small error-text', state.error));
     slot.append(panel);
   }
@@ -4278,6 +4359,8 @@
   }
 
   function installSourceListing(subreddit, threads, spec) {
+    autoAttempts.clear();
+    ui.fetchAllMediaStatus.textContent = '';
     const sourceListing = threads.filter(isSubredditListingThread).map((thread) => {
       unavailableThreadIds.delete(thread.id);
       if (!threadCache.has(thread.id)) threadCache.set(thread.id, thread);
@@ -4429,7 +4512,7 @@
   }
 
   function listedMediaCandidates() {
-    const threads = redditSearch ? redditSearch.threads : (listingBySubreddit.get(activeSubreddit) || []);
+    const threads = redditSearch ? (redditSearch.threads || []) : (listingBySubreddit.get(activeSubreddit) || []);
     return threads.filter((thread) => {
       const hint = mediaHintsByThread.get(thread.id);
       const assets = mediaByThread.get(thread.id);
@@ -4437,7 +4520,53 @@
     });
   }
 
+  function autoMediaEnabled() {
+    return preferences.autoMediaAll === true ||
+      (!redditSearch && Array.isArray(preferences.autoMediaFeeds) && preferences.autoMediaFeeds.includes(activeSubreddit));
+  }
+
+  function changeAutomaticMedia() {
+    const feeds = new Set(Array.isArray(preferences.autoMediaFeeds) ? preferences.autoMediaFeeds : []);
+    const all = autoMediaScope.value === 'all';
+    preferences.autoMediaAll = all && autoMedia.checked;
+    if (all && !autoMedia.checked && !redditSearch) feeds.delete(activeSubreddit);
+    if (!all) {
+      if (autoMedia.checked) feeds.add(activeSubreddit);
+      else feeds.delete(activeSubreddit);
+    }
+    preferences.autoMediaFeeds = [...feeds];
+    savePreferences();
+    if (!autoMediaEnabled()) autoAttempts.clear();
+    if (bulkMediaRun?.automatic && !autoMediaEnabled()) {
+      bulkMediaRun.cancelled = true;
+      ui.fetchAllMediaStatus.textContent = 'Stopping after current downloads…';
+    }
+    updateFetchAllMediaControl();
+    scheduleAutomaticMedia();
+  }
+
+  function scheduleAutomaticMedia() {
+    if (!invoke || !autoMediaEnabled() || redditSearch?.cached || redditSearch?.web || redditSearch?.feed) return;
+    autoMediaPending = true;
+    queueMicrotask(() => {
+      if (!autoMediaPending || bulkMediaRun || ui.list.inert || pendingCommunityTransition) return;
+      autoMediaPending = false;
+      if (autoMediaEnabled()) void fetchAllListedMedia(true);
+    });
+  }
+
   function updateFetchAllMediaControl() {
+    const here = autoMediaScope.options[0];
+    const scope = redditSearch ? 'search' : activeSubreddit;
+    here.textContent = 'r/' + activeSubreddit;
+    here.disabled = Boolean(redditSearch);
+    if (autoMediaScope.dataset.feed !== scope || preferences.autoMediaAll === true || redditSearch) {
+      autoMediaScope.value = redditSearch || preferences.autoMediaAll === true ? 'all' : 'here';
+      autoMediaScope.dataset.feed = scope;
+    }
+    autoMedia.checked = autoMediaEnabled();
+    autoMedia.setAttribute('aria-label', 'Automatically fetch all media for ' + autoMediaScope.selectedOptions[0].textContent);
+    autoMedia.disabled = autoMediaScope.disabled = !invoke || ui.list.inert;
     const candidates = listedMediaCandidates();
     ui.fetchAllMedia.disabled = ui.list.inert || (!bulkMediaRun && candidates.length === 0);
     ui.fetchAllMedia.textContent = bulkMediaRun ? 'Cancel fetch all' : 'Fetch all media';
@@ -4559,7 +4688,8 @@
     try {
       const download = await getThreadDownload(id);
       const current = ui.list.querySelector(`[data-inline-media-for="${CSS.escape(id)}"]`);
-      if (!current || !inlineExpanded.has(id)) return true;
+      if (!current || !inlineExpanded.has(id)) return download.media.length > 0;
+      if (!download.media.some(asset => localAssetUrl(asset?.url))) throw new Error('No playable local media was returned.');
       const liveStream = streamPlayersByThread.get(id);
       if (liveStream?.player.isConnected && !liveStream.failed) {
         progress.remove();
@@ -4599,16 +4729,19 @@
     }
   }
 
-  async function fetchAllListedMedia() {
+  async function fetchAllListedMedia(automatic = false) {
     if (bulkMediaRun) {
+      if (automatic) return;
       bulkMediaRun.cancelled = true;
+      autoMediaPending = false;
       ui.fetchAllMediaStatus.textContent = 'Cancelling after current downloads…';
       updateFetchAllMediaControl();
       return;
     }
-    const candidates = listedMediaCandidates();
+    const candidates = listedMediaCandidates().filter(thread =>
+      !automatic || autoAttempts.get(thread.id) !== mediaSourceKey(thread));
     if (!candidates.length) return;
-    const run = { cancelled: false, completed: 0, failed: 0, total: candidates.length, subreddit: activeSubreddit, search: redditSearch };
+    const run = { automatic, cancelled: false, completed: 0, failed: 0, total: candidates.length, subreddit: activeSubreddit, search: redditSearch };
     const ownsListing = () => run.subreddit === activeSubreddit && run.search === redditSearch;
     bulkMediaRun = run;
     let active = 0;
@@ -4621,14 +4754,15 @@
     announce();
     let cursor = 0;
     const worker = async () => {
-      while (!run.cancelled) {
+      while (!run.cancelled && ownsListing()) {
         const index = cursor++;
         if (index >= candidates.length) return;
         const thread = candidates[index];
         const id = thread.id;
-        inlineExpanded.add(id);
+        autoAttempts.set(id, mediaSourceKey(thread));
         const card = ui.list.querySelector(`[data-thread-id="${CSS.escape(id)}"]`);
         if (card) {
+          inlineExpanded.add(id);
           const region = card.querySelector('.inline-media');
           const button = card.querySelector('.inline-media-toggle');
           if (region) region.hidden = false;
@@ -4636,7 +4770,12 @@
         }
         active++;
         announce();
-        const succeeded = await loadInlineMedia(id);
+        let succeeded = false;
+        try {
+          // A flair filter can hide a post while it is still part of the feed.
+          succeeded = card ? await loadInlineMedia(id) : (await getThreadDownload(id)).media.length > 0;
+          if (succeeded && !run.cancelled && ownsListing()) autoAttempts.set(id, mediaSourceKey(threadCache.get(id)));
+        } catch (_) { /* Count this failure and continue the other posts. */ }
         if (!succeeded && !run.cancelled && run.subreddit === activeSubreddit) run.failed++;
         active--;
         run.completed++;
@@ -4651,6 +4790,7 @@
     } finally {
       if (bulkMediaRun === run) bulkMediaRun = null;
       updateFetchAllMediaControl();
+      if (autoMediaPending) scheduleAutomaticMedia();
     }
   }
 
@@ -5254,6 +5394,10 @@
     if (focus) ui.cacheSearch.focus();
   }
 
+  function communityShortcut(query) {
+    return /^(?:r\s+|\/?r\/)([a-z0-9_]{2,21})\/?$/i.exec(query)?.[1].toLowerCase();
+  }
+
   function scheduleCacheSearch(delay = 150) {
     const query = ui.cacheSearch.value.trim();
     const scope = $('#search-scope').value;
@@ -5263,6 +5407,17 @@
     ui.cacheSearchClear.disabled = !ui.cacheSearch.value;
     if (!query) {
       resetCacheSearchPopover();
+      return;
+    }
+    const community = communityShortcut(query);
+    if (community) {
+      resetCacheSearchPopover();
+      const visit = element('button', 'cache-search-hit', 'Go to r/' + community);
+      visit.type = 'button';
+      visit.setAttribute('role', 'option');
+      visit.addEventListener('click', () => void submitHeaderSearch());
+      ui.cacheSearchList.replaceChildren(visit);
+      setCacheSearchPanel(true);
       return;
     }
     cacheSearchTimer = window.setTimeout(async () => {
@@ -6001,6 +6156,14 @@
     const navigation = keyboardNavigationSequence;
     const previousResults = redditSearch;
     cancelCacheSearch({ hide: true });
+    const community = communityShortcut(query);
+    if (community) {
+      document.querySelector('.search-options').open = false;
+      await browseSubreddit('/r/' + community);
+      if (navigation === keyboardNavigationSequence && !redditSearch && activeSubreddit === community &&
+          !ui.browsePanel.hidden && !ui.cacheSearch.value) focusFirstListing();
+      return;
+    }
     await searchReddit(query, 'relevance', 'all');
     // A failed retry keeps the previous results. Focusing them would scroll
     // the recovery buttons behind the sticky controls.
@@ -6152,6 +6315,11 @@
       else dispatchTabShortcut('close', 'keyboard');
     });
     ui.fetchAllMedia.addEventListener('click', () => void fetchAllListedMedia());
+    autoMedia.addEventListener('change', changeAutomaticMedia);
+    autoMediaScope.addEventListener('change', () => {
+      if (autoMedia.checked) changeAutomaticMedia();
+      else updateFetchAllMediaControl();
+    });
     ui.newBrowseTab.addEventListener('click', openBrowseDraftTab);
     ui.publicHome.addEventListener('click', () => void browseSubreddit('/r/popular', { publicHome: true }));
     $('.reader-tabs').addEventListener('keydown', (event) => {

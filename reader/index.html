@@ -126,6 +126,13 @@
             </div>
             <div class="listing-media-tools">
               <button id="fetch-all-media" class="button secondary" type="button" disabled>Fetch all media</button>
+              <label class="auto-media" title="Cache media as posts load, including new pages. Save to Library keeps a separate copy.">
+                <input id="auto-media" type="checkbox"> Auto
+              </label>
+              <select id="auto-media-scope" class="select-control" aria-label="Automatic media fetching scope">
+                <option value="here">This subreddit</option>
+                <option value="all">All feeds</option>
+              </select>
               <span id="fetch-all-media-status" class="small muted" role="status" aria-live="polite"></span>
             </div>
           </div>
