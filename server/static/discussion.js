@@ -40,16 +40,17 @@ function saveFiles(post) {
         control.textContent='Saving '+(i+1)+' / '+paths.length+'…';
         const response = await fetch(path);
         if (response.status!==200) throw Error();
-        await cache.put(path,response);
+        await saveFile(path,response,post.title);
       }
       ready();
       status('Media saved on this device.');
-    } catch {
+    } catch (e) {
       control.disabled=false;
       control.textContent='Retry offline save';
-      status('Could not save media. Check connection and available space.',true);
+      status(e.message.startsWith('Media limit') ? e.message : 'Could not save media. Check connection and available space.',true);
     }
   },'save-files');
+  control.paths=paths;
   function ready() {
     control.disabled=true;
     control.textContent='Available offline';
@@ -70,6 +71,7 @@ function showAssets(parent,post) {
   }
 }
 function updateSave() {
+  phoneState();
   const area = $('#save');
   if (!area || !current) return;
   const id = current.id;
@@ -149,8 +151,17 @@ function comments(post) {
   }
   sort.onchange=filter.oninput=render;
   bar.append(count,sort);
-  if (post.comment_count==null || total) bar.append(button('Download more',()=>updatePost('more')));
-  if (items.length) bar.append(toggle,filter);
+  if (post.comment_count==null || total) bar.append(button('Download more',()=>updatePost('more'),'more-replies'));
+  if (items.length) {
+    const tools=button('Find',()=>{
+      bar.classList.toggle('expanded');
+      tools.textContent=bar.classList.contains('expanded')?'Done':'Find';
+      if (bar.classList.contains('expanded')) filter.focus();
+      else { filter.value=''; render(); }
+    },'phone');
+    toggle.className='collapse';
+    bar.append(tools,toggle,filter);
+  }
   root.append(bar,list);
   render();
   return root;
@@ -179,6 +190,15 @@ function paintPost(post) {
     node('span',known.has(post.id)?'Text offline':'Server copy','ready'));
   content.replaceChildren(meta,node('h1',post.title),actions);
   actions.append(save,button('Refresh discussion',()=>updatePost('post')));
+  if (!known.has(post.id)) {
+    const keep=button('Keep text offline',async()=>{
+      try {
+        await cachePost(post,true);
+        if (known.has(post.id)) keep.remove();
+      } catch { status('Could not save this discussion. Check device storage.',true); }
+    },'keep-text');
+    actions.append(keep);
+  }
   updateSave();
   if (post.permalink) actions.append(button('Copy thread link',()=>copyLink(new URL(post.permalink,'https://www.reddit.com').href)));
   if (post.assets?.length) {
@@ -187,7 +207,7 @@ function paintPost(post) {
   } else if (post.hint) {
     actions.append(button('Load '+post.hint,()=>updatePost('media'),'primary'),button('Save offline',()=>updatePost('media',true)));
   } else if (!post.article && post.link_url && !/^https:\/\/(www\.)?reddit\.com\//i.test(post.link_url)) {
-    actions.append(button('Fetch article',()=>updatePost('article')));
+    actions.append(button('Fetch article',()=>updatePost('article'),'article-action'));
   }
   if (post.body) content.append(richText(post.body));
   if (post.article) content.append(node('h3',post.article.title),richText(post.article.body));

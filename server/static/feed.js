@@ -27,22 +27,32 @@ function markRow(id) {
   for (const row of document.querySelectorAll('.row')) {
     if (id && row.dataset.id!==id) continue;
     row.setAttribute('aria-current',String(row.dataset.id===selected));
+    if (!known.has(row.dataset.id)) row.querySelector('.ready')?.remove();
     if (known.has(row.dataset.id) && !row.querySelector('.ready')) row.querySelector('.meta').append(node('span','Offline','ready'));
   }
 }
 function filterRows() {
+  phoneState();
   const rows = selectRows(0,$('#filter').value,$('#flair').value);
   const list = $('#rows');
   const fragment = document.createDocumentFragment();
-  const compact = !!prefs.compact;
-  fragment.append(node('div',rows.length/3+' posts'+(feed.updated?' · '+updated(feed.updated):''),'small note'));
+  const compact = prefs.compact ?? phone.matches;
+  const order = feed.sort ? $('#sort').selectedOptions[0].textContent+' · ' : '';
+  const info=node('div',order+rows.length/3+' posts'+(feed.updated?' · '+updated(feed.updated):''),'small note');
+  fragment.append(info);
+  if ($('#filter').value || $('#flair').value) {
+    info.append(button('Clear filters',()=>{
+      $('#filter').value=$('#flair').value='';
+      filterRows();
+    },'inline'));
+  }
   if (!rows.length) fragment.append(node('p',feed.empty || 'No matching posts.','note'));
   for (let i=0;i<rows.length;i+=3) {
     const row = feed.rows[rows[i]];
     const item = button('',()=>go(row.id),'row');
     item.dataset.id = row.id;
     const meta = node('div','','meta');
-    meta.append(node('span','r/'+row.subreddit,'sub'));
+    if (feed.action!=='feed' || row.subreddit.toLowerCase()!==feed.target.toLowerCase()) meta.append(node('span','r/'+row.subreddit,'sub'));
     if (row.collection || row.flair) meta.append(node('span',row.collection || row.flair));
     if (row.comment_count!=null) meta.append(node('span',row.comment_count+' comments'));
     if (row.hint) meta.append(node('span',row.hint));
@@ -87,12 +97,16 @@ function showLibrary() {
 }
 function paintFeed(data) {
   const same = feed?.key===data.key;
+  const state=trackCommunity(data);
+  $('#offline-view').hidden=data.key!=='offline';
+  if (!same || data.key!=='offline') chooseFiles(false);
   feed = data;
+  if (data.action!=='local') localStorage.browseKey=data.key;
   localStorage.lastFeed = data.key;
   const sub = data.action==='feed', localView = data.action==='local';
   if (!same) {
     $('#feed').scrollTop = 0;
-    $('#filter').value = '';
+    $('#filter').value = state?.filter || '';
   }
   $('#heading').textContent = (sub?'r/':data.sub?'r/'+data.sub+' · ':'')+data.target;
   $('#favorite').hidden = !sub;
@@ -109,22 +123,24 @@ function paintFeed(data) {
   $('#refresh').hidden = data.key==='offline';
   $('#more').hidden = !sub || !data.pages || data.pages>=5;
   const group = $('#flair');
-  const active = same ? group.value : '';
+  const active = same ? group.value : state?.flair || '';
   const groups = [...new Set(data.rows.map(r=>r.collection || r.flair).filter(Boolean))].sort();
   group.hidden = !groups.length;
   group.replaceChildren(new Option(data.key==='library'?'All collections':'All flairs',''),...groups.map(g=>new Option(g,g)));
   if (groups.includes(active)) group.value=active;
-  $('#density').textContent = prefs.compact?'Preview':'Compact';
+  $('#density').textContent = (prefs.compact ?? phone.matches)?'Preview':'Compact';
   $('#media-controls').hidden = localView || !data.rows.some(r=>r.hint);
   $('#auto-scope').value = sub && !prefs.autoAll ? 'here':'all';
   $('#auto-scope option[value=here]').disabled = !sub;
   $('#auto').checked = !!(prefs.autoAll || (sub && prefs.auto?.includes(data.target)));
   buildIndex(0,data.rows);
   filterRows();
+  if (!same && state?.scroll) $('#feed').scrollTop=state.scroll;
   navigation();
   if (!$('#media-controls').hidden && $('#auto').checked && navigator.onLine) void batchMedia();
 }
 async function loadFeed(key,force=false,pages=2) {
+  if (key!==feed?.key) saveFeedPosition();
   const ticket = ++generation;
   stopBatch();
   try {
@@ -226,6 +242,7 @@ async function batchMedia() {
 function bindFeed() {
   $('#search').onsubmit = async e=>{
     e.preventDefault();
+    dismissPanel();
     const q = $('#query').value.trim(), scope = $('#scope').value;
     const match = /^(?:r\s+|\/?r\/)([a-z0-9_]{2,21})\/?$/i.exec(q);
     if (match) { $('#query').value=''; community(match[1]); return; }
@@ -237,7 +254,7 @@ function bindFeed() {
       document.body.classList.remove('reading');
       renderTabs();
       await loadFeed('offline');
-      if (feed?.key==='offline') { $('#filter').value=q; filterRows(); }
+      if (feed?.key==='offline') { chooseFiles(false); $('#filter').value=q; filterRows(); }
     } else await search(q,scope==='here' ? feed?.sub || feed?.target : '');
   };
   $('#filter').oninput = $('#flair').onchange = filterRows;
@@ -246,7 +263,7 @@ function bindFeed() {
   $('#refresh').onclick = () => feed.action==='search' ? search(feed.target,feed.sub,feed.sort) : loadFeed(feed.key,true,feed.pages||2);
   $('#more').onclick = () => loadFeed(feed.key,true,feed.pages+1);
   $('#density').onclick = ()=>{
-    prefs.compact=!prefs.compact;
+    prefs.compact=!(prefs.compact ?? phone.matches);
     persist();
     $('#density').textContent=prefs.compact?'Preview':'Compact';
     filterRows();

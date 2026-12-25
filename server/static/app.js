@@ -29,6 +29,7 @@ function status(text, error = false) {
   $('#status').classList.toggle('error',error);
 }
 function connection(online) {
+  document.body.classList.toggle('disconnected',!online);
   $('#network').textContent = online ? 'Online' : 'Offline';
   $('#network').classList.toggle('online', online);
 }
@@ -55,16 +56,10 @@ const inventory = device.then(async cache => {
 });
 async function store(key, data) {
   remember(key,data);
-  if (key.startsWith('t3_') && !data.opened) return data;
   try {
-    await (await device).put(api + key, new Response(JSON.stringify(data)));
-    if (key.startsWith('t3_')) {
-      known.add(key);
-      $('#count').textContent = known.size;
-      markRow(key);
-    }
+    if (key.startsWith('t3_')) await cachePost(data);
+    else await (await device).put(api + key, new Response(JSON.stringify(data)));
   } catch {
-    known.delete(key);
     status('Could not save an offline copy. Check device storage.',true);
   }
   return data;
@@ -128,11 +123,17 @@ function go(key) {
   else location.hash = key;
 }
 function renderTabs() {
+  phoneState();
   const bar = $('#tabs');
   bar.hidden = !tabs.length;
-  bar.replaceChildren(...tabs.map(({id,title},i)=>{
+  if ($('#controls .empty-posts')) $('#controls .empty-posts').hidden=!!tabs.length;
+  bar.replaceChildren(...tabs.map(({id,title,subreddit,feedKey},i)=>{
     const tab = node('div');
-    const open = button(title,()=>go(id));
+    const open = button(title,()=>{
+      if (phone.matches && feedKey && feed?.key!==feedKey) void loadFeed(feedKey);
+      go(id);
+    });
+    if (subreddit) open.prepend(node('span','r/'+subreddit,'tab-sub small'));
     open.title = title;
     open.setAttribute('aria-current',String(id === selected));
     const close = button('×',()=>{
@@ -159,7 +160,7 @@ async function readPost(id,ticket) {
     const post = await openThread(id);
     if (view !== ticket) return;
     if (!tabs.some(t=>t.id===id)) {
-      tabs.push({id,title:post.title});
+      tabs.push({id,title:post.title,subreddit:post.subreddit,feedKey:feed?.key});
       if (tabs.length>20) tabs.shift();
       persist();
       renderTabs();
@@ -178,6 +179,8 @@ async function readPost(id,ticket) {
   }
 }
 function route() {
+  dismissPanel();
+  saveFeedPosition();
   nextComments?.disconnect();
   if (current) positions.set(current.id,$('#reader').scrollTop);
   const ticket = ++view, key = location.hash.slice(1);
@@ -190,19 +193,23 @@ function route() {
   markRow();
   if (selected) {
     void readPost(selected,ticket);
-    if (!feed) void loadFeed(localStorage.lastFeed || 'feed-popular-hot');
+    const source=tabs.find(t=>t.id===selected)?.feedKey;
+    if (!feed) void loadFeed(source || localStorage.lastFeed || 'feed-popular-hot');
   } else {
     $('#content').replaceChildren(node('h1','Choose a post'),node('p','Opened discussions stay on this device for offline reading.','note'));
-    const next = /^(offline|library|feed-[a-z0-9_-]+)$/.test(key) ? key : 'feed-popular-hot';
+    const next = /^(offline|library|feed-[a-z0-9_-]+)$/.test(key) ? key :
+      (!navigator.onLine && !key ? 'offline' : 'feed-popular-hot');
     if (feed?.key !== next || feed.action === 'local') void loadFeed(next);
+    else if (phone.matches && feed.action==='feed') $('#feed').scrollTop=trackCommunity(feed).scroll || 0;
   }
 }
-$('#back').onclick = () => go(feed?.key || 'home');
+$('#back').onclick = () => go(feed?.key || localStorage.lastFeed || 'home');
 $('#shelf').onclick = () => go('offline');
 $('#library').onclick = () => go('library');
-$('#settings').onclick = () => $('#preferences').showModal();
+const systemLight=matchMedia('(prefers-color-scheme:light)');
+systemLight.addEventListener('change',appearance);
 function appearance() {
-  document.documentElement.dataset.theme = $('#theme').value;
+  document.documentElement.dataset.theme = $('#theme').value==='system' ? (systemLight.matches?'light':'dark') : $('#theme').value;
   $('#content').style.fontSize = $('#size').value + '%';
 }
 $('#theme').value = prefs.theme || 'dark';
@@ -217,11 +224,13 @@ $('#preferences').oninput = ()=>{
 };
 appearance();
 window.addEventListener('keydown', e => {
-  if ($('#preferences').open) return;
+  if (document.querySelector('dialog[open]')) return;
   const key = e.key.toLowerCase();
   const typing = e.target.matches('input,textarea,select');
   if (((e.metaKey || e.ctrlKey) && key==='l') || (!typing && key==='/')) {
-    e.preventDefault(); $('#query').focus(); $('#query').select(); return;
+    e.preventDefault();
+    if (phone.matches) chooseCommunity(true);
+    $('#query').focus(); $('#query').select(); return;
   }
   if (typing || e.metaKey || e.altKey || e.ctrlKey) return;
   if (key==='escape' && selected) return $('#back').click();
@@ -265,6 +274,8 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
 connection(navigator.onLine);
 WebAssembly.instantiateStreaming(fetch('/reader.wasm')).then(({instance})=>{
   core = instance.exports;
+  bindMobile();
+  bindStorage();
   bindFeed();
   window.addEventListener('hashchange', route);
   route();

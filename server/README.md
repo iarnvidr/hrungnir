@@ -64,13 +64,26 @@ The state directory persists.
 
 ## Browser storage
 
+On phones, tap the hamburger button to switch between two vertical lists of
+open posts and subreddits. Each subreddit remembers its order, filters and
+reading position. Tap the subreddit name to choose another community.
+Feed options contains filtering, display density and server media controls.
+Reading a post hides the bottom bar. The discussion menu also has Settings.
+
 Use a private device profile. Open the HTTPS address while online once to
-install the worker, then add the site to your home screen. Opened discussions
-and fetched article text are cached automatically. Press Save offline on each
-media file you want to keep locally. The Offline view shows discussions
-available on this device. These copies remain readable after disconnecting
-from the Tailnet. Clear the site's browser data to remove them. Browser storage
-can be evicted under space pressure. Test-server snapshots and exported files
+install the service worker, then add the site to your home screen.
+Settings applies to this browser profile. Opened discussions, including
+fetched article text, use a 512 MB FIFO by default. Refreshing a post
+preserves its insertion order. Open post tabs are protected. If protected
+posts leave insufficient space, the reader reports the failed save.
+Manual mode stops adding new discussions until you choose Keep text offline.
+Feed listings, preferences, indexes and the app shell are outside this limit.
+
+Use Save offline to copy media separately. Offline lists discussions and
+individual media files even when their discussion is absent. Media has an
+optional hard limit for new saves. Lowering it keeps existing files. Sizes
+measure stored response bodies without browser overhead. The browser may
+reclaim storage under space pressure. Test-server snapshots and exported files
 are separate from the desktop FIFO and currently require manual cleanup.
 The worker pauses new jobs when the data volume has under 2 GiB free.
 

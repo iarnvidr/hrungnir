@@ -132,11 +132,85 @@ def check(tmp):
         wait_js(c,'offline discussion', 'document.querySelector("details p")?.textContent === "Offline comment"')
         wait_js(c,'offline media', 'document.querySelector("article img")?.naturalWidth > 0')
         assert c.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        assert c.evaluate("document.querySelector('form button').offsetHeight <= 46")
+        assert c.evaluate("!$('header').offsetHeight && !$('#dock').offsetHeight && $('#phone-head').offsetHeight < 68")
+        assert c.evaluate("$('.comments h2').offsetWidth>=110 && $('.comments h2').offsetHeight<55")
+        assert c.evaluate("$('#post-menu').click(); $('#panel').open && $('#panel form button').offsetHeight<=46")
+        c.evaluate("dismissPanel(); $('#jump').click(); $('#reader').scrollTop=0")
         assert c.evaluate("fetch('/files/"+file+"',{headers:{Range:'bytes=0-9'}}).then(async r=>r.status===206 && (await r.blob()).size===10)")
         c.screenshot(Path('/tmp/mobile.png'))
-        c.evaluate('document.querySelector("#shelf").click()')
+        c.evaluate("$('#phone-back').click()")
+        wait_js(c,'mobile feed', "!selected && $('#dock').offsetHeight>0 && !!$('.row')")
+        assert c.evaluate("$('#feed').clientHeight>innerHeight*.8 && !$('#filters').offsetHeight")
+        c.screenshot(Path('/tmp/feed.png'))
+        assert c.evaluate("$('#options').click(); $('#filter').offsetWidth>0 && $('#panel').open")
+        c.evaluate("$('#filter').value='second'; $('#filter').oninput(); $('#panel form button').click()")
+        wait_js(c,'filter sheet dismissed', "!$('#panel').open && document.querySelectorAll('.row').length===1 && !!$('#feed #filter')")
+        c.evaluate("$('#rows .note button').click(); $('#phone-search').click()")
+        assert c.evaluate("$('#query').offsetWidth>0 && $('#controls nav button').offsetHeight>=44")
+        c.evaluate("""(async()=>{
+          dismissPanel();
+          $('#filter').value='second';
+          filterRows();
+          await store('feed-soccer-top-week',{action:'feed',target:'soccer',sort:'top',period:'week',
+            rows:Array.from({length:50},(_,i)=>({id:'t3_goal'+i,title:'Goal '+i,subreddit:'soccer',flair:'Goal Clip',excerpt:'Replay'}))});
+          go('feed-soccer-top-week');
+        })()""")
+        wait_js(c,'second subreddit', "$('#heading').textContent==='r/soccer' && document.querySelectorAll('.row').length===50")
+        c.evaluate("$('#feed').scrollTop=450; $('#switcher').click()")
+        assert c.evaluate("$('#panel').classList.contains('drawer') && $('.sub-tabs').children.length===2 && !$('#tabs').offsetHeight")
+        c.screenshot(Path('/tmp/subs.png'))
+        assert c.evaluate("$('#tabs').hidden && $('.sub-tabs').offsetHeight>0")
+        c.evaluate("$('.sub-tabs button').click()")
+        wait_js(c,'restore filter', "$('#heading').textContent==='r/games' && $('#filter').value==='second' && document.querySelectorAll('.row').length===1")
+        c.evaluate("$('#switcher').click(); $('.sub-tabs div:last-child button').click()")
+        wait_js(c,'restore scroll', "$('#heading').textContent==='r/soccer' && $('#feed').scrollTop>350 && $('#period').value==='week'")
+        c.evaluate("$('#switcher').click(); $('.tab-choices button').click()")
+        assert c.evaluate("$('#controls #tabs').offsetHeight>0 && $('#tabs').children.length===2")
+        c.screenshot(Path('/tmp/tabs.png'))
+        assert c.evaluate("$('.sub-tabs').hidden && $('#tabs').offsetHeight>0")
+        c.evaluate("$('#tabs div:last-child button:last-child').click(); dismissPanel(); $('#downloads').click()")
+        wait_js(c,'media shelf', "feed?.key==='offline' && !$('#offline-view').hidden")
+        c.evaluate("$('#offline-media').click()")
+        wait_js(c,'media title', "$('#file-list strong')?.textContent==='Reading offline'")
+        c.evaluate("$('#file-list button').click()")
+        wait_js(c,'file playback', "$('#file-list img')?.naturalWidth>0")
+        c.evaluate("$('#offline-text').click(); $('#configure').click()")
+        wait_js(c,'storage meters', "$('#text-used').textContent.startsWith('2 discussions') && $('#media-used').textContent.startsWith('1 file')")
+        assert c.evaluate("$('#text-limit').value==='512' && !$('#trim').disabled")
+        c.screenshot(Path('/tmp/device.png'))
+        assert c.evaluate("""(()=>{
+          const sizes=new Map([['t3_test',20],['t3_next',10],['t3_last',20]]);
+          return candidates(sizes,40).remove.join()==='t3_next' && candidates(sizes,15).fits===false;
+        })()""")
+        c.evaluate("$('#mode').value='manual'; $('#mode').dispatchEvent(new Event('change')); $('#media-limit').value='128'; $('#media-limit').dispatchEvent(new Event('change'))")
+        assert c.evaluate("$('#warm').disabled && prefs.manual && mediaLimit()===128*MiB")
+        assert c.evaluate("""(async()=>{
+          try { await saveFile('/files/test',new Response('x',{headers:{'Content-Length':String(mediaLimit())}})); }
+          catch(e) { return e.message.includes('Media limit'); }
+          return false;
+        })()""")
+        c.evaluate("window.confirm=()=>true; $('#trim').click()")
+        wait_js(c,'closed discussions cleared', "known.size===1 && known.has('t3_test') && !hot.has('t3_next')")
+        assert c.evaluate("""(async()=>{
+          const post={id:'t3_next',title:'manual',opened:1};
+          await cachePost(post);
+          if (known.has(post.id)) return false;
+          await cachePost(post,true);
+          return known.has(post.id);
+        })()""")
+        c.evaluate("$('#clear-files').click()")
+        wait_js(c,'media cleared', "$('#media-used').textContent.startsWith('0 files') && known.size===2")
+        c.evaluate("$('#theme').value='light'; $('#size').value='145'; $('#size').dispatchEvent(new Event('input',{bubbles:true}))")
+        assert c.evaluate("document.documentElement.dataset.theme==='light' && $('#content').style.fontSize==='145%'")
+        c.command('Emulation.setDeviceMetricsOverride', {'width':320,'height':650,'deviceScaleFactor':1,'mobile':True})
+        assert c.evaluate("$('#preferences').scrollWidth <= $('#preferences').clientWidth")
+        c.evaluate("$('#theme').value='system'; $('#theme').dispatchEvent(new Event('input',{bubbles:true})); $('#preferences').close(); $('#downloads').click()")
         wait_js(c, 'local shelf', 'document.querySelector("#heading").textContent === "On this device" && !!document.querySelector(".row")')
+        assert c.evaluate("$('#dock').scrollWidth <= innerWidth && $('#phone-head').scrollWidth <= innerWidth")
+        c.evaluate("$('.row[data-id=t3_test]').click()")
+        wait_js(c,'narrow reader', "!!$('details p') && $('.comments h2').offsetWidth>=110")
+        assert c.evaluate("$('#reader').scrollWidth <= $('#reader').clientWidth && !!$('#reader .comments')")
+        print('PASS: phone sheets, 320px layout, manual caching, FIFO protection, media limits, independent clearing')
         assert not c.page_errors, c.page_errors
         print('PASS: Rust/Wasm filters, nested sorts, library, tabs, offline reload, comments, image, range, shelf, width and same-origin assets')
         c.close()

@@ -19,7 +19,7 @@ HOST = os.environ['PUBLIC_HOST']
 OWNER = os.environ['TAILNET_LOGIN']
 SOCKET = Path('/socket/reader.sock')
 FILES = {'index.html', 'app.js', 'feed.js', 'discussion.js', 'sw.js', 'style.css', 'manifest.webmanifest',
-         'reader.wasm', 'Inter.ttf', 'Cinzel.ttf', 'IBMPlexMono.ttf', 'icon.png', 'icon-512.png'}
+         'reader.wasm', 'storage.js', 'mobile.js', 'Inter.ttf', 'Cinzel.ttf', 'IBMPlexMono.ttf', 'icon.png', 'icon-512.png'}
 FEED = re.compile(r'feed-(?:[a-z0-9_]{2,21}-(?:hot|new|top|rising|top-(?:hour|week|month|year|all))|q-[a-f0-9]{16})')
 LOCK = threading.Lock()
 
