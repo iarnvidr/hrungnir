@@ -747,6 +747,24 @@ body {
 .feed-toolbar .listing-media-tools { flex-wrap: wrap; gap: 4px; }
 #fetch-all-media { color: var(--muted); background: transparent; padding: 0 5px; border-color: transparent; }
 #fetch-all-media:hover { color: var(--link); }
+.listing-media-tools .auto-media { display: inline-flex; gap: 5px; align-items: center; min-height: 34px; cursor: pointer; }
+.auto-media input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.feed-toolbar #auto-media-scope { max-width: min(13em, 100%); }
+.media-section { position: relative; }
+.media-section > .save-cached-media { margin-top: 6px; }
+.reader-media-pending:has(.save-cached-media) { display: flex; flex-wrap: wrap; align-items: center; }
+.save-cached-media:disabled { opacity: 1; color: var(--muted); }
+.save-cached-media.save-error { color: var(--danger, var(--link)); }
+@media (hover: hover) and (pointer: fine) {
+  .media-section > .save-cached-media {
+    position: absolute; inset: 8px 8px auto auto; z-index: 1; margin: 0;
+    background: var(--panel); opacity: 0; pointer-events: none;
+  }
+  .media-section:is(:hover, :focus-within) > .save-cached-media,
+  .media-section > .save-cached-media.save-error {
+    opacity: 1; pointer-events: auto;
+  }
+}
 .feed-toolbar .feed-switch { border: 0; padding: 0; background: none; gap: 10px; }
 .feed-toolbar .feed-switch button { min-height: 36px; border: 0; border-radius: 0; padding: 3px 4px; border-bottom: 2px solid transparent; }
 .feed-toolbar .feed-switch button[aria-pressed=true] { color: var(--link); border-bottom-color: var(--accent); background: transparent; }

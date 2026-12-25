@@ -285,8 +285,10 @@ async fn save_cached_content(
     let root = media.root.parent().ok_or("Invalid media root")?.to_owned();
     let base = media.server.base.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        reddit_offline::linked_content::save_cached(&root, &id, &content, &collection)?;
-        library_view(&root, &base)
+        let saved_id = reddit_offline::linked_content::save_cached(&root, &id, &content, &collection)?;
+        let mut state = library_view(&root, &base)?;
+        state["saved_item_id"] = serde_json::Value::String(saved_id);
+        Ok(state)
     }).await.map_err(|e| e.to_string())?
 }
 
