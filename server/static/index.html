@@ -7,35 +7,57 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon.png">
   <link rel="icon" href="/icon.png">
+  <link rel="preload" href="/reader.wasm" as="fetch" crossorigin>
   <link rel="stylesheet" href="/style.css">
   <title>Hrungnir</title>
+  <script defer src="/feed.js"></script>
+  <script defer src="/discussion.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
   <header>
     <a class="brand" href="#home"><img src="/icon.png" alt="">Hrungnir</a>
     <form id="search">
-      <input id="query" type="search" aria-label="Search Reddit or open a community" placeholder="Search or type r games" maxlength="100" required>
+      <input id="query" type="search" aria-label="Search Reddit or open a community" placeholder="Search or r games" maxlength="100" required>
+      <select id="scope" aria-label="Search in"><option value="">All Reddit</option><option value="here">This feed</option><option value="local">Offline</option></select>
       <button>Go</button>
     </form>
-    <button id="shelf">Offline <span id="count"></span></button>
+    <button id="library">Library</button>
+    <button id="shelf">Offline <span id="count">0</span></button>
+    <button id="settings" title="Reading preferences and keyboard shortcuts">Settings</button>
     <span id="network" role="status">Connecting</span>
   </header>
+  <div id="tabs" aria-label="Open posts" hidden></div>
   <div id="status" role="status" hidden></div>
   <main>
     <nav>
       <h2>Communities</h2>
       <div id="communities"></div>
+      <h2 id="history-title">Searches</h2>
+      <div id="history"></div>
       <h2>Recently opened</h2>
       <div id="recent"></div>
     </nav>
     <section id="feed">
       <div class="bar">
         <h1 id="heading">Posts</h1>
-        <select id="sort" aria-label="Sort posts"><option value="hot">Hot</option><option value="new">New</option><option value="top">Top</option><option value="rising">Rising</option></select>
+        <button id="favorite" aria-label="Favorite community">☆</button>
+        <select id="sort" aria-label="Sort posts"></select>
+        <select id="period" aria-label="Top period" hidden><option value="hour">Hour</option><option value="day">Day</option><option value="week">Week</option><option value="month">Month</option><option value="year">Year</option><option value="all">All time</option></select>
         <button id="refresh">Refresh</button>
       </div>
       <div id="feeds"></div>
+      <div id="filters">
+        <input type="search" id="filter" placeholder="Filter posts" aria-label="Filter loaded posts">
+        <select id="flair" aria-label="Filter by flair or collection" hidden></select>
+        <button id="density">Compact</button>
+      </div>
+      <div id="media-controls" hidden>
+        <button id="batch">Fetch all media</button>
+        <label><input id="auto" type="checkbox"> Auto</label>
+        <select id="auto-scope" aria-label="Auto fetch media in"><option value="here">This feed</option><option value="all">All feeds</option></select>
+        <span id="batch-status" class="small" role="status"></span>
+      </div>
       <div id="rows"></div>
       <button id="more" hidden>Load more posts</button>
     </section>
@@ -44,6 +66,14 @@
       <div id="content"></div>
     </article>
   </main>
+  <dialog id="preferences">
+    <form method="dialog"><h1>Reader settings</h1><button>Close</button></form>
+    <label>Theme <select id="theme"><option value="dark">Classified</option><option value="light">Light</option></select></label>
+    <label>Reading size <input type="range" min="90" max="145" step="5" id="size"></label>
+    <label><input type="checkbox" id="warm"> Cache the next two discussions while reading</label>
+    <p class="small">J / K move · L open or expand · H back or collapse · / search · Shift + J / K switch tabs · Esc return to posts</p>
+    <p class="small">Library is shared across your devices on this server. Offline shows this browser’s copies. Save media separately for offline playback.</p>
+  </dialog>
   <noscript>Enable JavaScript to read your cached posts.</noscript>
 </body>
 </html>

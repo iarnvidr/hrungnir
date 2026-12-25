@@ -74,15 +74,22 @@ def fetch(req):
     index = read(INDEX, {'feeds': [], 'recent': []})
     if action in ('feed', 'search'):
         if action == 'feed':
-            snap = cli('fetch-reddit', key, '--sort', req['sort'], '--pages', str(req['pages']))['result']
+            snap = cli('fetch-reddit', key, '--sort', req['sort'], '--period', req['period'],
+                       '--pages', str(req['pages']))['result']
             slug = key + '-' + req['sort']
+            if req['period'] != 'day':
+                slug += '-' + req['period']
         else:
-            snap = cli('search-reddit', key)['result']
-            slug = 'q-' + hashlib.sha256(key.encode()).hexdigest()[:16]
+            args = ['--subreddit', req['sub']] if req['sub'] else []
+            snap = cli('search-reddit', key, '--sort', req['sort'], *args)['result']
+            slug = 'q-' + hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()[:16]
         rows = []
         for t in snap['threads']:
             item = merge_post(t, snap.get('media_hints', {}).get(t['id']))
-            rows.append({k: item[k] for k in ('id', 'subreddit', 'title', 'flair', 'hint', 'comment_count') if k in item})
+            row = {k: item[k] for k in ('id', 'subreddit', 'title', 'flair', 'hint', 'comment_count',
+                                         'link_url', 'permalink', 'opened', 'assets') if k in item}
+            row['excerpt'] = item.get('body', '')[:240]
+            rows.append(row)
         if not rows:
             raise RuntimeError('No posts returned. Previous results were kept.')
         feed = dict(req, slug=slug, updated=int(time.time()), count=len(rows))
@@ -94,15 +101,19 @@ def fetch(req):
     item = read(path)
     if not item:
         raise RuntimeError('Refresh the feed to load this post.')
-    if action in ('post', 'more'):
+    if action == 'open' and item.get('opened'):
+        return key
+    if action in ('open', 'post', 'more'):
         url = urljoin('https://www.reddit.com', item['permalink'])
         if urlsplit(url).hostname != 'www.reddit.com' or urlsplit(url).scheme != 'https':
             raise ValueError()
-        args = ['fetch-post', url] if action == 'post' else ['fetch-comments', url, '--branches', '6']
+        args = ['fetch-comments', url, '--branches', '6'] if action == 'more' else ['fetch-post', url]
         result = cli(*args)['result']
         t = next(t for t in result['threads'] if t['id'] == key)
         item = merge_post(t, result.get('media_hints', {}).get(key), True)
     elif action == 'media':
+        if item.get('assets') and all((CACHE / a['name']).is_file() for a in item['assets']):
+            return key
         assets = cli('media', 'fetch', key)['assets']
         if not assets:
             raise RuntimeError('No downloadable media found.')
@@ -141,4 +152,4 @@ def work():
 if __name__ == '__main__':
     while True:
         work()
-        time.sleep(0.5)
+        time.sleep(0.08)

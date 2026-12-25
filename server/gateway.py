@@ -1,5 +1,8 @@
 """Owner-only Tailnet gateway. No TCP listener and no outbound network."""
 from http.server import BaseHTTPRequestHandler
+import gzip
+import threading
+import time
 import json
 import mimetypes
 import os
@@ -15,9 +18,24 @@ APP = Path('/app/static')
 HOST = os.environ['PUBLIC_HOST']
 OWNER = os.environ['TAILNET_LOGIN']
 SOCKET = Path('/socket/reader.sock')
-FILES = {'index.html', 'app.js', 'sw.js', 'style.css', 'manifest.webmanifest',
-         'Inter.ttf', 'Cinzel.ttf', 'IBMPlexMono.ttf', 'icon.png', 'icon-512.png'}
-FEED = re.compile(r'feed-(?:[a-z0-9_]{2,21}-(?:hot|new|top|rising)|q-[a-f0-9]{16})')
+FILES = {'index.html', 'app.js', 'feed.js', 'discussion.js', 'sw.js', 'style.css', 'manifest.webmanifest',
+         'reader.wasm', 'Inter.ttf', 'Cinzel.ttf', 'IBMPlexMono.ttf', 'icon.png', 'icon-512.png'}
+FEED = re.compile(r'feed-(?:[a-z0-9_]{2,21}-(?:hot|new|top|rising|top-(?:hour|week|month|year|all))|q-[a-f0-9]{16})')
+LOCK = threading.Lock()
+
+
+def feed_with_previews(path):
+    """Include compact metadata even for feeds written before this update."""
+    data = read(path)
+    for row in data['rows']:
+        if 'excerpt' in row or not POST.fullmatch(row['id']):
+            continue
+        item = read(CACHE / (row['id'] + '.json'), {})
+        for field in ('link_url', 'permalink', 'opened', 'hint', 'assets', 'comment_count'):
+            if field in item:
+                row[field] = item[field]
+        row['excerpt'] = item.get('body', '')[:240]
+    return data
 
 
 class Reader(BaseHTTPRequestHandler):
@@ -28,24 +46,64 @@ class Reader(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(25)
 
-    def start(self, status, kind, size):
+    def start(self, status, kind, size, compressed=False):
         self.send_response(status)
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(size))
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Vary', 'Accept-Encoding')
+        if compressed:
+            self.send_header('Content-Encoding', 'gzip')
         self.send_header('Content-Security-Policy',
-                         "default-src 'self'; connect-src 'self'; img-src 'self'; media-src 'self'; "
+                         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self'; media-src 'self'; "
                          "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
 
-    def reply(self, status, result):
-        body = json.dumps(result).encode()
-        self.start(status, 'application/json', len(body))
+    def send_bytes(self, status, body, kind):
+        compressed = len(body) > 1024 and 'gzip' in self.headers.get('Accept-Encoding', '')
+        if compressed:
+            body = gzip.compress(body, compresslevel=3, mtime=0)
+        self.start(status, kind, len(body), compressed)
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(body)
+
+    def reply(self, status, result):
+        self.send_bytes(status, json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode(),
+                        'application/json')
+
+    def library(self, request):
+        key = request['target']
+        with LOCK:
+            library = read(QUEUE / 'library.json', {})
+            if request['action'] == 'save':
+                item = read(CACHE / (key + '.json'))
+                if not item or not item.get('opened'):
+                    return self.reply(409, {'error': 'Open this discussion before saving it.'})
+                library[key] = {k: item[k] for k in ('id', 'title', 'subreddit', 'comment_count', 'hint') if k in item}
+                library[key].update(collection=request['collection'], saved=int(time.time()))
+            else:
+                library.pop(key, None)
+            publish(QUEUE / 'library.json', library)
+        self.reply(200, library)
+
+    def pending(self, key):
+        # A waiting reader gets the completed snapshot on this request. Older
+        # clients keep their job IDs and can poll without a protocol change.
+        wait = self.headers.get('Prefer') == 'wait=10'
+        deadline = time.monotonic() + (10 if wait else 0)
+        while True:
+            done = read(QUEUE / (key + '.done'))
+            if done:
+                target = done.get('key', '')
+                if wait and (POST.fullmatch(target) or FEED.fullmatch(target)):
+                    done['snapshot'] = read(CACHE / (target + '.json'))
+                return self.reply(200, done)
+            if time.monotonic() >= deadline:
+                return self.reply(202, {'pending': True, 'job': key})
+            time.sleep(0.06)
 
     def allowed(self):
         # Serve rewrites Host to localhost for a Unix upstream. The private
@@ -71,10 +129,30 @@ class Reader(BaseHTTPRequestHandler):
             request = validate(json.loads(self.rfile.read(n)))
         except (ValueError, KeyError, TypeError):
             return self.reply(400, {'error': 'Invalid request'})
-        if len(list(QUEUE.glob('*.job'))) >= 12:
-            return self.reply(429, {'error': 'Queue full. Try again shortly.'})
-        key = secrets.token_hex(12)
-        publish(QUEUE / (key + '.job'), request)
+        if request['action'] in ('save', 'unsave'):
+            return self.library(request)
+        if request['action'] in ('open', 'media', 'article') and self.headers.get('Prefer') == 'wait=10':
+            item = read(CACHE / (request['target'] + '.json'), {})
+            field = {'open': 'opened', 'media': 'assets', 'article': 'article'}[request['action']]
+            if item.get(field):
+                return self.reply(200, {'key': request['target'], 'snapshot': item})
+        with LOCK:
+            jobs = list(QUEUE.glob('*.job'))
+            key = None
+            for path in jobs:
+                try:
+                    if read(path) == request:
+                        key = path.stem
+                        break
+                except FileNotFoundError:
+                    continue
+            if not key:
+                if len(jobs) >= 12:
+                    return self.reply(429, {'error': 'Queue full. Try again shortly.'})
+                key = secrets.token_hex(12)
+                publish(QUEUE / (key + '.job'), request)
+        if self.headers.get('Prefer') == 'wait=10':
+            return self.pending(key)
         self.reply(202, {'job': key})
 
     def do_GET(self):
@@ -83,12 +161,11 @@ class Reader(BaseHTTPRequestHandler):
         route = urlsplit(self.path).path
         if route.startswith('/api/jobs/') and JOB.fullmatch(route[10:]):
             key = route[10:]
-            done = read(QUEUE / (key + '.done'))
-            if done:
-                return self.reply(200, done)
-            if (QUEUE / (key + '.job')).is_file():
-                return self.reply(202, {'pending': True})
+            if (QUEUE / (key + '.job')).is_file() or (QUEUE / (key + '.done')).is_file():
+                return self.pending(key)
             return self.reply(404, {'error': 'Request expired.'})
+        if route == '/api/cache/library':
+            return self.reply(200, read(QUEUE / 'library.json', {}))
         if route.startswith('/api/cache/'):
             key = route[11:]
             if not (key == 'index' or FEED.fullmatch(key) or POST.fullmatch(key)):
@@ -105,6 +182,10 @@ class Reader(BaseHTTPRequestHandler):
         if path.is_symlink() or not path.is_file():
             return self.reply(404, {})
         kind = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+        if path.parent == CACHE and FEED.fullmatch(path.stem):
+            return self.reply(200, feed_with_previews(path))
+        if path.suffix in ('.html', '.css', '.js', '.webmanifest', '.json', '.wasm'):
+            return self.send_bytes(200, path.read_bytes(), kind)
         with path.open('rb') as f:
             length = os.fstat(f.fileno()).st_size
             first, last = 0, length - 1

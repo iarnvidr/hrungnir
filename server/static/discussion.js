@@ -1,0 +1,196 @@
+'use strict';
+function strip(value) {
+  return (value || '').replace(/\.buffering-track-fill\s*\{[^}]*\}\s*Sorry, something went wrong when loading this video\.\s*View in app/g,'[Video unavailable]');
+}
+function richText(value) {
+  const p = node('p'), text = strip(value);
+  let start=0;
+  // Do not navigate to third parties or load remote embeds in the PWA.
+  for (const match of text.matchAll(/\[([^\[\]\n]+)\]\s*\(\s*(https?:\/\/[^\s)]+)\s*\)|(https?:\/\/[^\s<>]+)/gi)) {
+    const url = match[2] || match[3];
+    let parsed;
+    try { parsed = new URL(url); } catch { continue; }
+    p.append(text.slice(start,match.index));
+    const thread = /(^|\.)reddit\.com$/.test(parsed.hostname) && parsed.pathname.match(/\/comments\/([a-z0-9]+)\//i);
+    const link = button(match[1]?.trim() || parsed.hostname+parsed.pathname,
+      thread ? ()=>go('t3_'+thread[1]) : ()=>copyLink(url),'inline');
+    link.title = (thread?'Open discussion':'Copy link')+' · '+url;
+    p.append(link);
+    start=match.index+match[0].length;
+  }
+  p.append(text.slice(start));
+  return p;
+}
+async function copyLink(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+    status('Link copied.');
+  } catch { status(url); }
+}
+function saveFiles(post) {
+  const assets = post.assets;
+  const paths = assets.map(a=>'/files/'+a.name);
+  const control = button('Save offline · '+(assets.reduce((n,a)=>n+a.size,0)/1048576).toFixed(1)+' MB',async()=>{
+    control.disabled = true;
+    try {
+      const cache = await files;
+      for (let i=0;i<paths.length;i++) {
+        const path = paths[i];
+        if (await cache.match(path)) continue;
+        control.textContent='Saving '+(i+1)+' / '+paths.length+'…';
+        const response = await fetch(path);
+        if (response.status!==200) throw Error();
+        await cache.put(path,response);
+      }
+      ready();
+      status('Media saved on this device.');
+    } catch {
+      control.disabled=false;
+      control.textContent='Retry offline save';
+      status('Could not save media. Check connection and available space.',true);
+    }
+  },'save-files');
+  function ready() {
+    control.disabled=true;
+    control.textContent='Available offline';
+  }
+  files.then(async cache=>{
+    for (const path of paths) if (!await cache.match(path)) return;
+    ready();
+  });
+  return control;
+}
+function showAssets(parent,post) {
+  for (const asset of post.assets) {
+    const media = node(asset.kind==='image'?'img':asset.kind==='audio'?'audio':'video');
+    if (media.tagName==='IMG') media.alt=post.title;
+    else { media.controls=true; media.playsInline=true; media.preload='metadata'; }
+    media.src='/files/'+asset.name;
+    parent.append(media);
+  }
+}
+function updateSave() {
+  const area = $('#save');
+  if (!area || !current) return;
+  const id = current.id;
+  const saved = library[id];
+  const change = async (action,collection)=>{
+    if (action==='save' && !collection?.trim()) return;
+    for (const b of area.children) b.disabled=true;
+    try {
+      library = await request('/api/sync',{action,target:id,collection});
+      await store('library',library);
+      if (feed?.key==='library') showLibrary();
+      status(action==='save'?'Saved in '+library[id].collection:'Removed from library. Offline copy kept.');
+    } catch (e) { status(e.message,true); }
+    updateSave();
+  };
+  area.replaceChildren(button(saved?'Saved · '+saved.collection:'Save post',
+    ()=>change('save',prompt('Collection',saved?.collection || 'Reading')),saved?'ready':''));
+  if (saved) area.append(button('Remove',()=>change('unsave')));
+}
+let nextComments;
+function comments(post) {
+  nextComments?.disconnect();
+  const root=node('section','','comments'), bar=node('div','','actions'), list=node('div');
+  const items = post.comments || [];
+  const total = post.comment_count>items.length ? ' of '+post.comment_count : '';
+  const count = node('h2',items.length+total+' comments offline');
+  const sort=node('select');
+  sort.setAttribute('aria-label','Sort cached comments');
+  for (const name of ['Top','Newest','Oldest','Most replies']) sort.add(new Option(name,name));
+  sort.value=localStorage.commentOrder || 'Top';
+  const filter=node('input');
+  filter.type='search';
+  filter.placeholder='Find in comments';
+  filter.setAttribute('aria-label',filter.placeholder);
+  const toggle = button('Collapse all',()=>{
+    const expand=toggle.textContent==='Expand all';
+    for (const box of list.querySelectorAll('details')) box.open=expand;
+    toggle.textContent=expand?'Collapse all':'Expand all';
+  });
+  buildIndex(1,items);
+  function render() {
+    nextComments?.disconnect();
+    localStorage.commentOrder=sort.value;
+    const rows = selectRows(1,filter.value,'',sort.selectedIndex);
+    const stack=[];
+    let i=0;
+    list.replaceChildren();
+    count.textContent=filter.value ? rows.length/3+' matches' : items.length+total+' comments cached';
+    if (!rows.length) list.append(node('p',filter.value?'No matching comments.':'No comments in this copy.','note'));
+    const more = button('Show more cached comments',append);
+    function append() {
+      const end = Math.min(rows.length,i+120);
+      const fragment=document.createDocumentFragment();
+      for (;i<end;i+=3) {
+        const item=items[rows[i]], depth=rows[i+1], replies=rows[i+2];
+        const box=node('details');
+        box.open=toggle.textContent==='Collapse all';
+        const summary=node('summary',item.author || '[deleted]');
+        const stats=[item.score!=null?item.score+' pts':'',item.created?new Date(item.created).toLocaleDateString():'',
+          replies?replies+(replies===1?' reply':' replies'):''].filter(Boolean);
+        summary.append(node('span','  '+stats.join(' · ')));
+        box.append(summary,richText(item.body));
+        (stack[Math.min(depth,6)-1] || fragment).append(box);
+        stack[depth]=box;
+      }
+      list.append(fragment);
+      if (i===rows.length) { more.remove(); nextComments?.disconnect(); }
+      else list.append(more);
+    }
+    append();
+    if (i<rows.length) {
+      nextComments=new IntersectionObserver(entries=>{
+        if (more.isConnected && entries.some(e=>e.isIntersecting)) append();
+      },{root:$('#reader'),rootMargin:'500px'});
+      nextComments.observe(more);
+    }
+  }
+  sort.onchange=filter.oninput=render;
+  bar.append(count,sort);
+  if (post.comment_count==null || total) bar.append(button('Download more',()=>updatePost('more')));
+  if (items.length) bar.append(toggle,filter);
+  root.append(bar,list);
+  render();
+  return root;
+}
+async function updatePost(action,save=false) {
+  const ticket=view;
+  const labels={post:'Refreshing discussion',more:'Checking for additional replies',article:'Fetching article text',media:'Fetching media'};
+  status(labels[action]+'…');
+  try {
+    const post=await sync({action,target:current.id});
+    if (ticket!==view) return;
+    const added=(post.comments?.length||0)-(current.comments?.length||0);
+    status(action==='more'?(added>0?added+' additional comments cached.':'No additional replies returned.'):'');
+    if (action==='more') {
+      current=post;
+      $('.comments').replaceWith(comments(post));
+    } else paintPost(post);
+    if (save && post.assets?.length) $('#content .save-files').click();
+  } catch(e) { if (ticket===view) status(e.message,true); }
+}
+function paintPost(post) {
+  current=post;
+  const content=$('#content'), actions=node('div','','actions'), meta=node('div','','meta'), save=node('span');
+  save.id='save';
+  meta.append(button('r/'+post.subreddit,()=>community(post.subreddit),'inline sub'),node('span',updated(post.opened)),
+    node('span',known.has(post.id)?'Text offline':'Server copy','ready'));
+  content.replaceChildren(meta,node('h1',post.title),actions);
+  actions.append(save,button('Refresh discussion',()=>updatePost('post')));
+  updateSave();
+  if (post.permalink) actions.append(button('Copy thread link',()=>copyLink(new URL(post.permalink,'https://www.reddit.com').href)));
+  if (post.assets?.length) {
+    actions.append(saveFiles(post));
+    showAssets(content,post);
+  } else if (post.hint) {
+    actions.append(button('Load '+post.hint,()=>updatePost('media'),'primary'),button('Save offline',()=>updatePost('media',true)));
+  } else if (!post.article && post.link_url && !/^https:\/\/(www\.)?reddit\.com\//i.test(post.link_url)) {
+    actions.append(button('Fetch article',()=>updatePost('article')));
+  }
+  if (post.body) content.append(richText(post.body));
+  if (post.article) content.append(node('h3',post.article.title),richText(post.article.body));
+  content.append(comments(post));
+  markRow();
+}

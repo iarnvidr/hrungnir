@@ -22,11 +22,19 @@ def validate(req):
     if action == 'feed' and SUB.fullmatch(target):
         sort, pages = req.get('sort', 'hot'), req.get('pages', 2)
         if sort in ('new', 'hot', 'top', 'rising') and type(pages) is int and 1 <= pages <= 5:
-            return dict(action=action, target=target, sort=sort, pages=pages)
-    if action in ('post', 'more', 'media', 'article') and POST.fullmatch(target):
+            period = req.get('period', 'day') if sort == 'top' else 'day'
+            if period in ('hour', 'day', 'week', 'month', 'year', 'all'):
+                return dict(action=action, target=target, sort=sort, pages=pages, period=period)
+    if action in ('open', 'post', 'more', 'media', 'article', 'unsave') and POST.fullmatch(target):
         return dict(action=action, target=target)
+    if action == 'save' and POST.fullmatch(target):
+        collection = req.get('collection', 'Reading')
+        if isinstance(collection, str) and collection.strip() and len(collection) <= 64 and collection.isprintable():
+            return dict(action=action, target=target, collection=collection.strip())
     if action == 'search' and 1 < len(target) <= 100 and target.isprintable() and not target.startswith('-'):
-        return dict(action=action, target=target)
+        sub, sort = req.get('sub', ''), req.get('sort', 'relevance')
+        if isinstance(sub, str) and (not sub or SUB.fullmatch(sub)) and sort in ('relevance', 'new', 'top', 'comments'):
+            return dict(action=action, target=target, sub=sub, sort=sort)
     raise ValueError()
 
 

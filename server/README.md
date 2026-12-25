@@ -7,6 +7,19 @@ posts, Download more, Fetch article and Fetch media enqueue server work.
 The feed remembers the last successful refresh. Each new listing request
 fetches up to five pages from the beginning.
 
+The browser runs the Rust indexes in `server/reader.rs` as WebAssembly.
+JavaScript handles the DOM, navigation, same-origin requests and Cache Storage.
+The module filters feed text and flair, builds the reply tree, orders siblings
+and searches all cached comments. The reader inserts comments in batches of 40.
+Use / to search, J/K to move, L to open, H to go back and Shift+J/K to switch
+tabs. Star a community to pin it. Settings can prefetch the next two discussions.
+Fetch all media queues server copies one at a time. Auto can apply to one
+subreddit or all feeds. Save offline copies individual files to this browser.
+
+Save post adds a discussion to a collection in the server library. Other
+devices on the same account see these collections when they open Library.
+Removing a library entry keeps the server snapshot and device copies.
+
 The reader has no network interface. It serves the app and cached responses
 over a private Unix socket, proxied by Tailscale Serve. Only the configured
 Tailnet user can reach it. It queues typed requests in a shared directory.
@@ -24,7 +37,9 @@ Use the shared engine's admission wrapper where applicable.
 ```sh
 dagger core directory with-directory --path=/ --source=. docker-build --dockerfile=server/Worker.Dockerfile export --path=../worker.tar
 docker load -i ../worker.tar
+dagger core directory with-directory --path=/ --source=. docker-build --dockerfile=server/Check.Dockerfile directory --path=/tmp export --path=../proof
 cd server
+cp ../../proof/reader.wasm static/
 umask 077
 mkdir -p state/data state/cache state/queue state/socket
 cp ../reader/fonts/*.ttf static/
@@ -67,7 +82,10 @@ Run the following through the same shared Dagger engine from a clean source tree
 dagger core directory with-directory --path=/ --source=. docker-build --dockerfile=server/Check.Dockerfile directory --path=/tmp export --path=../proof
 ```
 
-This runs the repository's Linux Chromium CDP harness with fixture data,
+This compiles the browser module, runs Rust tests and the repository's
+Linux Chromium CDP harness with fixture data,
 closes the HTTP server and checks offline app startup, discussion
 rendering, local media ranges, the device shelf, identity checks and mobile layout.
 Live Reddit fetches require a separate check on the running deployment.
+Deploy the tested `reader.wasm` with its corresponding web assets. Bump the
+shell version in `sw.js` on every change to cached assets, including Wasm.

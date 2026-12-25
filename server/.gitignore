@@ -2,5 +2,6 @@
 /state/
 /__pycache__/
 /static/*.ttf
+/static/reader.wasm
 /static/icon*.png
 /*.tar

@@ -1,8 +1,8 @@
 'use strict';
-const SHELL = 'hrungnir-test-shell-2';
+const SHELL = 'hrungnir-test-shell-3';
 const FILES = 'hrungnir-test-files';
-const paths = ['/', '/app.js', '/style.css', '/manifest.webmanifest', '/icon.png', '/icon-512.png',
-  '/Inter.ttf', '/Cinzel.ttf', '/IBMPlexMono.ttf'];
+const paths = ['/', '/app.js', '/feed.js', '/discussion.js', '/style.css', '/manifest.webmanifest',
+  '/icon.png', '/icon-512.png', '/Cinzel.ttf', '/reader.wasm'];
 
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(SHELL);
@@ -44,12 +44,6 @@ self.addEventListener('fetch', event => {
   if (url.pathname.startsWith('/files/')) event.respondWith(media(req));
   else if (paths.includes(url.pathname)) event.respondWith((async () => {
     const cache = await caches.open(SHELL);
-    try {
-      const result = await fetch(req);
-      if (result.ok) await cache.put(url.pathname, result.clone());
-      return result;
-    } catch (e) {
-      return (await cache.match(url.pathname)) || Response.error();
-    }
+    return (await cache.match(url.pathname)) || fetch(req);
   })());
 });

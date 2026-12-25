@@ -3,361 +3,270 @@ const $ = selector => document.querySelector(selector);
 const api = '/api/cache/';
 const device = caches.open('hrungnir-test-reading');
 const files = caches.open('hrungnir-test-files');
-const narrow = matchMedia('(max-width:740px)');
-const inflight = new Map();
-const known = new Map();
-let index = { feeds: [], recent: [] };
-let feed, current, view = 0, locationKey = '', messageId = 0;
-
+const hot = new Map(), pending = new Map(), known = new Set(), positions = new Map();
+const prefs = JSON.parse(localStorage.readerPrefs || '{}');
+const tabs = prefs.tabs || [];
+let view = 0, feed, current, library = {}, index = {feeds:[],recent:[]}, selected;
+function persist() {
+  prefs.tabs = tabs;
+  localStorage.readerPrefs = JSON.stringify(prefs);
+}
 function node(tag, value = '', cls = '') {
   const el = document.createElement(tag);
-  if (cls) el.className = cls;
-  if (value) el.textContent = value;
+  el.textContent = value;
+  el.className = cls;
   return el;
 }
 function button(label, fn, cls) {
-  const el = node('button', label, cls);
+  const el = node('button',label,cls);
   el.type = 'button';
   el.onclick = fn;
   return el;
 }
 function status(text, error = false) {
-  const id = ++messageId;
   $('#status').textContent = text;
-  $('#status').classList.toggle('error', error);
   $('#status').hidden = !text;
-  if (!error && text && !text.endsWith('…')) setTimeout(() => {
-    if (id === messageId) status('');
-  }, 4500);
+  $('#status').classList.toggle('error',error);
 }
 function connection(online) {
-  $('#network').textContent = online ? 'Connected' : 'Offline';
+  $('#network').textContent = online ? 'Online' : 'Offline';
   $('#network').classList.toggle('online', online);
 }
 function updated(stamp) {
-  return new Date(stamp * 1000).toLocaleString(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'});
+  return stamp ? new Date(stamp * 1000).toLocaleString([], {dateStyle:'medium',timeStyle:'short'}) : '';
+}
+function remember(key, data) {
+  hot.delete(key);
+  hot.set(key,data);
+  if (hot.size > 24) hot.delete(hot.keys().next().value);
+  return data;
 }
 async function local(key) {
-  const response = await (await device).match(api + key);
-  return response?.json();
+  if (hot.has(key)) return hot.get(key);
+  const copy = await (await device).match(api + key);
+  if (copy) return hot.get(key) || remember(key,await copy.json());
 }
-async function cached(key) {
-  let response;
-  try {
-    response = await fetch(api + key);
-    connection(true);
-  } catch {
-    connection(false);
-    return local(key);
+const inventory = device.then(async cache => {
+  for (const q of await cache.keys()) {
+    const id = q.url.split('/').pop();
+    if (/^t3_[a-z0-9]+$/.test(id)) known.add(id);
   }
-  if (response.status === 403) throw Error('This reader is private. Check your Tailnet connection.');
-  if (!response.ok) return local(key);
-  const data = await response.json();
-  if (!key.startsWith('t3_') || data.opened) {
-    try {
-      await (await device).put(api + key, new Response(JSON.stringify(data)));
-      if (data.opened) {
-        known.set(data.id, data);
-        $('#count').textContent = String(known.size);
-      }
-    } catch { status('Device storage is full. This copy is only on the server.', true); }
+  $('#count').textContent = known.size;
+});
+async function store(key, data) {
+  remember(key,data);
+  if (key.startsWith('t3_') && !data.opened) return data;
+  try {
+    await (await device).put(api + key, new Response(JSON.stringify(data)));
+    if (key.startsWith('t3_')) {
+      known.add(key);
+      $('#count').textContent = known.size;
+      markRow(key);
+    }
+  } catch {
+    known.delete(key);
+    status('Could not save an offline copy. Check device storage.',true);
   }
   return data;
 }
-async function runJob(request) {
-  const response = await fetch('/api/sync', {
-    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(request)
-  });
-  const result = await response.json();
-  if (!result.job) throw Error(result.error || 'Unable to queue this request.');
-  for (let i=0; i<270; i++) {
-    await new Promise(resolve => setTimeout(resolve, i<8 ? 600 : 1200));
-    const reply = await fetch('/api/jobs/' + result.job);
-    const row = await reply.json();
-    if (row.error) throw Error(row.error);
-    if (row.key) return row.key;
-  }
-  throw Error('The server is still busy. Reopen this page later.');
-}
-async function sync(request, label, ticket = view) {
-  if (!navigator.onLine) { status('Offline. Open a copy from this device.', true); return; }
-  const key = JSON.stringify(request);
-  if (!inflight.has(key)) inflight.set(key, runJob(request).finally(() => inflight.delete(key)));
-  status(label + '…');
+async function request(path, body) {
+  if (!navigator.onLine) throw Error('Offline. Reconnect to fetch from the server.');
+  const controller = new AbortController();
+  const timer = setTimeout(()=>controller.abort(),16000);
   try {
-    const target = await inflight.get(key);
-    const result = await cached(target);
-    if (!result) throw Error('The fetch finished but no cached copy was returned.');
-    await catalog();
-    if (view === ticket) {
-      status('Updated ' + updated(result.updated || result.opened));
-      return result;
-    }
+    const r = await fetch(path,{method:body ? 'POST' : 'GET', signal:controller.signal,
+      headers:{'Content-Type':'application/json',Prefer:'wait=10'}, body:JSON.stringify(body)});
+    connection(true);
+    if (r.status === 404 && path.startsWith(api)) return null;
+    const data = await r.json();
+    if (data.error || !r.ok) throw Error(data.error || 'Server request failed.');
+    return data;
   } catch (e) {
-    if (view === ticket) status(navigator.onLine ? e.message : 'Offline. Your previous copies are available.', true);
-  }
+    if (e instanceof TypeError || e.name === 'AbortError') {
+      connection(false);
+      throw Error('Server unreachable. Offline copies are still available.');
+    }
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+async function runJob(req) {
+  let result = await request('/api/sync',req);
+  for (let n=0; result.pending && n<18; n++) result = await request('/api/jobs/' + result.job);
+  if (!result.snapshot) throw Error('Work still pending. Try again shortly.');
+  await store(result.key,result.snapshot);
+  return result.snapshot;
+}
+function sync(req) {
+  const id = JSON.stringify(req);
+  if (!pending.has(id)) pending.set(id,runJob(req).finally(()=>pending.delete(id)));
+  return pending.get(id);
+}
+async function catalog() {
+  const before = library;
+  const refresh = async key => {
+    const copy = await local(key);
+    if (copy && key === 'index') index = copy;
+    if (copy && key === 'library' && library === before) library = copy;
+    const version = library;
+    navigation();
+    if (!navigator.onLine) return;
+    const data = await request(api + key);
+    if (!data) return;
+    if (key === 'index') index = data;
+    else if (library === version) {
+      library = data;
+      updateSave();
+      if (feed?.key === 'library') showLibrary();
+    } else return;
+    navigation();
+    await store(key,data);
+  };
+  await Promise.allSettled(['index','library'].map(refresh));
 }
 function go(key) {
   if (location.hash === '#' + key) void route();
   else location.hash = key;
 }
-function community(name, sort = 'hot') { go('feed-' + name + '-' + sort); }
-function openPost(id) { go(id); }
-function strip(value) {
-  return (value || '').replace(/\[([^\[\]\n]+)\]\s*\(\s*https:\/\/[^\s)]+\s*\)/gi, '$1')
-    .replace(/\.buffering-track-fill\s*\{[^}]*\}\s*Sorry, something went wrong when loading this video\.\s*View in app/g, '[Video unavailable]');
-}
-async function inventory() {
-  const store = await device;
-  const rows = await Promise.all((await store.keys()).filter(q => q.url.includes('/api/cache/t3_')).map(async q => (await store.match(q)).json()));
-  known.clear();
-  for (const row of rows.sort((a,b) => b.opened - a.opened)) known.set(row.id, row);
-  $('#count').textContent = String(known.size);
-}
-async function catalog() {
-  index = await cached('index') || index;
-  await inventory();
-  const names = new Set([...index.feeds.filter(f => f.action === 'feed').map(f => f.target), 'popular','games','soccer']);
-  for (const id of ['#communities','#feeds']) {
-    $(id).replaceChildren(...Array.from(names, name => {
-      const item = button('r/' + name, () => community(name));
-      if (feed?.target === name) item.setAttribute('aria-current','true');
-      return item;
-    }));
-  }
-  $('#recent').replaceChildren(...index.recent.slice(0,12).map(row => {
-    const item = button(row.title, () => openPost(row.id));
-    item.title = row.title;
-    return item;
+function renderTabs() {
+  const bar = $('#tabs');
+  bar.hidden = !tabs.length;
+  bar.replaceChildren(...tabs.map(({id,title},i)=>{
+    const tab = node('div');
+    const open = button(title,()=>go(id));
+    open.title = title;
+    open.setAttribute('aria-current',String(id === selected));
+    const close = button('×',()=>{
+      tabs.splice(i,1);
+      persist();
+      renderTabs();
+      if (selected === id) go(tabs[i]?.id || tabs.at(-1)?.id || feed?.key || 'home');
+    });
+    close.setAttribute('aria-label','Close '+title);
+    tab.append(open,close);
+    return tab;
   }));
+  const active = bar.querySelector('[aria-current=true]');
+  if (active) bar.scrollLeft = Math.max(0,active.offsetLeft - bar.clientWidth/2 + active.offsetWidth/2);
 }
-function paintFeed(data) {
-  feed = data;
-  localStorage.lastFeed = data.key;
-  $('#heading').textContent = data.action === 'feed' ? 'r/' + data.target : data.target;
-  $('#sort').hidden = data.action !== 'feed';
-  $('#sort').value = data.sort || 'hot';
-  $('#refresh').hidden = data.action === 'local';
-  $('#more').hidden = data.action !== 'feed' || !data.pages || data.pages >= 5;
-  for (const el of document.querySelectorAll('#communities button,#feeds button')) {
-    el.setAttribute('aria-current',String(el.textContent === 'r/' + data.target));
-  }
-  const list = $('#rows');
-  list.replaceChildren();
-  if (data.updated) list.append(node('div', data.rows.length + ' posts · ' + updated(data.updated), 'small note'));
-  if (!data.rows.length) list.append(node('p', data.action === 'local' ?
-    'Open a discussion to keep its text here. Download media separately for offline playback.' :
-    'No copy on this device. Connect to the server to fetch posts.', 'note'));
-  for (const row of data.rows) {
-    const item = button('', () => openPost(row.id), 'row');
-    item.dataset.id = row.id;
-    item.setAttribute('aria-current', String(row.id === current?.id));
-    const meta = node('div','','meta');
-    meta.append(node('span','r/' + row.subreddit,'sub'));
-    if (row.flair) meta.append(node('span',row.flair));
-    if (row.comment_count != null) meta.append(node('span',row.comment_count + ' comments'));
-    if (known.has(row.id)) meta.append(node('span','Offline','ready'));
-    item.append(meta, node('strong',row.title));
-    list.append(item);
-  }
+async function openThread(id) {
+  const copy = await local(id);
+  return copy?.opened ? copy : sync({action:'open',target:id});
 }
-async function loadFeed(key, ticket, refresh = false, pages = 2) {
-  if (key === 'offline') {
-    paintFeed({key, target:'On this device', action:'local', rows:[...known.values()]});
-    return;
-  }
-  const match = /^feed-([a-z0-9_]{2,21})-(hot|top|new|rising)$/.exec(key);
-  const data = await local(key);
-  if (ticket !== view) return;
-  if (data && !refresh) paintFeed({...data, key});
-  const copy = refresh ? null : await cached(key);
-  if (ticket !== view) return;
-  if (copy) { paintFeed({...copy, key}); return; }
-  if (match || data?.action === 'search') {
-    const req = match ? {action:'feed', target:match[1], sort:match[2], pages} : {action:'search',target:data.target};
-    if (!data) paintFeed({...req, key, rows:[]});
-    const result = await sync(req,'Fetching posts on the server', ticket);
-    if (result) paintFeed({...result, key});
-    else if (data && ticket === view) paintFeed({...data,key});
-  }
-}
-function comments(post) {
-  const root = node('section','','comments');
-  const bar = node('div','','actions');
-  const list = node('div');
-  const items = post.comments || [];
-  const count = items.length + (post.comment_count > items.length ? ' of ' + post.comment_count : '') +
-    (items.length === 1 && !(post.comment_count > 1) ? ' comment cached' : ' comments cached');
-  const sort = node('select');
-  sort.setAttribute('aria-label','Sort cached comments');
-  for (const name of ['Top','Newest','Oldest','Most replies']) sort.add(new Option(name,name));
-  sort.value = localStorage.commentOrder || 'Top';
-  const tree = new Map();
-  for (const item of items) {
-    if (!tree.has(item.parent_id)) tree.set(item.parent_id, []);
-    tree.get(item.parent_id).push(item);
-  }
-  const render = () => {
-    localStorage.commentOrder = sort.value;
-    const visited = new Set();
-    function rank(item) {
-      if (sort.value === 'Most replies') return -(tree.get(item.id)?.length || 0);
-      if (sort.value === 'Top') return item.score == null ? Infinity : -item.score;
-      const date = Date.parse(item.created);
-      return isNaN(date) ? Infinity : date * (sort.value === 'Oldest' ? 1 : -1);
+async function readPost(id,ticket) {
+  const item = feed?.rows.find(r=>r.id===id) || tabs.find(t=>t.id===id);
+  $('#content').replaceChildren(node('h1',item?.title || 'Discussion'),node('p','Opening discussion…','note'));
+  try {
+    const post = await openThread(id);
+    if (view !== ticket) return;
+    if (!tabs.some(t=>t.id===id)) {
+      tabs.push({id,title:post.title});
+      if (tabs.length>20) tabs.shift();
+      persist();
+      renderTabs();
     }
-    function append(parent, id, depth) {
-      for (const item of (tree.get(id) || []).sort((a,b) => rank(a)-rank(b))) {
-        if (visited.has(item.id)) continue;
-        visited.add(item.id);
-        const box = node('details');
-        box.open = true;
-        const summary = node('summary',item.author || '[deleted]');
-        const stats = [item.score != null ? item.score + ' pts' : '',item.created ? new Date(item.created).toLocaleDateString() : ''].filter(Boolean);
-        summary.append(node('span','  ' + stats.join(' · ')));
-        box.append(summary, node('p',strip(item.body)));
-        parent.append(box);
-        append(depth < 5 ? box : parent, item.id, depth+1);
+    paintPost(post);
+    $('#reader').scrollTop = positions.get(id) || 0;
+    if (prefs.warm && feed) {
+      const i = feed.rows.findIndex(row=>row.id === id);
+      if (i>=0) for (const row of feed.rows.slice(i+1,i+3)) {
+        if (view !== ticket || !prefs.warm || !navigator.onLine) break;
+        await openThread(row.id).catch(()=>null);
       }
     }
-    list.replaceChildren();
-    append(list, post.id, 0);
-  };
-  sort.onchange = render;
-  bar.append(node('h2',count), sort);
-  if (post.comment_count == null || post.comment_count > items.length) bar.append(button('Download more', () => updatePost('more')));
-  root.append(bar,list);
-  render();
-  return root;
-}
-async function downloadMedia(asset, control) {
-  const path = '/files/' + asset.name;
-  control.disabled = true;
-  control.textContent = 'Saving…';
-  try {
-    const result = await fetch(path);
-    if (result.status !== 200) throw Error('Could not download file.');
-    await (await files).put(path, result);
-    control.textContent = 'Available offline';
-    status('Media saved on this device.');
-  } catch {
-    control.disabled = false;
-    control.textContent = 'Retry offline save';
-    status('Check your connection and free space.', true);
+  } catch (e) {
+    if (view === ticket) $('#content').replaceChildren(node('p',e.message,'note'),button('Try again',route));
   }
 }
-async function paintPost(post) {
-  current = post;
-  const content = $('#content');
-  const actions = node('div','','actions');
-  const meta = node('div','','meta');
-  meta.append(node('span','r/' + post.subreddit,'sub'), node('span',updated(post.opened)),node('span', known.has(post.id) ? 'Text offline' : 'Server copy', 'ready'));
-  content.replaceChildren(meta,node('h1',post.title),actions);
-  const body = node('div');
-  actions.append(button('Refresh discussion', () => updatePost('post')));
-  if (post.hint && !post.assets?.length) actions.append(button('Fetch media', () => updatePost('media'),'primary'));
-  if (!post.hint && !post.article && post.link_url && !/https:\/\/(www\.)?reddit\.com\//i.test(post.link_url)) {
-    actions.append(button('Fetch article', () => updatePost('article')));
-  }
-  if (post.body) body.append(node('p',strip(post.body)));
-  if (post.article) body.append(node('h3',post.article.title),node('p',strip(post.article.body)));
-  content.append(body,comments(post));
-  for (const row of document.querySelectorAll('.row')) {
-    row.setAttribute('aria-current',String(row.dataset.id === post.id));
-    if (row.dataset.id === post.id && known.has(post.id) && !row.querySelector('.ready')) {
-      row.querySelector('.meta').append(node('span','Offline','ready'));
-    }
-  }
-  for (const asset of post.assets || []) {
-    const path = '/files/' + asset.name;
-    const saved = await (await files).match(path);
-    const media = node(asset.kind === 'image' ? 'img' : asset.kind === 'audio' ? 'audio' : 'video');
-    if (media.tagName !== 'IMG') { media.controls = true; media.playsInline = true; media.preload = 'metadata'; }
-    else media.alt = post.title;
-    media.src = path;
-    const control = button(saved ? 'Available offline' : 'Save offline · ' + (asset.size/1048576).toFixed(1) + ' MB', () => downloadMedia(asset,control));
-    control.disabled = Boolean(saved);
-    body.append(media,control);
-  }
-}
-async function updatePost(action) {
-  const labels = {post:'Fetching discussion',more:'Checking additional replies',article:'Fetching article text',media:'Downloading media on the server'};
-  const data = await sync({action,target:current.id},labels[action]);
-  if (data) await paintPost(data);
-}
-async function readPost(id, ticket) {
-  const saved = await local(id);
-  if (ticket !== view) return;
-  if (saved?.opened) await paintPost(saved);
-  else $('#content').replaceChildren(node('p','Looking for a cached discussion…','note'));
-  if (saved && !navigator.onLine) return;
-  const post = await cached(id);
-  if (ticket !== view) return;
-  if (post?.opened) {
-    if (!saved || JSON.stringify(saved) !== JSON.stringify(post)) await paintPost(post);
-    await inventory();
-    return;
-  }
-  if (saved) return;
-  const data = await sync({action:'post',target:id},'Fetching discussion on the server',ticket);
-  if (data) await paintPost(data);
-  else if (view === ticket) $('#content').replaceChildren(node('p','No cached discussion available.','note'),button('Try again',route));
-}
-async function route() {
-  const ticket = ++view;
-  status('');
+function route() {
+  nextComments?.disconnect();
+  if (current) positions.set(current.id,$('#reader').scrollTop);
+  const ticket = ++view, key = location.hash.slice(1);
+  selected = /^t3_[a-z0-9]{2,16}$/.test(key) ? key : null;
   current = null;
-  const key = location.hash.slice(1);
-  const post = /^t3_[a-z0-9]+$/.test(key);
-  document.body.classList.toggle('reading',post);
+  status('');
+  document.body.classList.toggle('reading',!!selected);
   $('#reader').scrollTop = 0;
-  try {
-    if (post) {
-      if (!feed) await loadFeed(localStorage.lastFeed || 'feed-popular-hot',ticket);
-      if (ticket === view) await readPost(key,ticket);
-    } else {
-      locationKey = /^(offline|feed-[a-z0-9_-]+)$/.test(key) ? key : 'feed-popular-hot';
-      $('#content').replaceChildren(node('h1','Choose a post'),node('p','Opened discussions stay on this device for offline reading.','note'));
-      $('#feed').scrollTop = 0;
-      await loadFeed(locationKey,ticket);
-      if (ticket === view && !narrow.matches && feed?.rows?.length) {
-        const first = feed.rows.find(row=>known.has(row.id) || index.recent.some(r=>r.id===row.id));
-        if (first) {
-          const preview = await cached(first.id);
-          if (ticket === view && preview?.opened) await paintPost(preview);
-        }
-      }
-    }
-  } catch (e) { if (ticket === view) status(e.message,true); }
-}
-$('#search').onsubmit = async event => {
-  event.preventDefault();
-  const value = $('#query').value.trim();
-  const match = /^(?:r\s+|\/?r\/)([a-z0-9_]{2,21})\/?$/i.exec(value);
-  if (match) { $('#query').value = ''; community(match[1].toLowerCase()); return; }
-  if (!navigator.onLine) {
-    const rows = [...known.values()].filter(p=>JSON.stringify(p).toLowerCase().includes(value.toLowerCase()));
-    ++view;
-    document.body.classList.remove('reading');
-    paintFeed({key:'offline',target:'Offline matches',action:'local',rows});
-    return;
+  renderTabs();
+  markRow();
+  if (selected) {
+    void readPost(selected,ticket);
+    if (!feed) void loadFeed(localStorage.lastFeed || 'feed-popular-hot');
+  } else {
+    $('#content').replaceChildren(node('h1','Choose a post'),node('p','Opened discussions stay on this device for offline reading.','note'));
+    const next = /^(offline|library|feed-[a-z0-9_-]+)$/.test(key) ? key : 'feed-popular-hot';
+    if (feed?.key !== next || feed.action === 'local') void loadFeed(next);
   }
-  const result = await sync({action:'search',target:value},'Searching Reddit on the server',++view);
-  if (result) go('feed-' + result.slug);
-};
+}
 $('#back').onclick = () => go(feed?.key || 'home');
 $('#shelf').onclick = () => go('offline');
-$('#sort').onchange = e => community(feed.target,e.target.value);
-$('#refresh').onclick = () => loadFeed(feed.key, ++view, true, feed.pages || 2);
-$('#more').onclick = () => loadFeed(feed.key, ++view, true, feed.pages + 1);
+$('#library').onclick = () => go('library');
+$('#settings').onclick = () => $('#preferences').showModal();
+function appearance() {
+  document.documentElement.dataset.theme = $('#theme').value;
+  $('#content').style.fontSize = $('#size').value + '%';
+}
+$('#theme').value = prefs.theme || 'dark';
+$('#size').value = prefs.size || 100;
+$('#warm').checked = !!prefs.warm;
+$('#preferences').oninput = ()=>{
+  prefs.theme = $('#theme').value;
+  prefs.size = $('#size').value;
+  prefs.warm = $('#warm').checked;
+  persist();
+  appearance();
+};
+appearance();
 window.addEventListener('keydown', e => {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'l') {
-    e.preventDefault(); $('#query').focus(); $('#query').select();
+  if ($('#preferences').open) return;
+  const key = e.key.toLowerCase();
+  const typing = e.target.matches('input,textarea,select');
+  if (((e.metaKey || e.ctrlKey) && key==='l') || (!typing && key==='/')) {
+    e.preventDefault(); $('#query').focus(); $('#query').select(); return;
   }
-  if (e.key === 'Escape' && document.body.classList.contains('reading')) $('#back').click();
+  if (typing || e.metaKey || e.altKey || e.ctrlKey) return;
+  if (key==='escape' && selected) return $('#back').click();
+  if (e.target.closest('video,audio')) return;
+  const step = ['j','arrowdown'].includes(key) ? 1 : ['k','arrowup'].includes(key) ? -1 : 0;
+  const back = ['h','arrowleft'].includes(key);
+  if (!step && !back && !['l','arrowright'].includes(key)) return;
+  e.preventDefault();
+  if (e.shiftKey && step && tabs.length) return go(tabs[(tabs.findIndex(t=>t.id===selected)+tabs.length+step)%tabs.length].id);
+  const list = [...document.querySelectorAll(selected ? 'summary' : '.row')].filter(el=>el.offsetHeight);
+  const i = list.indexOf(document.activeElement);
+  if (step) list[Math.min(list.length-1,Math.max(0,i+step))]?.focus();
+  else if (selected && i>=0) list[i].parentNode.open = !back;
+  else if (back) $('#back').click();
+  else list[Math.max(0,i)]?.click();
 });
-window.addEventListener('hashchange', route);
+let core;
+const encoder = new TextEncoder();
+const clean = value => String(value ?? '').replace(/[\r\n\t]/g,' ');
+function send(value) {
+  const bytes = encoder.encode(value);
+  const ptr = core.reserve(bytes.length);
+  new Uint8Array(core.memory.buffer,ptr,bytes.length).set(bytes);
+}
+function buildIndex(slot,rows) {
+  send(rows.map(r=>{
+    const text = slot ? [r.author,r.body] : [r.title,r.subreddit,r.flair,r.excerpt,r.body,
+      r.article?.body,r.comments?.map(c=>c.body).join(' ')];
+    return [r.id,r.parent_id,r.score,Date.parse(r.created),r.collection || r.flair,text.join(' ')].map(clean).join('\t');
+  }).join('\n'));
+  core.index(slot);
+}
+function selectRows(slot,query,group='',order=0) {
+  send(clean(query)+'\t'+clean(group));
+  const length = core.select(slot,order);
+  return new Uint32Array(core.memory.buffer,core.result(slot),length).slice();
+}
 window.addEventListener('offline', () => connection(false));
 window.addEventListener('online', () => { connection(true); void catalog(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => status('Offline startup unavailable.',true));
-catalog().then(route).catch(e=>status(e.message,true));
+connection(navigator.onLine);
+WebAssembly.instantiateStreaming(fetch('/reader.wasm')).then(({instance})=>{
+  core = instance.exports;
+  bindFeed();
+  window.addEventListener('hashchange', route);
+  route();
+  void catalog();
+}).catch(()=>status('Could not start the Rust reader. Reconnect and reload.',true));
