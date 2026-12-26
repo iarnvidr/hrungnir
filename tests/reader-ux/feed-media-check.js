@@ -17,6 +17,22 @@ async (page) => {
       !document.querySelector('#browse-submit').disabled, name);
   };
   await reset();
+  await page.locator('#cache-search-input').fill('r buildap');
+  assert(await page.evaluate(() => document.querySelector('#community-matches button')?.textContent.toLowerCase().startsWith('r/buildapc')),
+    'missing offline subreddit suggestions in command search');
+  await page.locator('#subreddit-input').fill('directory_fix');
+  await page.waitForFunction(() => document.querySelector('#browse-matches button')?.textContent.includes('directory_fixture'));
+  assert(await page.evaluate(() => {
+    const list = window.communityDirectory;
+    list.observe([{subreddit:'NewFixturePlace'}, {subreddit:'bad/name'}]);
+    return list.lookup('newfixture', [], [], 5)[0]?.name === 'newfixtureplace' &&
+      list.lookup('soccre', [], [], 5).some(hit => hit.name.toLowerCase()==='soccer') &&
+      !localStorage.getItem('hrungnir.communities.v1').includes('bad/name');
+  }), 'community learning, name validation or typo suggestions failed');
+  await page.reload();
+  await page.waitForFunction(() => document.querySelectorAll('.thread-item').length === 28);
+  assert(await page.evaluate(() => window.communityDirectory.lookup('newfixture', [], [], 5)[0]?.name === 'newfixtureplace'),
+    'observed community did not survive reload');
   await visit('games');
   assert(await page.evaluate(() => !window.__ux.calls.some(c => c.args?.query === 'r games') &&
     document.querySelector('#current-subreddit').textContent.includes('r/games')), 'command became a search');

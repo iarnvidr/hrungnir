@@ -269,6 +269,9 @@
   }
 
   function resetCacheSearchPopover({ hide = true } = {}) {
+    ui.cacheSearchResults.classList.remove('exact-community');
+    $('#community-matches').replaceChildren();
+    $('#community-matches').hidden = true;
     ui.cacheSearchList.replaceChildren();
     ui.cacheSearchList.setAttribute('aria-busy', 'false');
     ui.cacheSearchStatus.textContent = '';
@@ -3841,6 +3844,7 @@
     for (const returned of result.snapshot.threads) mergedThreads.set(returned.id, returned.id === id ? thread : (threadCache.get(returned.id) || returned));
     snapshot = mergeSnapshot(result.snapshot, { threads: [...mergedThreads.values()] });
     threadCache.set(id, thread);
+    window.communityDirectory.observe([thread]);
     loadedThreadIds.add(id);
     unavailableThreadIds.delete(id);
     if (updateListings) {
@@ -4324,6 +4328,7 @@
   }
 
   function rememberSnapshotThreads(result) {
+    window.communityDirectory.observe(result.threads);
     for (const thread of result.threads) {
       threadCache.set(thread.id, mergeThreadListingData(threadCache.get(thread.id), thread));
     }
@@ -4838,6 +4843,7 @@
   async function browseSubreddit(rawValue = ui.input.value, {
     publicHome = false, sort = publicHome ? 'hot' : preferences.postSort, period = preferences.topPeriod,
   } = {}) {
+    hideBrowseMatches();
     let subreddit;
     try { subreddit = normalizeSubreddit(rawValue); }
     catch (error) { setFeedback(explainError(error), true); ui.input.focus(); return; }
@@ -5241,6 +5247,7 @@
       });
       const appended = merges.filter((thread) => !existing.has(thread.id.toLowerCase()));
       const nextThreads = search.threads.concat(appended);
+      window.communityDirectory.observe(merges);
       for (const thread of merges) snapshotThreads.set(thread.id, thread);
       snapshot = { ...snapshot, threads: [...snapshotThreads.values()] };
       for (const thread of merges) {
@@ -5398,6 +5405,74 @@
     return /^(?:r\s+|\/?r\/)([a-z0-9_]{2,21})\/?$/i.exec(query)?.[1].toLowerCase();
   }
 
+  function hideBrowseMatches() {
+    $('#browse-matches').hidden = true;
+    ui.input.setAttribute('aria-expanded', 'false');
+  }
+
+  function suggestCommunities(input, limit) {
+    const header = input === ui.cacheSearch;
+    const box = $(header ? '#community-matches' : '#browse-matches');
+    const text = input.value.trim();
+    const matches = window.communityDirectory.lookup(text, preferences.favorites, preferences.recent, limit);
+    const shortcut = header && communityShortcut(text);
+    const hits = matches.filter(hit => hit.name.toLowerCase() !== shortcut);
+    box.replaceChildren(...hits.map(({name, reason}) => {
+      const option = element('button', 'community-hit', 'r/' + name);
+      option.type = 'button';
+      option.setAttribute('role', 'option');
+      if (reason) option.append(element('span', 'small', reason));
+      option.addEventListener('click', () => {
+        if (header) {
+          ui.cacheSearch.value = 'r/' + name;
+          void submitHeaderSearch();
+        } else void browseSubreddit(name);
+      });
+      return option;
+    }));
+    box.hidden = !hits.length;
+    if (!header) input.setAttribute('aria-expanded', String(!box.hidden));
+    else if (!box.hidden) setCacheSearchPanel(true);
+    return matches[0]?.name.toLowerCase() === shortcut;
+  }
+
+  function bindDirectory() {
+    let lastSync = 0;
+    function syncNames() {
+      if (document.hidden || Date.now() - lastSync < 15 * 60 * 1000) return;
+      lastSync = Date.now();
+      void invoke('community_directory').then(names => window.communityDirectory.replaceRemote(names))
+        .catch(() => { /* Keep the last good directory while disconnected. */ });
+    }
+    syncNames();
+    document.addEventListener('visibilitychange', syncNames);
+    window.setInterval(syncNames, 15 * 60 * 1000);
+    ui.input.addEventListener('input', () => suggestCommunities(ui.input, 7));
+    ui.input.addEventListener('keydown', event => {
+      if ($('#browse-matches').hidden) return;
+      if (event.key === 'Escape') { event.preventDefault(); hideBrowseMatches(); }
+      if (event.key === 'ArrowDown') { event.preventDefault(); $('#browse-matches button')?.focus(); }
+    });
+    document.addEventListener('pointerdown', event => {
+      if (!event.target.closest('.subreddit-fetch-section')) hideBrowseMatches();
+    });
+    for (const box of [$('#browse-matches'), $('#community-matches')]) {
+      box.addEventListener('keydown', event => {
+        const header = box.id === 'community-matches';
+        const input = header ? ui.cacheSearch : ui.input;
+        if (event.key === 'Escape') {
+          event.preventDefault(); event.stopPropagation();
+          if (header) cancelCacheSearch({hide:true}); else hideBrowseMatches();
+          input.focus();
+        } else if (['ArrowDown','ArrowUp','j','k'].includes(event.key)) {
+          event.preventDefault();
+          if (event.key === 'ArrowUp' || event.key === 'k') (event.target.previousElementSibling || input).focus();
+          else (event.target.nextElementSibling || (header && ui.cacheSearchList.firstElementChild) || event.target).focus();
+        }
+      });
+    }
+  }
+
   function scheduleCacheSearch(delay = 150) {
     const query = ui.cacheSearch.value.trim();
     const scope = $('#search-scope').value;
@@ -5409,17 +5484,21 @@
       resetCacheSearchPopover();
       return;
     }
+    resetCacheSearchPopover();
     const community = communityShortcut(query);
+    const command = /^(?:r\s+|\/?r\/)/i.test(query);
+    const exact = (command || scope === 'all') && suggestCommunities(ui.cacheSearch, command ? 7 : 3);
     if (community) {
-      resetCacheSearchPopover();
       const visit = element('button', 'cache-search-hit', 'Go to r/' + community);
       visit.type = 'button';
       visit.setAttribute('role', 'option');
       visit.addEventListener('click', () => void submitHeaderSearch());
       ui.cacheSearchList.replaceChildren(visit);
+      ui.cacheSearchResults.classList.toggle('exact-community', !!exact);
       setCacheSearchPanel(true);
       return;
     }
+    if (command) return;
     cacheSearchTimer = window.setTimeout(async () => {
       ui.cacheSearchList.replaceChildren();
       ui.cacheSearchList.setAttribute('aria-busy', 'true');
@@ -5989,6 +6068,7 @@
       const hit = redditSearch?.hits?.find(row => row.id === button.dataset.threadId);
       if (hit?.link) await handleAppLink(hit.link);
     } else if (button.matches('.cache-search-hit')) {
+      if (!button.dataset.threadId) { button.click(); return; }
       await openCachedSearchHit({ id: button.dataset.threadId, comment_id: button.dataset.commentId || null });
     } else button.click();
     if (sequence === keyboardNavigationSequence && !ui.readerPanel.hidden) {
@@ -6405,6 +6485,7 @@
   listenForAppLinks();
     listenForTabShortcuts();
 
+    bindDirectory();
     ui.form.addEventListener('submit', (event) => { event.preventDefault(); void browseSubreddit(); });
     ui.cacheSearchClear.disabled = !ui.cacheSearch.value;
     ui.cacheSearchForm.addEventListener('submit', (event) => {
@@ -6454,7 +6535,8 @@
         if (!ui.browsePanel.hidden) focusFirstListing();
         else ui.cacheSearch.blur();
       } else if (event.key === 'ArrowDown' && !ui.cacheSearchResults.hidden) {
-        const first = ui.cacheSearchList.querySelector('.cache-search-hit');
+        const first = (ui.cacheSearchResults.classList.contains('exact-community') && ui.cacheSearchList.firstElementChild)
+          || $('#community-matches button') || ui.cacheSearchList.querySelector('.cache-search-hit');
         if (first) { event.preventDefault(); first.focus(); }
       }
     });

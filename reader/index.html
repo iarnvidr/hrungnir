@@ -7,6 +7,8 @@
   <link rel="icon" href="data:,">
   <title>Hrungnir — Offline Reader</title>
   <link rel="stylesheet" href="style.css">
+  <script defer src="community-names.js"></script>
+  <script defer src="community-directory.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -43,7 +45,8 @@
         <p class="small muted">Sends your query and selected community to DuckDuckGo. Select a Reddit discussion in the results window to open it and fetch available comments here.</p>
         <button type="button" class="button secondary" id="search-web-inline">Try inline DuckDuckGo results</button>
       </div></details>
-      <div id="cache-search-results" class="cache-search-results" role="region" aria-label="Downloaded post search suggestions" hidden>
+      <div id="cache-search-results" class="cache-search-results" role="region" aria-label="Subreddit and downloaded post suggestions" hidden>
+        <div id="community-matches" role="listbox" aria-label="Subreddits" hidden></div>
         <p id="cache-search-status" class="cache-search-status" role="status" aria-live="polite" hidden></p>
         <button id="cache-search-retry" class="button secondary cache-search-retry" type="button" hidden>Retry downloaded search</button>
         <div id="cache-search-list" role="listbox" aria-label="Downloaded matches" aria-busy="false"></div>
@@ -82,12 +85,13 @@
             <label class="small muted" for="subreddit-input">Fetch posts from</label>
             <form id="browse-form" class="browse-form" autocomplete="off">
               <label class="sr-only" for="subreddit-input">Subreddit</label>
-              <input id="subreddit-input" name="subreddit" value="/r/soccer" placeholder="/r/soccer" aria-label="Subreddit, such as /r/soccer" spellcheck="false" autocapitalize="off" autocorrect="off">
+              <input id="subreddit-input" name="subreddit" value="/r/soccer" placeholder="/r/soccer" aria-label="Subreddit, such as /r/soccer" aria-controls="browse-matches" aria-expanded="false" aria-autocomplete="list" spellcheck="false" autocapitalize="off" autocorrect="off">
               <div class="browse-actions">
                 <button id="browse-submit" data-testid="browse-subreddit" type="submit">Fetch posts</button>
                 <button id="browse-refresh" data-testid="refresh-subreddit" type="button" aria-label="Fetch this subreddit again" title="Fetch this subreddit again">↻</button>
               </div>
             </form>
+            <div id="browse-matches" role="listbox" aria-label="Matching subreddits" hidden></div>
           </section>
           <details class="advanced rail-section">
             <summary>Advanced · import and cache</summary>
