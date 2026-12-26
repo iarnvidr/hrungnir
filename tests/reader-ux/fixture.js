@@ -80,6 +80,7 @@
         return null;
       }
       if (command === 'restart_updated_app') return null;
+      if (command === 'community_directory') return ['directory_fixture', 'not/a/name'];
       if (command === 'snapshot') return snap();
       if (command === 'video_stream_candidate') {
         search.streamCandidateCalls.push({ ...args });

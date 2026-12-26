@@ -31,6 +31,7 @@ fn main() {
             "export_support_bundle",
             "record_client_event",
             "record_media_watch",
+            "community_directory",
             "search_cache",
             "get_cache_settings",
             "set_cache_settings",

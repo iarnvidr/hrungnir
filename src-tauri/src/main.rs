@@ -7,6 +7,7 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 mod browser;
 mod browser_api;
+mod community_directory;
 mod focused_comments;
 mod web_links;
 mod connection_test;
@@ -1888,6 +1889,7 @@ fn main() {
             export_support_bundle,
             record_client_event,
             record_media_watch,
+            community_directory::community_directory,
             search_cache,
             get_cache_settings,
             set_cache_settings,
