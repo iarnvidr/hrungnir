@@ -20,6 +20,7 @@ const topics = new Map([
   ['nba','basketball'], ['nfl','american football'], ['movies','films cinema']
 ]);
 let directory, loading, activeOption=-1, searchDraft='';
+let seed=[], discovered=[], syncingNames, lastDirectoryRefresh=0;
 const prefix=/^(?:r\s+|\/?r\/)/i;
 const validName=/^[a-z0-9_]{2,21}$/i;
 const deviceListings=new Map();
@@ -29,16 +30,46 @@ function noteListing(key) {
 }
 const normalizeName=name=>name.toLowerCase().replace(/[\s_]+/g,'');
 
+function rebuildDirectory() {
+  const combined=new Map();
+  for (const name of [...discovered,...seed]) combined.set(name.toLowerCase(),name);
+  directory=[...combined.values()];
+  send(directory.join('\n'));
+  core.set_directory();
+  if (document.activeElement===$('#query') && activeOption<0) refreshSuggestions();
+}
+function acceptDirectory(data) {
+  if (!Array.isArray(data?.names) || !data.names.every(n=>typeof n==='string' && validName.test(n))) return false;
+  if (data.names.length!==discovered.length || data.names.some((name,i)=>name!==discovered[i])) {
+    discovered=data.names;
+    rebuildDirectory();
+  }
+  return true;
+}
+async function syncDirectory() {
+  if (syncingNames || (lastDirectoryRefresh && document.hidden) || Date.now()-lastDirectoryRefresh<15*60000) return;
+  syncingNames=true;
+  try {
+    const saved=await local('communities');
+    if (saved) acceptDirectory(saved);
+    if (!navigator.onLine) return;
+    const result=await request(api+'communities');
+    if (acceptDirectory(result)) {
+      lastDirectoryRefresh=Date.now();
+      await store('communities',result);
+    }
+  } catch { /* The bundled and last successful directories work offline. */ }
+  finally { syncingNames=false; }
+}
+
 function loadDirectory() {
   if (loading) return;
   loading=fetch('/communities.txt').then(async response=>{
     if (!response.ok) throw Error();
     const names=(await response.text()).trim().split('\n');
     if (!names.every(name=>validName.test(name))) throw Error();
-    send(names.join('\n'));
-    core.set_directory();
-    directory=names;
-    if (document.activeElement===$('#query') && activeOption<0) refreshSuggestions();
+    seed=names;
+    rebuildDirectory();
   }).catch(error=>{
     loading=null; // Recent, starred and topic matches still work.
     console.warn('Community directory unavailable',error.message);
@@ -171,6 +202,10 @@ function refreshSuggestions() {
   field.setAttribute('aria-expanded','true');
 }
 function bindSuggestions() {
+  void syncDirectory();
+  window.addEventListener('online',syncDirectory);
+  document.addEventListener('visibilitychange',syncDirectory);
+  setInterval(syncDirectory,15*60000);
   const input=$('#query'), box=$('#suggestions');
   input.onfocus=()=>{ loadDirectory(); refreshSuggestions(); };
   input.oninput=()=>{ loadDirectory(); refreshSuggestions(); };

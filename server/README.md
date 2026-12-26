@@ -28,6 +28,20 @@ adult terms and rows with at least 8% adult flags in either table. This is
 an approximate filter. Topic aliases and newer names live in `suggest.js`.
 Starred, open and recently encountered communities supplement the seed.
 
+The worker backfills `communities.json` from existing post snapshots on
+first start. It learns from captured subreddit fields in listings, search
+results and discussions. It ignores typed queries, author profiles, free
+text and malformed names. When idle, it also samples up to two pages of
+Popular sorted by Hot every six hours. The schedule survives
+restarts. Background samples leave the visible listings unchanged.
+
+The owner-only `/api/cache/communities` endpoint serves up to 50,000 recently
+observed names and a single update time. A name is evidence of a past post,
+not a guarantee that the community is still available. The PWA refreshes
+the list on startup and every 15 minutes while visible, retaining its last
+copy offline. Hrungnir for Mac 0.6.29 can read the same list when configured
+with the Tailnet HTTPS origin in its private `community-origin.txt`.
+
 The browser runs the Rust indexes in `server/reader.rs` as WebAssembly.
 JavaScript handles the DOM, navigation, same-origin requests and Cache Storage.
 The module filters feed text and flair, builds the reply tree, orders siblings

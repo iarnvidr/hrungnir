@@ -167,6 +167,8 @@ class Reader(BaseHTTPRequestHandler):
             return self.reply(404, {'error': 'Request expired.'})
         if route == '/api/cache/library':
             return self.reply(200, read(QUEUE / 'library.json', {}))
+        if route == '/api/cache/communities':
+            return self.reply(200, read(CACHE / 'communities.json', {'names': [], 'updated': 0}))
         if route.startswith('/api/cache/'):
             key = route[11:]
             if not (key == 'index' or FEED.fullmatch(key) or POST.fullmatch(key)):

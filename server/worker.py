@@ -9,11 +9,64 @@ import json
 import shutil
 from urllib.parse import urljoin, urlsplit
 
-from shared import CACHE, QUEUE, JOB, POST, ASSET, publish, read, validate
+from shared import CACHE, QUEUE, JOB, POST, SUB, ASSET, publish, read, validate
 
 DATA = Path('/data')
 INDEX = CACHE / 'index.json'
 PROG = '/opt/hrungnir/hrungnir'
+DISCOVERY_INTERVAL = 6 * 3600
+
+
+def observe(threads, *, backfill=False):
+    """Only trust community fields from captured threads. Never learn raw input."""
+    path = CACHE / 'communities.json'
+    previous = read(path, {'names': []})
+    found = {}
+    for thread in threads:
+        if not isinstance(thread, dict):
+            continue
+        name = thread.get('subreddit')
+        if not isinstance(name, str) or not name.isascii():
+            continue
+        key = name.lower()
+        if SUB.fullmatch(key) and not key.startswith('u_') and key not in ('saved_links', 'popular', 'all'):
+            found.setdefault(key, name)
+    if not found and not backfill:
+        return
+    before = {name.lower(): name for name in previous['names']}
+    # Refresh the position of reobserved names without changing display case.
+    ordered = list(dict.fromkeys([*found, *before]))[:50_000]
+    names = [before.get(key) or found[key] for key in ordered]
+    if names != previous['names'] or not path.exists():
+        publish(path, {'names': names, 'updated': int(time.time())})
+
+
+def seed_directory():
+    if (CACHE / 'communities.json').exists():
+        return
+
+    def cached():
+        for path in CACHE.glob('t3_*.json'):
+            if POST.fullmatch(path.stem) and not path.is_symlink():
+                try:
+                    yield read(path)
+                except (ValueError, OSError):
+                    continue
+    observe(cached(), backfill=True)
+
+
+def discover(now):
+    """Sample Popular on an idle worker without replacing user feeds."""
+    state = QUEUE / 'directory-refresh.json'
+    plan = read(state, {})
+    if (now < plan.get('next', 0) or any(QUEUE.glob('*.job')) or
+            shutil.disk_usage(CACHE).free < 2 * 1024**3):
+        return
+    # A failed upstream or a restart must not cause a tight retry loop.
+    publish(state, {'next': now + DISCOVERY_INTERVAL})
+    result = cli('fetch-reddit', 'popular', '--sort', 'hot', '--period', 'day', '--pages', '2')['result']
+    observe(result['threads'])
+    print('Community directory refreshed from', len(result['threads']), 'posts', flush=True)
 
 
 def cli(*args):
@@ -92,6 +145,7 @@ def fetch(req):
             rows.append(row)
         if not rows:
             raise RuntimeError('No posts returned. Previous results were kept.')
+        observe(rows)
         feed = dict(req, slug=slug, updated=int(time.time()), count=len(rows))
         publish(CACHE / ('feed-' + slug + '.json'), dict(feed, rows=rows))
         index['feeds'] = ([feed] + [f for f in index['feeds'] if f['slug'] != slug])[:36]
@@ -111,6 +165,7 @@ def fetch(req):
         result = cli(*args)['result']
         t = next(t for t in result['threads'] if t['id'] == key)
         item = merge_post(t, result.get('media_hints', {}).get(key), True)
+        observe([item])
     elif action == 'media':
         if item.get('assets') and all((CACHE / a['name']).is_file() for a in item['assets']):
             return key
@@ -150,6 +205,14 @@ def work():
 
 
 if __name__ == '__main__':
+    seed_directory()
+    check_at = 0
     while True:
         work()
+        if time.monotonic() >= check_at:
+            check_at = time.monotonic() + 60
+            try:
+                discover(int(time.time()))
+            except Exception as exc:
+                print('Community discovery failed:', type(exc).__name__, flush=True)
         time.sleep(0.08)

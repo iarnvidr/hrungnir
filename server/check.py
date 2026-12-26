@@ -13,6 +13,7 @@ require_container()
 
 os.environ.update(PUBLIC_HOST='localhost', TAILNET_LOGIN='test@example.org')
 import gateway
+import worker
 from shared import publish, validate
 
 
@@ -25,7 +26,39 @@ class TestProxy(gateway.Reader):
         return super().allowed()
 
 
+def check_directory(tmp):
+    from unittest.mock import patch
+    with patch.object(worker, 'CACHE', tmp), patch.object(worker, 'QUEUE', tmp), patch.object(worker, 'INDEX', tmp/'index.json'):
+        source = tmp/'t3_older.json'
+        publish(source, {'subreddit':'PriorPlace', 'body':'r/UntrustedName'})
+        worker.seed_directory()
+        source.unlink()
+        worker.seed_directory()
+        assert worker.read(tmp/'communities.json')['names'] == ['PriorPlace']
+        worker.observe([{'subreddit':name} for name in ('priorplace','u_person','saved_links','bad/name','../..',None)])
+        assert worker.read(tmp/'communities.json')['names'] == ['PriorPlace']
+        with patch.object(worker, 'cli') as upstream:
+            upstream.return_value = {'result':{'threads':[{'id':'t3_fx','subreddit':'DiscoveryFixture'}]}}
+            queued = tmp/'queued.job'
+            queued.touch()
+            worker.discover(100)
+            upstream.assert_not_called()
+            queued.unlink()
+            worker.discover(101)
+            worker.discover(102)
+            upstream.assert_called_once_with('fetch-reddit', 'popular', '--sort', 'hot', '--period', 'day', '--pages', '2')
+            assert not (tmp/'index.json').exists()
+            upstream.return_value = {'result':{'threads':[{'id':'t3_ab','subreddit':'FromSearch'}]}}
+            worker.fetch(validate({'action':'search','target':'NotACommunity'}))
+            upstream.return_value = {'result':{'threads':[{'id':'t3_cd','subreddit':'FromListing'}]}}
+            worker.fetch(validate({'action':'feed','target':'popular'}))
+        names = worker.read(tmp/'communities.json')['names']
+        assert names == ['FromListing','FromSearch','DiscoveryFixture','PriorPlace']
+        print('PASS: directory backfill, validation, idle discovery, search and feed learning')
+
+
 def check(tmp):
+    check_directory(tmp)
     gateway.APP = Path(__file__).resolve().parent / 'static'
     gateway.CACHE = tmp
     gateway.QUEUE = tmp
@@ -82,8 +115,8 @@ def check(tmp):
             return [...$('#suggestions').children].map(el=>el.dataset.name.toLowerCase());
         };"""
         c.evaluate(type_query + "typeQuery('r worl')")
-        assert c.evaluate("loading.then(()=>directory?.length===20000)")
-        wait_js(c,'directory loaded',"directory?.length===20000 && !$('#suggestions').hidden")
+        wait_js(c,'directory loaded',"seed.length===20000 && discovered.length===4 && !$('#suggestions').hidden")
+        assert c.evaluate("typeQuery('r discoveryfix')[0]==='discoveryfixture'")
         assert c.evaluate("typeQuery('/r/WORLDNEW')[0]==='worldnews' && typeQuery('world news')[0]==='worldnews'")
         assert c.evaluate("typeQuery('r bui').includes('buildapc') && typeQuery('r/buildap')[0]==='buildapc'")
         assert c.evaluate("typeQuery('football').includes('soccer') && typeQuery('soccre').includes('soccer')")
@@ -169,8 +202,9 @@ def check(tmp):
         wait_js(c,'filter sheet dismissed', "!$('#panel').open && document.querySelectorAll('.row').length===1 && !!$('#feed #filter')")
         c.evaluate("$('#rows .note button').click(); $('#phone-search').click()")
         assert c.evaluate("$('#query').offsetWidth>0 && $('#controls nav button').offsetHeight>=44")
-        wait_js(c,'offline directory',"directory?.length===20000")
+        wait_js(c,'offline directory',"seed.length===20000 && discovered.length===4")
         c.evaluate(type_query + 'true')
+        assert c.evaluate("typeQuery('r priorplac')[0]==='priorplace'")
         assert c.evaluate("typeQuery('r/denm').includes('denmark') && $('#suggestion-0').offsetHeight>=44")
         assert c.evaluate("$('#suggestion-0 .small').textContent==='Needs network'")
         c.evaluate("dismissPanel(); $('#context').click(); typeQuery('gam')")
