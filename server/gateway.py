@@ -19,7 +19,8 @@ HOST = os.environ['PUBLIC_HOST']
 OWNER = os.environ['TAILNET_LOGIN']
 SOCKET = Path('/socket/reader.sock')
 FILES = {'index.html', 'app.js', 'feed.js', 'discussion.js', 'sw.js', 'style.css', 'manifest.webmanifest',
-         'reader.wasm', 'storage.js', 'mobile.js', 'Inter.ttf', 'Cinzel.ttf', 'IBMPlexMono.ttf', 'icon.png', 'icon-512.png'}
+         'reader.wasm', 'storage.js', 'mobile.js', 'suggest.js', 'communities.txt',
+         'Inter.ttf', 'Cinzel.ttf', 'IBMPlexMono.ttf', 'icon.png', 'icon-512.png'}
 FEED = re.compile(r'feed-(?:[a-z0-9_]{2,21}-(?:hot|new|top|rising|top-(?:hour|week|month|year|all))|q-[a-f0-9]{16})')
 LOCK = threading.Lock()
 
@@ -184,7 +185,7 @@ class Reader(BaseHTTPRequestHandler):
         kind = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
         if path.parent == CACHE and FEED.fullmatch(path.stem):
             return self.reply(200, feed_with_previews(path))
-        if path.suffix in ('.html', '.css', '.js', '.webmanifest', '.json', '.wasm'):
+        if path.suffix in ('.html', '.css', '.js', '.webmanifest', '.json', '.wasm', '.txt'):
             return self.send_bytes(200, path.read_bytes(), kind)
         with path.open('rb') as f:
             length = os.fstat(f.fileno()).st_size

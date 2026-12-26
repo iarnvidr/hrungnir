@@ -75,6 +75,28 @@ def check(tmp):
         assert c.evaluate("core.memory instanceof WebAssembly.Memory")
         assert c.evaluate("$('#flair').value='Goal Clip'; filterRows(); $('.row').dataset.id==='t3_next' && document.querySelectorAll('.row').length===1")
         c.evaluate("$('#flair').value=''; filterRows(); $('#favorite').click(); $('#density').click()")
+        type_query = """window.typeQuery=value=>{
+            const input=$('#query');
+            input.focus(); input.value=value;
+            input.dispatchEvent(new Event('input',{bubbles:true}));
+            return [...$('#suggestions').children].map(el=>el.dataset.name.toLowerCase());
+        };"""
+        c.evaluate(type_query + "typeQuery('r worl')")
+        assert c.evaluate("loading.then(()=>directory?.length===20000)")
+        wait_js(c,'directory loaded',"directory?.length===20000 && !$('#suggestions').hidden")
+        assert c.evaluate("typeQuery('/r/WORLDNEW')[0]==='worldnews' && typeQuery('world news')[0]==='worldnews'")
+        assert c.evaluate("typeQuery('r bui').includes('buildapc') && typeQuery('r/buildap')[0]==='buildapc'")
+        assert c.evaluate("typeQuery('football').includes('soccer') && typeQuery('soccre').includes('soccer')")
+        assert c.evaluate("typeQuery('r gam')[0]==='games' && $('#suggestion-0 .small').textContent==='Starred'")
+        assert c.evaluate("typeQuery('games').filter(name=>name==='games').length===1 && $('#suggestions').children.length<=7")
+        c.screenshot(Path('/tmp/suggest-desktop.png'))
+        c.command('Input.dispatchKeyEvent',{'type':'keyDown','key':'ArrowDown','code':'ArrowDown'})
+        assert c.evaluate("$('#query').getAttribute('aria-activedescendant')==='suggestion-0'")
+        c.command('Input.dispatchKeyEvent',{'type':'keyDown','key':'Escape','code':'Escape'})
+        assert c.evaluate("$('#suggestions').hidden && $('#query').value==='games'")
+        c.evaluate("typeQuery('r gam'); $('#query').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown'})); $('#search').requestSubmit()")
+        wait_js(c,'suggestion selection',"$('#query').value==='' && $('#suggestions').hidden && feed?.key==='feed-games-hot'")
+        assert not list(tmp.glob('*.job'))
         assert c.evaluate("fetch('/unauthenticated').then(r=>r.status)") == 403
         assert c.evaluate("fetch('/api/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'feed',target:'games'})}).then(r=>r.status)") == 202
         assert len(list(tmp.glob('*.job'))) == 1
@@ -147,6 +169,16 @@ def check(tmp):
         wait_js(c,'filter sheet dismissed', "!$('#panel').open && document.querySelectorAll('.row').length===1 && !!$('#feed #filter')")
         c.evaluate("$('#rows .note button').click(); $('#phone-search').click()")
         assert c.evaluate("$('#query').offsetWidth>0 && $('#controls nav button').offsetHeight>=44")
+        wait_js(c,'offline directory',"directory?.length===20000")
+        c.evaluate(type_query + 'true')
+        assert c.evaluate("typeQuery('r/denm').includes('denmark') && $('#suggestion-0').offsetHeight>=44")
+        assert c.evaluate("$('#suggestion-0 .small').textContent==='Needs network'")
+        c.evaluate("dismissPanel(); $('#context').click(); typeQuery('gam')")
+        assert c.evaluate("$('#suggestion-0 .small').textContent==='Cached'")
+        assert c.evaluate("$('#scope').hidden && $('#suggestion-0').dataset.name.toLowerCase()==='games' && $('#panel').scrollWidth<=$('#panel').clientWidth")
+        c.screenshot(Path('/tmp/suggest-mobile.png'))
+        c.evaluate("$('#suggestion-0').click()")
+        wait_js(c,'phone community tap',"!$('#panel').open && !$('#scope').hidden && feed?.key==='feed-games-hot'")
         c.evaluate("""(async()=>{
           dismissPanel();
           $('#filter').value='second';
@@ -162,8 +194,9 @@ def check(tmp):
         assert c.evaluate("$('#tabs').hidden && $('.sub-tabs').offsetHeight>0")
         c.evaluate("$('.sub-tabs button').click()")
         wait_js(c,'restore filter', "$('#heading').textContent==='r/games' && $('#filter').value==='second' && document.querySelectorAll('.row').length===1")
-        c.evaluate("$('#switcher').click(); $('.sub-tabs div:last-child button').click()")
+        c.evaluate("$('#switcher').click(); $('.find-community').click(); typeQuery('socc'); $('#suggestion-0').click()")
         wait_js(c,'restore scroll', "$('#heading').textContent==='r/soccer' && $('#feed').scrollTop>350 && $('#period').value==='week'")
+        print('PASS: offline directory, prefix, topic, typo, stars, keyboard, mobile tap and existing subreddit tabs')
         c.evaluate("$('#switcher').click(); $('.tab-choices button').click()")
         assert c.evaluate("$('#controls #tabs').offsetHeight>0 && $('#tabs').children.length===2")
         c.screenshot(Path('/tmp/tabs.png'))

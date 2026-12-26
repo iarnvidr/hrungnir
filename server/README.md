@@ -7,6 +7,27 @@ posts, Download more, Fetch article and Fetch media enqueue server work.
 The feed remembers the last successful refresh. Each new listing request
 fetches up to five pages from the beginning.
 
+## Community suggestions
+
+Start typing in search, use `r gam` or `r/gam`, or tap a community name in
+the phone header. Choose a suggestion by tapping it or using the arrow keys
+and Enter. Escape hides the list. With no selection, ordinary search still
+searches posts. An explicit `r/name` also opens names outside the directory.
+Open subreddits keep their selected sort. Names and queries are matched
+locally. The service worker keeps the directory available offline. Opening
+an uncached feed still requires the server.
+
+The bundled `static/communities.txt` is a historical seed list, not a live
+membership count or a guarantee of availability. It uses only community
+names from the [CC0 reddit_mining data](https://github.com/chapmanjacobd/reddit_mining/tree/956f2e5a1617f0575c13180feb00d04fde1a9d73).
+The list combines top_link_subreddits.csv and top_text_subreddits.csv by
+case-insensitive name, drops user profiles and invalid names, requires activity
+in 2022 and at least 500 distinct authors in either table, and orders the
+first 20,000 by the larger author count. A filter excludes names with common
+adult terms and rows with at least 8% adult flags in either table. This is
+an approximate filter. Topic aliases and newer names live in `suggest.js`.
+Starred, open and recently encountered communities supplement the seed.
+
 The browser runs the Rust indexes in `server/reader.rs` as WebAssembly.
 JavaScript handles the DOM, navigation, same-origin requests and Cache Storage.
 The module filters feed text and flair, builds the reply tree, orders siblings

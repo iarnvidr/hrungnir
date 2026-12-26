@@ -242,10 +242,11 @@ async function batchMedia() {
 function bindFeed() {
   $('#search').onsubmit = async e=>{
     e.preventDefault();
-    dismissPanel();
     const q = $('#query').value.trim(), scope = $('#scope').value;
+    if (submitSuggestion(q)) return;
+    dismissPanel();
     const match = /^(?:r\s+|\/?r\/)([a-z0-9_]{2,21})\/?$/i.exec(q);
-    if (match) { $('#query').value=''; community(match[1]); return; }
+    if (match) { $('#query').value=''; openCommunity(match[1]); return; }
     if (!q) return;
     if (scope==='local' || !navigator.onLine) {
       history.pushState(null,'','#offline');

@@ -14,6 +14,7 @@
   <script defer src="/discussion.js"></script>
   <script defer src="/storage.js"></script>
   <script defer src="/mobile.js"></script>
+  <script defer src="/suggest.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -30,9 +31,10 @@
   <header>
     <a class="brand" href="#home"><img src="/icon.png" alt="">Hrungnir</a>
     <form id="search">
-      <input id="query" type="search" aria-label="Search Reddit or open a community" placeholder="Search or r games" maxlength="100" required>
+      <input id="query" type="search" role="combobox" aria-controls="suggestions" aria-expanded="false" aria-autocomplete="list" aria-label="Search Reddit or open a community" placeholder="Search or r games" maxlength="100" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
       <select id="scope" aria-label="Search in"><option value="">All Reddit</option><option value="here">This feed</option><option value="local">Offline</option></select>
       <button>Go</button>
+      <div id="suggestions" role="listbox" aria-label="Subreddits" hidden></div>
     </form>
     <button id="library">Library</button>
     <button id="shelf">Offline <span id="count">0</span></button>

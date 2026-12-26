@@ -51,6 +51,7 @@ const inventory = device.then(async cache => {
   for (const q of await cache.keys()) {
     const id = q.url.split('/').pop();
     if (/^t3_[a-z0-9]+$/.test(id)) known.add(id);
+    noteListing(id);
   }
   $('#count').textContent = known.size;
 });
@@ -58,7 +59,10 @@ async function store(key, data) {
   remember(key,data);
   try {
     if (key.startsWith('t3_')) await cachePost(data);
-    else await (await device).put(api + key, new Response(JSON.stringify(data)));
+    else {
+      await (await device).put(api + key, new Response(JSON.stringify(data)));
+      noteListing(key);
+    }
   } catch {
     status('Could not save an offline copy. Check device storage.',true);
   }
@@ -274,6 +278,7 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
 connection(navigator.onLine);
 WebAssembly.instantiateStreaming(fetch('/reader.wasm')).then(({instance})=>{
   core = instance.exports;
+  bindSuggestions();
   bindMobile();
   bindStorage();
   bindFeed();

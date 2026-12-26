@@ -1,8 +1,9 @@
 'use strict';
-const SHELL = 'hrungnir-test-shell-4';
+const SHELL = 'hrungnir-test-shell-5';
 const FILES = 'hrungnir-test-files';
 const paths = ['/', '/app.js', '/feed.js', '/discussion.js', '/style.css', '/manifest.webmanifest',
-  '/icon.png', '/icon-512.png', '/Cinzel.ttf', '/reader.wasm', '/storage.js', '/mobile.js'];
+  '/icon.png', '/icon-512.png', '/Cinzel.ttf', '/reader.wasm', '/storage.js', '/mobile.js',
+  '/suggest.js', '/communities.txt'];
 
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(SHELL);

@@ -32,6 +32,7 @@ function phoneState() {
 // keeps input, queue progress, focus targets and tab handlers in one place.
 const moved = [];
 function restoreControls() {
+  if ($('#controls #search')) communityMode(false);
   $('#panel').classList.remove('drawer');
   if ($('#controls #tabs')) $('#tabs').hidden=!tabs.length;
   for (const [marker,element] of moved.splice(0)) marker.replaceWith(element);
@@ -55,12 +56,13 @@ function panel(title,build) {
   $('#panel').showModal();
   $('#panel').scrollTop=0;
 }
-function chooseCommunity(focus=false) {
-  panel('Find posts',(slot,move)=>{
+function chooseCommunity(focus=false,only=false) {
+  panel(only?'Find a subreddit':'Find posts',(slot,move)=>{
+    communityMode(only);
     move('#search');
     move('nav');
   });
-  if (focus) $('#query').focus();
+  if (focus) { $('#query').focus(); $('#query').select(); }
 }
 function saveFeedPosition() {
   if (!feed || feed.action!=='feed' || !$('#feed').offsetWidth) return;
@@ -130,7 +132,7 @@ function showTabs() {
       if (!list.length) subs.append(node('p','Open a subreddit to keep it here.','note'));
     }
     draw();
-    const find=button('',()=>chooseCommunity(true),'find-community');
+    const find=button('',()=>chooseCommunity(true,!subs.hidden),'find-community');
     slot.append(find);
     choose(!!selected || !prefs.communities?.length);
   });
@@ -193,7 +195,7 @@ function bindMobile() {
   phone.addEventListener('change',dismissPanel);
   window.addEventListener('pagehide',saveFeedPosition);
   $('#phone-search').onclick=()=>chooseCommunity(true);
-  $('#context').onclick=()=>chooseCommunity();
+  $('#context').onclick=()=>chooseCommunity(true,true);
   $('#options').onclick=feedOptions;
   $('#phone-back').onclick=()=>$('#back').click();
   $('#jump').onclick=()=>$('.comments')?.scrollIntoView({block:'start'});

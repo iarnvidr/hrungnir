@@ -238,3 +238,18 @@ dialog input[type=checkbox]{flex:none}
   body.reading #phone-head{padding-inline:1px}
   body.reading #context{font-size:.94rem}
 }
+#search{position:relative}
+#suggestions{position:absolute;inset:calc(100% + 6px) 0 auto;z-index:5;overflow:auto;overscroll-behavior:contain;max-height:55dvh;background:var(--panel);border:1px solid var(--line);border-radius:4px}
+#suggestions button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:44px;padding:8px 12px;border:0;border-bottom:1px solid var(--line);border-radius:0;text-align:left;color:var(--text);font-weight:450}
+#suggestions button:last-child{border-bottom:0}
+#suggestions button:is(:hover,[aria-selected=true]){background:var(--raised);color:var(--link)}
+#suggestions button[aria-selected=true]{box-shadow:inset 3px 0 var(--accent)}
+#suggestions strong{color:var(--accent)}
+#suggestions .small{white-space:nowrap;font-size:.75rem}
+@media(max-width:740px){
+  #controls #search.communities-only #query{flex:1}
+  #suggestions{position:static;flex-basis:100%;max-height:45dvh;border-inline:0;border-radius:0}
+  #suggestions button{font-size:1rem;padding:10px 0;white-space:normal;min-height:48px}
+  #suggestions button[aria-selected=true]{padding-left:10px}
+  #controls:has(#suggestions:not([hidden])) nav{display:none}
+}
