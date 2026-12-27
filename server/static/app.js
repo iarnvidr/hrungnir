@@ -24,6 +24,7 @@ function button(label, fn, cls) {
   return el;
 }
 function status(text, error = false) {
+  $('#status').classList.remove('update-notice');
   $('#status').textContent = text;
   $('#status').hidden = !text;
   $('#status').classList.toggle('error',error);

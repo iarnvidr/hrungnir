@@ -7,6 +7,7 @@ function notice(content) {
   box.replaceChildren(message);
   box.hidden=false;
   box.classList.remove('error');
+  box.classList.add('update-notice');
   setTimeout(()=>{ if (box.contains(message)) status(''); },7000);
 }
 
@@ -20,9 +21,14 @@ function capturePosition(pane,selector) {
   const id=row?.closest('[data-id]')?.dataset.id;
   if (!id) return null;
   const offset=row.getBoundingClientRect().top-edge;
+  const focused=pane.contains(document.activeElement)?document.activeElement.closest('[data-id]')?.dataset.id:null;
   return {id,restore(){
     const next=pane.querySelector('[data-id="'+CSS.escape(id)+'"]');
     if (next) pane.scrollTop+=next.getBoundingClientRect().top-pane.getBoundingClientRect().top-offset;
+    if (focused) {
+      const el=pane.querySelector('[data-id="'+CSS.escape(focused)+'"]');
+      (el?.querySelector('summary')||el)?.focus({preventScroll:true});
+    }
   }};
 }
 
@@ -69,7 +75,7 @@ function bindPull(pane,post,hint) {
   },{passive:false});
   pane.addEventListener('touchcancel',cancel);
   pane.addEventListener('touchend',event=>{
-    const trigger=start?.armed && start.view===view && start.generation===generation &&
+    const trigger=start?.armed && start.view===view && (post || start.generation===generation) &&
       available() && pane.scrollTop<=0 && !event.touches.length;
     cancel();
     if (!trigger) return;
@@ -80,6 +86,9 @@ function bindPull(pane,post,hint) {
 }
 
 function bindRefresh() {
+  $('#feed').addEventListener('scroll',()=>{
+    if ($('#feed').scrollTop<=0 && !selected) applyWaitingFeed();
+  },{passive:true});
   for (const [kind,initial] of [['feed',10],['post',5]]) {
     const select=$('#'+kind+'-minutes');
     const choices=[0,1,5,10,15,30,60];

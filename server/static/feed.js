@@ -1,5 +1,13 @@
 'use strict';
 let generation = 0, batch = 0;
+let waitingFeed=null;
+function applyWaitingFeed() {
+  if (!waitingFeed || waitingFeed.key!==feed?.key || selected) return;
+  const update=waitingFeed;
+  waitingFeed=null;
+  paintFeed(update);
+  if ($('#status .show-posts')) status('');
+}
 const community = (name,sort='hot',period='day') => go('feed-'+name.toLowerCase()+'-'+sort+(sort==='top' && period!=='day' ? '-'+period : ''));
 function navigation() {
   const names = new Set([...(prefs.stars || []),'popular','games','soccer',
@@ -96,6 +104,7 @@ function showLibrary() {
     empty:'Save an open discussion to add it to your library.'});
 }
 function paintFeed(data) {
+  waitingFeed=null;
   const same = feed?.key===data.key;
   const state=trackCommunity(data);
   $('#offline-view').hidden=data.key!=='offline';
@@ -198,13 +207,25 @@ async function loadFeed(key,force=false,pages=2,automatic=false) {
     if (ticket===generation) {
       const previous = feed?.key===key ? feed.rows : [];
       const anchor = previous.length ? capturePosition($('#feed'),'.row') : null;
+      const sameSize=feed?.pages===result.pages;
+      const ids = new Set(previous.map(row=>row.id));
+      const added=result.rows.filter(row=>!ids.has(row.id)).length;
+      const label=added+' new '+(added===1?'post':'posts');
+      // The server can replace the whole ranking. Keep the current copy
+      // on screen until the reader wants to move back to the top.
+      if (automatic && anchor && (added || !result.rows.some(row=>row.id===anchor.id))) {
+        waitingFeed={...result,key};
+        if (!selected) notice(button(added?'Show '+label:'Show updated feed',()=>{
+          $('#feed').scrollTop=0;
+          applyWaitingFeed();
+        },'inline show-posts'));
+        return;
+      }
       if (!automatic) status('');
       paintFeed({...result,key});
       anchor?.restore();
-      if (force && previous.length && !selected && pages===result.pages) {
-        const ids = new Set(previous.map(row=>row.id));
-        const added=result.rows.filter(row=>!ids.has(row.id)).length;
-        if (added) notice(button(added+' new '+(added===1?'post':'posts')+' · Go to top',()=>{
+      if (force && previous.length && !selected && sameSize) {
+        if (added) notice(button(label+' · Go to top',()=>{
           $('#feed').scrollTop=0;
           status('');
         },'inline'));

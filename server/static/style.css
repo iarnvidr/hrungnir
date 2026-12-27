@@ -22,6 +22,8 @@ input{width:100%;min-width:0;background:var(--bg)}
 header #network{white-space:nowrap}
 #status{padding:7px 18px;background:var(--raised);font-size:.92em;color:var(--link)}
 #status.error{color:var(--red)}
+#status.update-notice{position:fixed;bottom:calc(68px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);z-index:5;max-width:95vw;width:max-content;border:1px solid var(--line);border-radius:5px;padding:4px 12px}
+#status.update-notice button{min-height:44px}
 #pull-hint{position:fixed;top:calc(58px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:10;pointer-events:none;background:var(--raised);border:1px solid var(--line);border-radius:5px;padding:8px 14px;white-space:nowrap}
 #pull-hint.ready,.new-reply>summary strong,.show-new{color:var(--accent)}
 .comments details.new-reply{border-left-color:var(--accent)}

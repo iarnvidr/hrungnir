@@ -139,7 +139,17 @@ def check(tmp):
             if (calls.length!==1) return false;
             pull($('#feed'),0,110);
             await new Promise(resolve=>setTimeout(resolve,80));
-            return calls.length===2 && calls.every(req=>req.action==='feed' && req.target==='games' && req.pages===2);
+            if (calls.length!==2 || !calls.every(req=>req.action==='feed' && req.target==='games' && req.pages===2)) return false;
+            const original=feed;
+            const rows=Array.from({length:50},(_,i)=>({id:'t3_roll'+i,title:'Post '+i,subreddit:'games'}));
+            paintFeed({...feed,rows});
+            $('#feed').scrollTop=750;
+            const first=$('.row');
+            sync=async()=>original;
+            await checkActive(Date.now()+610000);
+            if ($('.row')!==first || $('#feed').scrollTop!==750 || !$('.show-posts')) return false;
+            $('.show-posts').click();
+            return !waitingFeed && $('#feed').scrollTop===0 && $('.row').dataset.id==='t3_test';
           } finally {sync=real;status('');}
         })()""")
         assert c.evaluate("$('#flair').value='Goal Clip'; filterRows(); $('.row').dataset.id==='t3_next' && document.querySelectorAll('.row').length===1")
