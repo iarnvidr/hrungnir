@@ -5,6 +5,7 @@ const device = caches.open('hrungnir-test-reading');
 const files = caches.open('hrungnir-test-files');
 const hot = new Map(), pending = new Map(), known = new Set(), positions = new Map();
 const prefs = JSON.parse(localStorage.readerPrefs || '{}');
+if (location.search==='?signin') history.replaceState(null,'','/'+location.hash);
 const tabs = prefs.tabs || [];
 let view = 0, feed, current, library = {}, index = {feeds:[],recent:[]}, selected;
 function persist() {
@@ -74,8 +75,13 @@ async function request(path, body) {
   const controller = new AbortController();
   const timer = setTimeout(()=>controller.abort(),16000);
   try {
-    const r = await fetch(path,{method:body ? 'POST' : 'GET', signal:controller.signal,
+    const r = await fetch(path,{method:body ? 'POST' : 'GET', signal:controller.signal, redirect:'manual',
       headers:{'Content-Type':'application/json',Prefer:'wait=10'}, body:JSON.stringify(body)});
+    if (r.type==='opaqueredirect' || r.status===401) {
+      $('#sign-in').hidden=false;
+      throw Error('Sign in to sync. Offline copies are still available.');
+    }
+    if (r.ok) $('#sign-in').hidden=true;
     connection(true);
     if (r.status === 404 && path.startsWith(api)) return null;
     const data = await r.json();
@@ -184,6 +190,7 @@ async function readPost(id,ticket) {
   }
 }
 function route() {
+  $('#sign-in').href='/?signin'+location.hash;
   dismissPanel();
   saveFeedPosition();
   nextComments?.disconnect();

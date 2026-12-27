@@ -18,6 +18,15 @@ from shared import publish, validate
 
 
 class TestProxy(gateway.Reader):
+    def do_GET(self):
+        if self.path=='/login-required':
+            self.send_response(302)
+            self.send_header('Location','/login')
+            self.send_header('Content-Length','0')
+            self.end_headers()
+            return
+        super().do_GET()
+
     def allowed(self):
         if self.path != '/unauthenticated':
             self.headers['Tailscale-User-Login'] = gateway.OWNER
@@ -177,6 +186,14 @@ def check(tmp):
         wait_js(c,'suggestion selection',"$('#query').value==='' && $('#suggestions').hidden && feed?.key==='feed-games-hot'")
         assert not list(tmp.glob('*.job'))
         assert c.evaluate("fetch('/unauthenticated').then(r=>r.status)") == 403
+        assert c.evaluate("""(async()=>{
+          try { await request('/login-required'); return false; }
+          catch {
+            if ($('#sign-in').hidden || $('#sign-in').getAttribute('href')!=='/?signin#feed-games-hot') return false;
+            await request(api+'index');
+            return $('#sign-in').hidden;
+          }
+        })()""")
         assert c.evaluate("fetch('/api/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'feed',target:'games'})}).then(r=>r.status)") == 202
         assert len(list(tmp.glob('*.job'))) == 1
         c.evaluate('document.querySelector(".row").click()')

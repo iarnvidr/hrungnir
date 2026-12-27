@@ -1,5 +1,5 @@
 'use strict';
-const SHELL = 'hrungnir-test-shell-8';
+const SHELL = 'hrungnir-test-shell-9';
 const FILES = 'hrungnir-test-files';
 const paths = ['/', '/app.js', '/feed.js', '/discussion.js', '/style.css', '/manifest.webmanifest',
   '/icon.png', '/icon-512.png', '/Cinzel.ttf', '/reader.wasm', '/storage.js', '/mobile.js',
@@ -42,6 +42,8 @@ self.addEventListener('fetch', event => {
     return;
   }
   if (req.method !== 'GET') return;
+  // A session renewal must reach the login proxy even with a cached shell.
+  if (req.mode==='navigate' && url.pathname==='/' && url.search==='?signin') return;
   if (url.pathname.startsWith('/files/')) event.respondWith(media(req));
   else if (paths.includes(url.pathname)) event.respondWith((async () => {
     const cache = await caches.open(SHELL);
