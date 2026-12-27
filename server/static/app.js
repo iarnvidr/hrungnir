@@ -282,6 +282,7 @@ WebAssembly.instantiateStreaming(fetch('/reader.wasm')).then(({instance})=>{
   bindMobile();
   bindStorage();
   bindFeed();
+  bindRefresh();
   window.addEventListener('hashchange', route);
   route();
   void catalog();

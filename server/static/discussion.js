@@ -92,10 +92,15 @@ function updateSave() {
   if (saved) area.append(button('Remove',()=>change('unsave')));
 }
 let nextComments;
-function comments(post) {
+const unreadReplies = new Map();
+function comments(post, previous=null, anchor=null) {
   nextComments?.disconnect();
   const root=node('section','','comments'), bar=node('div','','actions'), list=node('div');
   const items = post.comments || [];
+  const pendingIds = unreadReplies.get(post.id);
+  const fresh = new Set(items.filter(item=>pendingIds?.has(item.id)).map(item=>item.id));
+  const folded = new Set(Array.from(previous?.querySelectorAll('details:not([open])') || [], el=>el.dataset.id));
+  let onlyNew = fresh.size>0 && !!previous?.querySelector('.show-new[aria-pressed=true]');
   const total = post.comment_count>items.length ? ' of '+post.comment_count : '';
   const count = node('h2',items.length+total+' comments offline');
   const sort=node('select');
@@ -106,30 +111,67 @@ function comments(post) {
   filter.type='search';
   filter.placeholder='Find in comments';
   filter.setAttribute('aria-label',filter.placeholder);
+  filter.value = previous?.querySelector('input')?.value || '';
   const toggle = button('Collapse all',()=>{
     const expand=toggle.textContent==='Expand all';
     for (const box of list.querySelectorAll('details')) box.open=expand;
     toggle.textContent=expand?'Collapse all':'Expand all';
   });
+  if (previous?.querySelector('.collapse')?.textContent==='Expand all') toggle.textContent='Expand all';
+  const review = button('',()=>{
+    onlyNew=!onlyNew;
+    filter.value='';
+    render();
+  },'show-new');
+  review.title='Newly downloaded comments and their parents';
+  const clear=button('Mark read',()=>{
+    onlyNew=false;
+    fresh.clear();
+    unreadReplies.delete(post.id);
+    review.remove();
+    clear.remove();
+    render();
+  });
   buildIndex(1,items);
   function render() {
     nextComments?.disconnect();
     localStorage.commentOrder=sort.value;
-    const rows = selectRows(1,filter.value,'',sort.selectedIndex);
+    review.textContent=onlyNew?'All comments':'Show '+fresh.size+' new';
+    review.setAttribute('aria-pressed',String(onlyNew));
+    let rows = selectRows(1,filter.value,'',sort.selectedIndex);
+    if (onlyNew) {
+      const keep=new Set(), parents=[];
+      for (let i=0;i<rows.length;i+=3) {
+        parents.length=rows[i+1];
+        parents.push(i);
+        if (fresh.has(items[rows[i]].id)) parents.forEach(n=>keep.add(n));
+      }
+      rows=rows.filter((_,i)=>keep.has(i-i%3));
+    }
     const stack=[];
     let i=0;
     list.replaceChildren();
-    count.textContent=filter.value ? rows.length/3+' matches' : items.length+total+' comments cached';
+    count.textContent=filter.value ? rows.length/3+' matches' : onlyNew ? fresh.size+' new with context' : items.length+total+' comments cached';
     if (!rows.length) list.append(node('p',filter.value?'No matching comments.':'No comments in this copy.','note'));
     const more = button('Show more cached comments',append);
     function append() {
-      const end = Math.min(rows.length,i+120);
+      let end = Math.min(rows.length,i+120);
+      if (anchor) {
+        const index=rows.findIndex((n,k)=>k%3===0 && items[n].id===anchor);
+        end=Math.max(end,Math.min(rows.length,index+120));
+        anchor=null;
+      }
       const fragment=document.createDocumentFragment();
       for (;i<end;i+=3) {
         const item=items[rows[i]], depth=rows[i+1], replies=rows[i+2];
         const box=node('details');
-        box.open=toggle.textContent==='Collapse all';
+        box.dataset.id=item.id;
+        box.open=onlyNew || (toggle.textContent==='Collapse all' && !folded.has(item.id));
         const summary=node('summary',item.author || '[deleted]');
+        if (fresh.has(item.id)) {
+          box.className='new-reply';
+          summary.append(node('strong',' · New'));
+        }
         const stats=[item.score!=null?item.score+' pts':'',item.created?new Date(item.created).toLocaleDateString():'',
           replies?replies+(replies===1?' reply':' replies'):''].filter(Boolean);
         summary.append(node('span','  '+stats.join(' · ')));
@@ -151,6 +193,7 @@ function comments(post) {
   }
   sort.onchange=filter.oninput=render;
   bar.append(count,sort);
+  if (fresh.size) bar.append(review,clear);
   if (post.comment_count==null || total) bar.append(button('Download more',()=>updatePost('more'),'more-replies'));
   if (items.length) {
     const tools=button('Find',()=>{
@@ -159,6 +202,10 @@ function comments(post) {
       if (bar.classList.contains('expanded')) filter.focus();
       else { filter.value=''; render(); }
     },'phone');
+    if (previous?.querySelector('.expanded')) {
+      bar.classList.add('expanded');
+      tools.textContent='Done';
+    }
     toggle.className='collapse';
     bar.append(tools,toggle,filter);
   }
@@ -166,27 +213,50 @@ function comments(post) {
   render();
   return root;
 }
-async function updatePost(action,save=false) {
+async function updatePost(action,save=false,automatic=false) {
+  if (!current || (action==='post' && pending.has(JSON.stringify({action,target:current.id})))) return;
   const ticket=view;
+  const before=current;
+  if (action==='post') refreshAttempts.set(before.id, Date.now());
   const labels={post:'Refreshing discussion',more:'Checking for additional replies',article:'Fetching article text',media:'Fetching media'};
-  status(labels[action]+'…');
+  if (!automatic) status(labels[action]+'…');
   try {
     const post=await sync({action,target:current.id});
     if (ticket!==view) return;
-    const added=(post.comments?.length||0)-(current.comments?.length||0);
-    status(action==='more'?(added>0?added+' additional comments cached.':'No additional replies returned.'):'');
-    if (action==='more') {
+    const knownIds=new Set(before.comments?.map(row=>row.id));
+    const added=(post.comments || []).filter(row=>!knownIds.has(row.id));
+    if (action==='post' || action==='more') {
+      if (action==='post' && added.length) {
+        const fresh=unreadReplies.get(post.id) || new Set();
+        added.forEach(row=>fresh.add(row.id));
+        unreadReplies.set(post.id,fresh);
+      }
+      if (!automatic) status('');
+      const old=$('.comments');
+      const anchor=capturePosition($('#reader'),'details > summary');
       current=post;
-      $('.comments').replaceWith(comments(post));
-    } else paintPost(post);
+      old.replaceWith(comments(post,old,anchor?.id));
+      $('#content .meta .stamp').textContent=updated(post.opened);
+      anchor?.restore();
+      if (added.length && action==='post') {
+        const show=button('Show '+added.length+' new '+(added.length===1?'comment':'comments'),()=>{
+          const review=$('.show-new');
+          if (review?.getAttribute('aria-pressed')==='false') review.click();
+          $('.comments').scrollIntoView({block:'start'});
+          status('');
+        },'inline');
+        notice(show);
+      } else if (!automatic) notice(added.length ? added.length+' additional comments cached' :
+        action==='post'?'Discussion up to date':'No additional replies returned');
+    } else { status(''); paintPost(post); }
     if (save && post.assets?.length) $('#content .save-files').click();
-  } catch(e) { if (ticket===view) status(e.message,true); }
+  } catch(e) { if (ticket===view && !automatic) status(e.message,true); }
 }
 function paintPost(post) {
   current=post;
   const content=$('#content'), actions=node('div','','actions'), meta=node('div','','meta'), save=node('span');
   save.id='save';
-  meta.append(button('r/'+post.subreddit,()=>community(post.subreddit),'inline sub'),node('span',updated(post.opened)),
+  meta.append(button('r/'+post.subreddit,()=>community(post.subreddit),'inline sub'),node('span',updated(post.opened),'stamp'),
     node('span',known.has(post.id)?'Text offline':'Server copy','ready'));
   content.replaceChildren(meta,node('h1',post.title),actions);
   actions.append(save,button('Refresh discussion',()=>updatePost('post')));

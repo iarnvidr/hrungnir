@@ -15,6 +15,7 @@
   <script defer src="/storage.js"></script>
   <script defer src="/mobile.js"></script>
   <script defer src="/suggest.js"></script>
+<script defer src="/refresh.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -100,6 +101,10 @@
     <h2>Reading</h2>
     <label>Theme <select id="theme"><option value="dark">Classified dark</option><option value="light">Classified light</option><option value="system">System</option></select></label>
     <label>Reading size <input type="range" min="90" max="145" step="5" id="size"></label>
+    <h2>Auto-refresh</h2>
+    <label>Open subreddit <select id="feed-minutes"></select></label>
+    <label>Open discussion <select id="post-minutes"></select></label>
+    <p class="small">Only while reading online. Pull down at the top to check now. New comments include older replies that just downloaded.</p>
     <h2>On this device</h2>
     <p class="small">Changes apply to this browser only. Your server library stays intact.</p>
     <label>Save discussions <select id="mode"><option value="auto">When opened</option><option value="manual">Manually</option></select></label>

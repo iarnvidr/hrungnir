@@ -139,7 +139,7 @@ function paintFeed(data) {
   navigation();
   if (!$('#media-controls').hidden && $('#auto').checked && navigator.onLine) void batchMedia();
 }
-async function loadFeed(key,force=false,pages=2) {
+async function loadFeed(key,force=false,pages=2,automatic=false) {
   if (key!==feed?.key) saveFeedPosition();
   const ticket = ++generation;
   stopBatch();
@@ -192,13 +192,26 @@ async function loadFeed(key,force=false,pages=2) {
       data && {action:'search',target:data.target,sort:data.sort,sub:data.sub};
     if (!req) throw Error('No cached listing for this address.');
     if (!data) paintFeed({...req,key,rows:[],empty:'No cached posts. Refresh to try again.'});
-    status('Fetching posts on the server…');
+    refreshAttempts.set(key,Date.now());
+    if (!automatic) status('Fetching posts on the server…');
     const result = await sync(req);
     if (ticket===generation) {
-      status('');
+      const previous = feed?.key===key ? feed.rows : [];
+      const anchor = previous.length ? capturePosition($('#feed'),'.row') : null;
+      if (!automatic) status('');
       paintFeed({...result,key});
+      anchor?.restore();
+      if (force && previous.length && !selected && pages===result.pages) {
+        const ids = new Set(previous.map(row=>row.id));
+        const added=result.rows.filter(row=>!ids.has(row.id)).length;
+        if (added) notice(button(added+' new '+(added===1?'post':'posts')+' · Go to top',()=>{
+          $('#feed').scrollTop=0;
+          status('');
+        },'inline'));
+        else if (!automatic) notice('Feed up to date');
+      }
     }
-  } catch(e) { if (ticket===generation) status(e.message,true); }
+  } catch(e) { if (ticket===generation && !automatic) status(e.message,true); }
 }
 async function search(target,sub='',sort='relevance') {
   const ticket = ++generation, page = view;

@@ -7,6 +7,19 @@ posts, Download more, Fetch article and Fetch media enqueue server work.
 The feed remembers the last successful refresh. Each new listing request
 fetches up to five pages from the beginning.
 
+## Refresh while reading
+
+The visible subreddit checks for new posts every ten minutes. An open post
+checks the newest comment ranking every five minutes. Settings can change
+each interval or turn it off on this device. Checks pause while offline,
+hidden, playing media or editing text. Pull down at the top of a feed or
+discussion to check immediately, or use Refresh in the corresponding menu.
+
+Show new filters to comments added by refresh and their parents. Mark read
+clears these session highlights. An older reply can be new to the downloaded
+copy. Download more checks additional rankings and branches separately.
+Reddit may omit comments from all available pages.
+
 ## Community suggestions
 
 Start typing in search, use `r gam` or `r/gam`, or tap a community name in

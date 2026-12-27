@@ -99,7 +99,10 @@ def merge_post(thread, hint=None, detail=False):
     if detail or not item.get('opened'):
         item['body'] = thread.get('body', '')
     if detail:
-        item.update(opened=int(time.time()), comments=thread.get('comments', []))
+        # A ranking can omit previously captured branches, even with no change in count.
+        comments = {row['id']: row for row in item.get('comments', [])}
+        comments.update((row['id'], row) for row in thread.get('comments', []))
+        item.update(opened=int(time.time()), comments=list(comments.values()))
     publish(path, item)
     return item
 
@@ -161,7 +164,12 @@ def fetch(req):
         url = urljoin('https://www.reddit.com', item['permalink'])
         if urlsplit(url).hostname != 'www.reddit.com' or urlsplit(url).scheme != 'https':
             raise ValueError()
-        args = ['fetch-comments', url, '--branches', '6'] if action == 'more' else ['fetch-post', url]
+        if action == 'post':
+            args = ['fetch-comments', url, '--sort', 'new', '--branches', '0']
+        elif action == 'more':
+            args = ['fetch-comments', url, '--branches', '6']
+        else:
+            args = ['fetch-post', url]
         result = cli(*args)['result']
         t = next(t for t in result['threads'] if t['id'] == key)
         item = merge_post(t, result.get('media_hints', {}).get(key), True)

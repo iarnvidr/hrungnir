@@ -52,8 +52,18 @@ def check_directory(tmp):
             worker.fetch(validate({'action':'search','target':'NotACommunity'}))
             upstream.return_value = {'result':{'threads':[{'id':'t3_cd','subreddit':'FromListing'}]}}
             worker.fetch(validate({'action':'feed','target':'popular'}))
-        names = worker.read(tmp/'communities.json')['names']
-        assert names == ['FromListing','FromSearch','DiscoveryFixture','PriorPlace']
+            names = worker.read(tmp/'communities.json')['names']
+            assert names == ['FromListing','FromSearch','DiscoveryFixture','PriorPlace']
+            link = 'https://www.reddit.com/r/PriorPlace/comments/test/title/'
+            publish(tmp/'t3_test.json',dict(id='t3_test', permalink=link, subreddit='PriorPlace', title='Fixture',
+                    comments=[dict(id='t1_old'),dict(id='t1_kept',body='old text')]))
+            upstream.return_value = {'result':{'threads':[dict(id='t3_test',
+                comments=[dict(id='t1_new'),dict(id='t1_kept',body='edited')])]}}
+            worker.fetch(validate(dict(action='post',target='t3_test')))
+            upstream.assert_called_with('fetch-comments',link,'--sort','new','--branches','0')
+            rows = worker.read(tmp/'t3_test.json')['comments']
+            assert [row['id'] for row in rows] == ['t1_old','t1_kept','t1_new'] and rows[1]['body']=='edited'
+        assert worker.read(tmp/'communities.json')['names'] == ['PriorPlace','FromListing','FromSearch','DiscoveryFixture']
         print('PASS: directory backfill, validation, idle discovery, search and feed learning')
 
 
@@ -106,6 +116,32 @@ def check(tmp):
         wait_js(c, 'service worker control', '!!navigator.serviceWorker.controller')
         wait_js(c, 'feed', '!!document.querySelector(".row")')
         assert c.evaluate("core.memory instanceof WebAssembly.Memory")
+        assert c.evaluate("""(async()=>{
+          window.pull=(pane,dx,dy,end='touchend')=>{
+            const send=(type,x,y)=>pane.dispatchEvent(Object.assign(new Event(type,{cancelable:true,bubbles:true}),
+              {touches:type===end?[]:[{clientX:x,clientY:y}]}));
+            send('touchstart',0,0); send('touchmove',dx,dy); send(end,dx,dy);
+          };
+          const real=sync, calls=[];
+          sync=async req=>{calls.push(req);return {...feed,updated:Date.now()/1000}};
+          try {
+            const setting=$('#feed-minutes');
+            if (setting.value!=='10') return false;
+            setting.value='0'; setting.onchange();
+            await checkActive();
+            pull($('#feed'),0,20);
+            pull($('#feed'),150,90);
+            pull($('#feed'),0,95,'touchcancel');
+            if (calls.length || JSON.parse(localStorage.readerPrefs).feedMinutes!==0) return false;
+            setting.value='10'; setting.onchange();
+            await checkActive();
+            await checkActive();
+            if (calls.length!==1) return false;
+            pull($('#feed'),0,110);
+            await new Promise(resolve=>setTimeout(resolve,80));
+            return calls.length===2 && calls.every(req=>req.action==='feed' && req.target==='games' && req.pages===2);
+          } finally {sync=real;status('');}
+        })()""")
         assert c.evaluate("$('#flair').value='Goal Clip'; filterRows(); $('.row').dataset.id==='t3_next' && document.querySelectorAll('.row').length===1")
         c.evaluate("$('#flair').value=''; filterRows(); $('#favorite').click(); $('#density').click()")
         type_query = """window.typeQuery=value=>{
@@ -140,6 +176,28 @@ def check(tmp):
         assert c.evaluate("$('.comments select').selectedIndex=2; $('.comments select').onchange(); $('details p').textContent==='Other comment'")
         assert c.evaluate("$('.comments input').value='offline'; $('.comments input').oninput(); document.querySelectorAll('details').length===1")
         c.evaluate("$('.comments input').value=''; $('.comments select').selectedIndex=0; $('.comments select').onchange()")
+        assert c.evaluate("""(async()=>{
+          const real=sync, img=$('article img'), calls=[];
+          const next={...current,opened:Math.floor(Date.now()/1000),comments:[...current.comments,
+            {id:'t1_added',parent_id:'t1_r',body:'New nested comment'}]};
+          sync=async req=>{calls.push(req);return next};
+          try {
+            document.activeElement.blur();
+            $('details').open=false;
+            await checkActive();
+            await checkActive();
+            if (calls.length!==1 || $('.show-new')?.textContent!=='Show 1 new' || $('details').open) return false;
+            $('.show-new').click();
+            if (document.querySelectorAll('details').length!==3 || !$('.new-reply p')?.offsetHeight) return false;
+            $('.show-new').nextElementSibling.click();
+            $('#reader').scrollTop=0;
+            pull($('#reader'),4,100);
+            await new Promise(resolve=>setTimeout(resolve,40));
+            return calls.length===2 && calls.every(req=>req.action==='post' && req.target==='t3_test') &&
+              !$('.show-new') && img===$('article img') && $('#pull-hint').hidden;
+          } finally {sync=real;status('');}
+        })()""")
+        print('PASS: timed checks, off switch, pull thresholds and cancellation, nested new replies, media retained')
         c.evaluate("window.prompt=()=> 'Weekend'; $('#save button').click()")
         wait_js(c,'shared library', "!!$('#save .ready')")
         assert (tmp/'library.json').is_file()
@@ -180,6 +238,16 @@ def check(tmp):
         assert c.evaluate('performance.getEntriesByType("resource").every(r=>new URL(r.name).origin===location.origin)')
         assert not c.page_errors, c.page_errors
         c.screenshot(Path('/tmp/desktop.png'))
+        c.command('Emulation.setDeviceMetricsOverride', {'width':390,'height':844,'deviceScaleFactor':1,'mobile':True})
+        c.command('Emulation.setTouchEmulationEnabled', {'enabled':True})
+        c.evaluate("""window.realSync=sync; window.touchesSeen=0;
+          sync=async req=>{if(req.action==='post') touchesSeen++; return current};
+          $('#reader').scrollTop=0; document.activeElement.blur()""")
+        for event, y in [('touchStart',105),('touchMove',138),('touchMove',218),('touchEnd',None)]:
+            c.command('Input.dispatchTouchEvent', {'type':event, 'touchPoints':[dict(x=140,y=y)] if y else []})
+        wait_js(c,'mobile pull refresh',"touchesSeen===1 && $('#pull-hint').hidden")
+        c.evaluate("sync=realSync;status('')")
+        print('PASS: emulated phone drag to refresh discussion')
         server.shutdown()
         server.server_close()
         c.command('Emulation.setDeviceMetricsOverride', {'width':390,'height':844,'deviceScaleFactor':1,'mobile':True})
