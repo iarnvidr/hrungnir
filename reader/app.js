@@ -2248,6 +2248,9 @@
       try {
         const result = await invoke('fetch_link_previews', { ids: batch });
         const previews = result && result.link_previews && typeof result.link_previews === 'object' ? result.link_previews : result;
+        // Thumbnails can change a refreshed row's height after the first paint.
+        const restore = !ui.browsePanel.hidden && window.scrollY > 0
+          ? readingAnchor(ui.list, '.thread-item') : null;
         for (const id of batch) {
           linkPreviewRequests.delete(id);
           if (!snapshot || !Array.isArray(snapshot.threads)) continue;
@@ -2265,6 +2268,7 @@
           patchLinkPreviewRow(id, thread, previewsById[id]);
           if (thumbnail || !(preview.thumbnail_url || thread.thumbnail_url)) linkPreviewCompleted.add(id);
         }
+        restore?.();
       } catch (_) {
         batch.forEach((id) => linkPreviewRequests.delete(id));
       }

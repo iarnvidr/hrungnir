@@ -42,6 +42,7 @@ CHECKS = (
     "library-import-check.js",
     "tab-restore-check.js",
     "community-links-check.js",
+    "refresh-check.js",
 )
 
 
