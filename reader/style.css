@@ -157,6 +157,10 @@ button:disabled { opacity: .55; cursor: wait; }
 .partial-comments-note { padding: 5px 8px; border-left: 2px solid var(--warn); background: var(--accent-soft); }
 .comment-note { padding: 6px 0; color: var(--muted); font-size: calc(11px * var(--reader-text-scale, 1) / var(--reader-ui-scale, 1)); }
 .comment-list { display: grid; gap: 7px; }
+.comment-list .new-comment > .comment-card { box-shadow: inset 3px 0 var(--accent); }
+.comment-list.only-new .comment:not(.new-comment):not(:has(.new-comment)) { display: none; }
+.comment-list.only-new .children:has(.new-comment) { display: block !important; }
+.comment-list.only-new .comment-actions button[data-child-count] { display: none; }
 .comment { min-width: 0; margin-left: 4px; padding-left: 8px; border-left: 2px solid var(--line2); }
 .comment.depth-1 { margin-left: 7px; border-left-color: var(--accent); }
 .comment.depth-2 { margin-left: 14px; border-left-color: var(--line2); }

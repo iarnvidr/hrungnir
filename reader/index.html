@@ -280,6 +280,12 @@
     <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-heading"><h2 id="settings-title">Settings</h2><button id="settings-close" class="button secondary" type="button">Close</button></div>
       <fieldset class="settings-group link-settings">
+        <legend>Auto-refresh</legend>
+        <label>Open subreddit <select class="select-control" id="feed-refresh-minutes"></select></label>
+        <label>Open discussion <select class="select-control" id="comment-refresh-minutes"></select></label>
+        <p class="small muted">Only while reading online. Press ⌘R or Ctrl+R to check now. Offline-only tabs stay offline.</p>
+      </fieldset>
+      <fieldset class="settings-group link-settings">
         <legend>Links and articles</legend>
         <label>Web links
           <select class="select-control" id="web-destination">

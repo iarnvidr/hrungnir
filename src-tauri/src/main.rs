@@ -1154,9 +1154,14 @@ async fn fetch_thread(
             if force_refresh
                 || !reddit_offline::browsing::comments_ready(&current)
                 || (current.body.is_empty() && current.link_url.as_ref().is_some_and(|url| url.contains(&format!("/comments/{}/", id.trim_start_matches("t3_"))))) {
-                browser
-                    .acquire(current.permalink.ok_or("Missing post URL")?, true)
-                    .await?;
+                let permalink = current.permalink.ok_or("Missing post URL")?;
+                let url = if force_refresh {
+                    reddit_offline::browsing::sorted_discussion(&permalink, &id, "new")
+                        .map_err(|e| e.to_string())?
+                } else {
+                    permalink
+                };
+                browser.acquire(url, true).await?;
             } else {
                 comments_reused = true;
             }

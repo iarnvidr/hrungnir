@@ -247,6 +247,15 @@ async (page) => {
   assert((await page.locator('#thread-view').innerText()).includes('A newly downloaded reply.'), 'discussion refresh did not show new comments');
   assert(await page.evaluate(() => document.querySelector('#thread-view video') === window.__ux.videoBeforeRefresh), 'successful discussion refresh remounted the video player');
   assert(await page.locator('.discussion-refresh').evaluate(node => node === document.activeElement), 'successful keyboard refresh did not restore focus to the refresh control');
+  assert(await page.evaluate(() => {
+    const filter = document.querySelector('.show-new');
+    const row = document.querySelector('.new-comment[data-comment-id="t1_reply"]');
+    if (!filter || !row || document.querySelector('#comment-refresh-minutes').value !== '5') return false;
+    filter.click();
+    if (!row.getClientRects().length || !row.closest('.only-new')) return false;
+    filter.nextElementSibling.click();
+    return !document.querySelector('.new-comment, .only-new, .show-new');
+  }), 'new replies should be reviewable and clearable without losing the discussion');
   await page.locator('#tab-browse').click();
 
   // Keep the screenshots grounded in an actual populated subreddit feed.

@@ -138,6 +138,10 @@
   const streamPlayersByThread = new Map();
   const viewScrollPositions = new Map();
   const collapsedCommentIds = new Set();
+  const unreadReplies = new Map();
+  const lastChecked = new Map();
+  const refreshMinutes = { feed: 10, comment: 5 };
+  let checkingFeed = null;
   let scrollView = null;
   const liveArticleRequests = new Map();
   let selectedFlair = '';
@@ -1892,7 +1896,7 @@
     const canSearchContinue = Boolean(searchPage && typeof searchPage.cursor === 'string' && searchPage.cursor && !searchPage.exhausted);
     const supported = Boolean(searchPage || (state && (canContinue || listingNeedsRefresh || state.exhausted || state.stopReason)));
     const searchRestartable = Boolean(search && !search.cached && search.searchPageError === 'Search cursor expired; start the search again');
-    const feedLoading = listingPageInFlight.has(activeSubreddit);
+    const feedLoading = checkingFeed === activeSubreddit || listingPageInFlight.has(activeSubreddit);
     ui.listingPagination.hidden = (!supported && !searchRestartable) || ui.browsePanel.hidden;
     if (!supported && !searchRestartable) {
       if (listingSentinelObserver) listingSentinelObserver.unobserve(ui.listingSentinel);
@@ -1933,7 +1937,7 @@
   async function loadNextListingPage() {
     const subreddit = activeSubreddit;
     const state = listingPaginationBySubreddit.get(subreddit);
-    if (!state || !state.cursor || state.loading || listingPageInFlight.has(subreddit) || state.exhausted || state.stopReason || isExpiredListingCursor(state.error) || ui.browse.disabled || redditSearch || ui.browsePanel.hidden) return;
+    if (checkingFeed === subreddit || !state || !state.cursor || state.loading || listingPageInFlight.has(subreddit) || state.exhausted || state.stopReason || isExpiredListingCursor(state.error) || ui.browse.disabled || redditSearch || ui.browsePanel.hidden) return;
     const flight = {};
     listingPageInFlight.set(subreddit, flight);
     state.loading = true;
@@ -2244,6 +2248,9 @@
       try {
         const result = await invoke('fetch_link_previews', { ids: batch });
         const previews = result && result.link_previews && typeof result.link_previews === 'object' ? result.link_previews : result;
+        // Thumbnails can change a refreshed row's height after the first paint.
+        const restore = !ui.browsePanel.hidden && window.scrollY > 0
+          ? readingAnchor(ui.list, '.thread-item') : null;
         for (const id of batch) {
           linkPreviewRequests.delete(id);
           if (!snapshot || !Array.isArray(snapshot.threads)) continue;
@@ -2261,6 +2268,7 @@
           patchLinkPreviewRow(id, thread, previewsById[id]);
           if (thumbnail || !(preview.thumbnail_url || thread.thumbnail_url)) linkPreviewCompleted.add(id);
         }
+        restore?.();
       } catch (_) {
         batch.forEach((id) => linkPreviewRequests.delete(id));
       }
@@ -4145,6 +4153,38 @@
     header.title = 'Comments available offline. Reddit may count hidden or removed replies.';
   }
 
+  function offerNewComments(section, thread) {
+    const pending = unreadReplies.get(thread.id);
+    if (!pending?.size) return;
+    const list = section.querySelector('.comment-list');
+    const fresh = [...list.querySelectorAll('.comment')].filter(row => pending.has(row.dataset.commentId));
+    if (!fresh.length) return;
+    for (const row of fresh) {
+      row.classList.add('new-comment');
+      row.querySelector('.comment-identity').append(element('strong', 'new-label', 'New'));
+    }
+    const label = 'Show ' + fresh.length + ' new';
+    const filter = element('button', 'button secondary show-new', label);
+    filter.title = 'Newly downloaded comments with their parents';
+    filter.setAttribute('aria-pressed', 'false');
+    filter.onclick = () => {
+      const active = list.classList.toggle('only-new');
+      filter.setAttribute('aria-pressed', String(active));
+      filter.textContent = active ? 'All comments' : label;
+    };
+    const clear = element('button', 'button secondary', 'Mark read');
+    clear.onclick = () => {
+      unreadReplies.delete(thread.id);
+      list.classList.remove('only-new');
+      fresh.forEach(row => row.classList.remove('new-comment'));
+      list.querySelectorAll('.new-label').forEach(node => node.remove());
+      filter.remove();
+      clear.remove();
+      section.querySelector('.discussion-refresh')?.focus({ preventScroll: true });
+    };
+    section.querySelector('.comments-heading').append(filter, clear);
+  }
+
   function renderDiscussion(thread) {
     const section = element('section', 'discussion-comments');
     section.id = 'discussion-comments';
@@ -4185,6 +4225,7 @@
       for (const root of (byParent.get(thread.id) || [])) list.append(renderComment(thread, root, byParent, 0));
       section.append(list);
       orderComments(section, thread);
+      offerNewComments(section, thread);
       updateBranchAction(section);
     } else {
       const note = hasTotalComments && totalComments > 0
@@ -4216,8 +4257,29 @@
     } else count?.remove();
   }
 
+  // Keep the first visible card at its pixel offset when the ranking changes.
+  function readingAnchor(root, selector) {
+    const y = window.scrollY;
+    if (y < 1) return () => window.scrollTo(0, y);
+    const visible = [...root.querySelectorAll(selector)].find(row => {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > 80 && rect.top < innerHeight;
+    });
+    const key = visible?.closest('[data-comment-id], [data-thread-id]')?.dataset;
+    const top = visible?.getBoundingClientRect().top;
+    return () => {
+      const item = key?.commentId ? root.querySelector('[data-comment-id="' + CSS.escape(key.commentId) + '"] > .comment-card')
+        : key?.threadId ? root.querySelector('[data-thread-id="' + CSS.escape(key.threadId) + '"]') : null;
+      if (item?.getClientRects().length) window.scrollBy(0, item.getBoundingClientRect().top - top);
+      else window.scrollTo(0, y);
+    };
+  }
+
   async function refreshDiscussion(id) {
     if (discussionRefreshInFlight.has(id) || focusedRepliesInFlight.has(id) || commentDownloads.has(id)) return;
+    lastChecked.set('comment:' + id, Date.now());
+    const baseline = threadCache.get(id);
+    const known = new Set(baseline?.comments?.map(row => row.id));
     const flight = {};
     discussionRefreshInFlight.set(id, flight);
     discussionRefreshStates.set(id, { loading: true, message: 'Refreshing discussion from Reddit.', error: '' });
@@ -4232,6 +4294,12 @@
       const result = await invoke('fetch_thread', { id, include_media: false, refresh: true });
       const previousCandidateSource = videoCandidateSourceKey(id);
       const thread = acceptThreadDownload(result, id, requestOwners, { refreshing: true });
+      const added = baseline?.comments_status === 'not_loaded' ? [] : thread.comments.filter(row => !known.has(row.id));
+      if (added.length) {
+        const pending = unreadReplies.get(id) || new Set();
+        added.forEach(row => pending.add(row.id));
+        unreadReplies.set(id, pending);
+      }
       const mediaSourceChanged = previousCandidateSource !== videoCandidateSourceKey(id);
       if (mediaHintsByThread.get(id)?.kind === 'video' || mediaSourceChanged) {
         videoStreamCandidates.delete(id);
@@ -4246,8 +4314,9 @@
       if (!currentSection) return;
       const focusedComment = document.activeElement.closest?.('.comment')?.dataset.commentId || null;
       const focusRefresh = document.activeElement.classList?.contains('discussion-refresh');
-      const scrollPosition = window.scrollY;
+      const restore = readingAnchor(ui.view, '.comment-card');
       const replacement = replaceDiscussion(thread, currentSection, true);
+      if (currentSection.querySelector('.only-new')) replacement.querySelector('.show-new')?.click();
       releaseMediaWatchesWithin(currentSection);
       currentSection.replaceWith(replacement);
       reconcileArticleSlot(thread);
@@ -4258,7 +4327,8 @@
         const target = [...ui.view.querySelectorAll('.comment')].find((item) => item.dataset.commentId === focusedComment);
         restoreReaderFocus(target?.getClientRects().length ? target : ui.view);
       } else if (focusRefresh) ui.view.querySelector('.discussion-refresh')?.focus({ preventScroll: true });
-      window.scrollTo(0, scrollPosition);
+      restore();
+      if (added.length) toast(added.length + ' new ' + (added.length === 1 ? 'comment' : 'comments') + ' · See Comments');
     } catch (error) {
       const message = `Could not refresh comments. Your downloaded discussion is still available. ${explainError(error)}`;
       discussionRefreshStates.set(id, { loading: false, message, error: explainError(error) });
@@ -4840,6 +4910,102 @@
     return name.toLowerCase();
   }
 
+  function installCursor(subreddit, spec, scope, pageInfo) {
+    if (typeof pageInfo?.exhausted !== 'boolean') {
+      listingPaginationBySubreddit.delete(subreddit);
+      return;
+    }
+    listingPaginationBySubreddit.set(subreddit, {
+      scope, spec, cursor: typeof pageInfo.cursor === 'string' && pageInfo.cursor ? pageInfo.cursor : null,
+      exhausted: pageInfo.exhausted, stopReason: '', error: '', loading: false, request: 0, unrenderedIds: new Set(),
+    });
+  }
+
+  async function checkFeed(subreddit, spec) {
+    const scope = listingScopeUrl(subreddit, spec.sort, spec.period);
+    const page = listingPaginationBySubreddit.get(subreddit);
+    const request = subredditRequestSequence;
+    const previous = listingBySubreddit.get(subreddit);
+    checkingFeed = subreddit;
+    lastChecked.set('feed:' + subreddit, Date.now());
+    updateListingPagination();
+    try {
+      const result = await invoke('fetch_subreddit', { subreddit, sort: spec.sort, top_period: spec.period });
+      if (!Array.isArray(result?.threads) || !result.diagnostics || request !== subredditRequestSequence ||
+          page !== listingPaginationBySubreddit.get(subreddit) || spec !== listingSpecBySubreddit.get(subreddit)) return;
+      // The first page replaces the native cursor, including if we've switched tabs.
+      installCursor(subreddit, spec, scope, result.listing_page);
+      if (activeSubreddit !== subreddit || ui.browsePanel.hidden || redditSearch || activeRedditSearchOperation) return;
+      const restore = readingAnchor(ui.list, '.thread-item');
+      const old = new Set(previous.map(row => row.id));
+      const fresh = new Set(result.threads.map(row => row.id));
+      const added = result.threads.filter(row => !old.has(row.id)).length;
+      snapshot = mergeSnapshot(result);
+      rememberSnapshotThreads(result);
+      // Retain already paged rows behind the refreshed first page.
+      const rows = [...result.threads, ...previous.filter(row => !fresh.has(row.id))];
+      listingBySubreddit.set(subreddit, rows.filter(isSubredditListingThread).map(row => threadCache.get(row.id)));
+      persistListings();
+      renderList();
+      restore();
+      requestLinkPreviews(result.threads);
+      if (added) toast(added + (added === 1 ? ' new post' : ' new posts') + ' in r/' + subreddit);
+    } catch (error) {
+      if (activeSubreddit === subreddit && !ui.browsePanel.hidden && !redditSearch) toast('Could not update r/' + subreddit + '. Keeping downloaded posts.');
+    } finally {
+      checkingFeed = null;
+      updateListingPagination();
+    }
+  }
+
+  function checkOpenView(manual = false) {
+    if (!invoke || document.hidden || document.querySelector('dialog[open]')) return;
+    if (!manual && (!navigator.onLine || !document.hasFocus() ||
+        (document.activeElement?.matches('input,textarea,[contenteditable]') &&
+          !(document.activeElement === ui.input && ui.input.value === '/r/' + activeSubreddit)) ||
+        !window.getSelection()?.isCollapsed || [...document.querySelectorAll('video,audio')].some(player => !player.paused))) return;
+    const due = (kind, id) => {
+      const key = kind + ':' + id;
+      if (!lastChecked.has(key)) lastChecked.set(key, Date.now());
+      return manual || (refreshMinutes[kind] && Date.now() - lastChecked.get(key) >= refreshMinutes[kind] * 60000);
+    };
+    if (!ui.readerPanel.hidden && !ui.view.hidden && activeId && !postLoadsInFlight.has(activeId) && !pendingId &&
+        ui.view.querySelector('.discussion-refresh') && due('comment', activeId)) {
+      if (!manual && (hasCachedPostTab(activeId) || libraryState.items.some(item =>
+        item.kind === 'post' && item.id === activeId && item.keep_forever))) return;
+      void refreshDiscussion(activeId);
+    } else if (!ui.browsePanel.hidden && !redditSearch && !activeRedditSearchOperation && !pendingCommunityTransition &&
+        !listingPageInFlight.has(activeSubreddit) && !checkingFeed && !bulkMediaRun && due('feed', activeSubreddit)) {
+      const spec = listingSpecBySubreddit.get(activeSubreddit);
+      if (manual) void browseSubreddit(activeSubreddit, spec);
+      else if (spec && listingBySubreddit.get(activeSubreddit)?.some(row => ['browser', 'proxy'].includes(row.source))) {
+        void checkFeed(activeSubreddit, spec);
+      }
+    }
+  }
+
+  function bindRefresh() {
+    for (const kind of Object.keys(refreshMinutes)) {
+      const select = $('#' + kind + '-refresh-minutes');
+      const key = 'hrungnir.refresh.' + kind;
+      const choices = [0, 1, 5, 10, 15, 30, 60];
+      for (const n of choices) select.add(new Option(n ? n + ' min' : 'Off', String(n)));
+      try {
+        const saved = localStorage.getItem(key);
+        if (saved !== null && choices.includes(Number(saved))) refreshMinutes[kind] = Number(saved);
+      } catch (_) { /* Session settings still work. */ }
+      select.value = String(refreshMinutes[kind]);
+      select.onchange = () => {
+        refreshMinutes[kind] = Number(select.value);
+        try { localStorage.setItem(key, select.value); } catch (_) { /* Session only. */ }
+      };
+    }
+    window.setInterval(() => checkOpenView(), 15000);
+    window.addEventListener('focus', () => checkOpenView());
+    window.addEventListener('online', () => checkOpenView());
+    document.addEventListener('visibilitychange', () => checkOpenView());
+  }
+
   async function browseSubreddit(rawValue = ui.input.value, {
     publicHome = false, sort = publicHome ? 'hot' : preferences.postSort, period = preferences.topPeriod,
   } = {}) {
@@ -4906,15 +5072,8 @@
       activeSubreddit = subreddit;
       if (!publicHome) preferences.lastSubreddit = subreddit;
       installSourceListing(subreddit, result.threads, spec);
-      if (pageInfo && typeof pageInfo.exhausted === 'boolean') {
-        listingPaginationBySubreddit.set(subreddit, {
-          scope,
-          spec,
-          cursor: typeof pageInfo.cursor === 'string' && pageInfo.cursor ? pageInfo.cursor : null,
-          exhausted: pageInfo.exhausted,
-          stopReason: '', error: '', loading: false, request: 0, unrenderedIds: new Set(),
-        });
-      } else listingPaginationBySubreddit.delete(subreddit);
+      lastChecked.set('feed:' + subreddit, Date.now());
+      installCursor(subreddit, spec, scope, pageInfo);
       if (!publicHome) recordRecent(subreddit);
       else renderSubreddits();
       const targetScroll = scrollView === `browse:${subreddit}` ? window.scrollY : listingScroll;
@@ -5694,6 +5853,7 @@
         const current = currentDownloadIfSuperseded(result, id, requestOwners);
         if (current) return current;
         const thread = acceptThreadDownload(result, id, requestOwners, { allowNotLoaded: true });
+        if (!result.cache?.comments_hit) lastChecked.set('comment:' + id, Date.now());
         if (result.media.length || !mediaByThread.has(id)) mediaByThread.set(id, result.media);
         return { cached: result.cache?.comments_hit === true, thread, media: result.media };
       }).finally(() => postLoadsInFlight.delete(id));
@@ -6376,6 +6536,11 @@
     window.addEventListener('keydown', (event) => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       const key = event.key.toLowerCase();
+      if (key === 'r' && !event.shiftKey && (!ui.readerPanel.hidden || !ui.browsePanel.hidden)) {
+        event.preventDefault();
+        if (!event.repeat) checkOpenView(true);
+        return;
+      }
       if (key === 'l') {
         event.preventDefault();
         event.stopPropagation();
@@ -6441,6 +6606,7 @@
       tabs[next].click();
     }));
     bindReaderOptions();
+    bindRefresh();
     ui.settingsOpen.addEventListener('click', openSettings);
     $('#check-updates').addEventListener('click', () => void checkForUpdates());
     $('#install-update').addEventListener('click', () => void installAppUpdate());
