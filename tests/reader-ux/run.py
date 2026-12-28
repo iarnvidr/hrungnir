@@ -43,6 +43,7 @@ CHECKS = (
     "tab-restore-check.js",
     "community-links-check.js",
     "refresh-check.js",
+    "offline-check.js",
 )
 
 

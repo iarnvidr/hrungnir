@@ -53,7 +53,7 @@
   const discussionWriters = new Set([
     'fetch_listing_page', 'open_link_post', 'fetch_comment_page', 'fetch_thread',
     'fetch_subreddit', 'search_feed', 'search_reddit', 'fetch_search_page',
-    'import_json', 'import_fixture', 'save_library_post'
+    'import_json', 'import_fixture', 'save_library_post', 'fetch_comment_listing', 'save_offline_post'
   ]);
   const positionReads = new WeakMap();
   let positionReadSequence = 0;
@@ -1934,14 +1934,13 @@
     }
   }
 
-  async function loadNextListingPage() {
-    const subreddit = activeSubreddit;
+  async function loadNextListingPage(subreddit = activeSubreddit, background = false) {
     const state = listingPaginationBySubreddit.get(subreddit);
-    if (checkingFeed === subreddit || !state || !state.cursor || state.loading || listingPageInFlight.has(subreddit) || state.exhausted || state.stopReason || isExpiredListingCursor(state.error) || ui.browse.disabled || redditSearch || ui.browsePanel.hidden) return;
+    if (checkingFeed === subreddit || !state || !state.cursor || state.loading || listingPageInFlight.has(subreddit) || state.exhausted || state.stopReason || isExpiredListingCursor(state.error) || (!background && (ui.browse.disabled || redditSearch || ui.browsePanel.hidden))) return;
     const flight = {};
     listingPageInFlight.set(subreddit, flight);
     state.loading = true;
-    state.restoreLoadMoreFocus = document.activeElement === ui.listingLoadMore;
+    state.restoreLoadMoreFocus = !background && document.activeElement === ui.listingLoadMore;
     state.error = '';
     const request = ++state.request;
     const cursor = state.cursor;
@@ -1989,7 +1988,7 @@
         if (window.scrollY !== scrollBeforeAppend) window.scrollTo(0, scrollBeforeAppend);
       }
       else for (const thread of added) state.unrenderedIds.add(thread.id);
-      requestLinkPreviews(added);
+      if (!background) requestLinkPreviews(added);
     } catch (error) {
       if (listingPaginationBySubreddit.get(subreddit) === state && request === state.request) state.error = explainError(error);
     } finally {
@@ -4028,7 +4027,23 @@
     orderComments(section, thread);
   }
 
-  async function downloadMoreComments(section) {
+  const recentChecks = new Map();
+  const checkedRecently = (id, deep = false) => Date.now() - (recentChecks.get((deep ? 'deep:' : 'standard:') + id) || 0) < 6 * 3600000;
+  const frozenPost = id => libraryState.items.some(item => item.kind === 'post' && item.id === id && item.keep_forever);
+  let packingId = null;
+  function scheduleRankings(section) {
+    const id = section.dataset.threadId;
+    if (!invoke || section.dataset.more !== 'yes' || !section.querySelector('.discussion-refresh')) return;
+    window.setTimeout(() => {
+      if (!section.isConnected || ui.view.hidden || ui.readerPanel.hidden || activeId !== id ||
+          document.hidden || !navigator.onLine || !$('#auto-replies').checked ||
+          hasCachedPostTab(id) || frozenPost(id) || checkedRecently(id) || packingId === id ||
+          commentDownloads.has(id) || section.dataset.more !== 'yes') return;
+      void downloadMoreComments(section, true);
+    }, 650);
+  }
+
+  async function downloadMoreComments(section, automatic = false) {
     const id = section.dataset.threadId;
     const pending = commentDownloads.get(id);
     if (pending) {
@@ -4037,10 +4052,11 @@
       return;
     }
     if (discussionRefreshInFlight.has(id) || focusedRepliesInFlight.has(id) || activeId !== id) return;
-    const batch = { stop: false };
+    const batch = { stop: false, automatic };
     const visit = searchVisitGeneration;
     const operation = operationSequence;
     const current = () => section.isConnected && activeId === id && !ui.readerPanel.hidden &&
+      (!automatic || (!hasCachedPostTab(id) && !frozenPost(id) && packingId !== id)) &&
       visit === searchVisitGeneration && operation === operationSequence;
     const status = section.querySelector('.discussion-refresh-status');
     const report = (message, error = false) => {
@@ -4051,7 +4067,7 @@
     const count = () => threadCache.get(id)?.comments?.length || 0;
     const initial = count();
     const preferred = section.querySelector('.comment-sort').value;
-    const order = [...new Set([preferred, ...Object.keys(rankings)])].filter(sort => Object.hasOwn(rankings, sort));
+    const order = automatic ? rankingOrder : [...new Set([preferred, ...Object.keys(rankings)])].filter(sort => Object.hasOwn(rankings, sort));
     if (!checkedRankings.has(section)) checkedRankings.set(section, new Set());
     const checked = checkedRankings.get(section);
     commentDownloads.set(id, batch);
@@ -4060,7 +4076,8 @@
     let replies = 0;
     try {
       for (const sort of order) {
-        if (!current() || batch.stop || section.dataset.more !== 'yes') break;
+        if (!current() || batch.stop || section.dataset.more !== 'yes' ||
+            (automatic && (!$('#auto-replies').checked || document.hidden || !navigator.onLine))) break;
         if (checked.has(sort)) continue;
         report('Fetching ' + rankings[sort] + ' from Reddit… ' + (count() - initial) + ' added.');
         const owners = ownerGeneration(id);
@@ -4073,11 +4090,14 @@
         }
         const thread = acceptThreadDownload(result, id, owners, { refreshing: true, fetchPreviews: false });
         checked.add(sort);
+        const restore = readingAnchor(section, '.comment-card');
         extendDiscussion(section, thread);
+        restore();
       }
+      if (current() && checked.size === rankingOrder.length) recentChecks.set('standard:' + id, Date.now());
       // Check active discussions before spending requests on leaf comments.
       const groups = makeCommentTree(threadCache.get(id) || {});
-      const branches = remainingBranches(section)
+      const branches = automatic ? [] : remainingBranches(section)
         .sort((a, b) => (groups.get(b)?.length || 0) - (groups.get(a)?.length || 0)).slice(0, 6);
       let consecutiveFailures = 0;
       for (const [i, owner] of branches.entries()) {
@@ -4227,6 +4247,7 @@
       orderComments(section, thread);
       offerNewComments(section, thread);
       updateBranchAction(section);
+      scheduleRankings(section);
     } else {
       const note = hasTotalComments && totalComments > 0
         ? `No replies are available in the downloaded text. Reddit reports ${totalComments} comments.`
@@ -4984,7 +5005,245 @@
     }
   }
 
+  const rankingOrder = ['new', 'top', 'old', 'controversial', 'best'];
+  let offlineRun = null;
+
+  function openOffline() {
+    const dialog = $('#offline-dialog');
+    $('.header-tools').open = false;
+    if (!offlineRun) {
+      const subs = $('#offline-subs'), posts = $('#offline-posts');
+      subs.replaceChildren();
+      posts.replaceChildren();
+      const pick = (list, value, title, checked = false) => {
+        const label = element('label'), box = element('input');
+        box.type = 'checkbox';
+        box.value = value;
+        box.checked = checked;
+        label.append(box, element('span', '', title));
+        list.append(label);
+      };
+      const names = [activeSubreddit, ...preferences.favorites, ...preferences.recent,
+        ...libraryState.groups.flatMap(group => group.subreddits)];
+      for (const name of new Set(names.filter(Boolean))) pick(subs, name, 'r/' + name);
+      const selected = ui.readerPanel.hidden ? null : activeId;
+      const seen = new Set();
+      const ids = [selected, ...preferences.postTabs.map(t => t.id),
+        ...[...ui.list.querySelectorAll('.thread-item')].map(el => el.dataset.threadId)];
+      const saved = new Map(libraryState.items.filter(item => item.kind === 'post').map(item => [item.id, item.thread]));
+      for (const id of ids.concat([...saved.keys()])) {
+        const row = threadCache.get(id) || saved.get(id);
+        if (!row || seen.has(id) || !isSubredditListingThread(row)) continue;
+        seen.add(id);
+        pick(posts, id, row.title, id === selected);
+      }
+      if (!seen.size) posts.append(element('p', 'small muted', 'Open a feed to choose individual posts.'));
+    }
+    dialog.showModal();
+    dialog.scrollTop = offlineRun ? dialog.scrollHeight : 0;
+  }
+
+  // Starting another listing for the same scope invalidates its native cursor.
+  // Advance an existing hot feed in place without navigating or moving focus.
+  async function offlineListing(name, limit, run) {
+    const existing = listingBySubreddit.get(name);
+    const scope = listingScopeUrl(name, 'hot', 'day');
+    const state = listingPaginationBySubreddit.get(name);
+    if (existing?.length && state?.scope === scope && !isExpiredListingCursor(state.error)) {
+      for (let i=0; i<4 && !run.stop && existing.length < limit && state.cursor && !state.exhausted; i++) {
+        const cursor = state.cursor;
+        await loadNextListingPage(name, true);
+        if (state !== listingPaginationBySubreddit.get(name) || state.cursor === cursor ||
+            listingBySubreddit.get(name).length >= limit) break;
+      }
+      if (state === listingPaginationBySubreddit.get(name)) return listingBySubreddit.get(name).slice(0, limit);
+    }
+    let page = await invoke('fetch_subreddit', { subreddit: name, sort: 'hot', top_period: 'day' });
+    const rows = new Map();
+    for (let i = 0; i < 5; i++) {
+      for (const row of page.threads || page.posts || []) {
+        if (row.id && isSubredditListingThread(row)) rows.set(row.id, row);
+        if (rows.size === limit) break;
+      }
+      const cursor = page.listing_page?.cursor;
+      if (run.stop || rows.size === limit || !cursor || page.listing_page.exhausted || i === 4) break;
+      page = await invoke('fetch_listing_page', { scope, cursor });
+    }
+    return [...rows.values()];
+  }
+
+  const missingReplies = thread => !Number.isSafeInteger(thread.comment_count) || thread.comments.length < thread.comment_count;
+  async function offlineDiscussion(id, run) {
+    // Let an active pass finish before reading its committed snapshot.
+    while (commentDownloads.has(id) || discussionRefreshInFlight.has(id) || focusedRepliesInFlight.has(id)) {
+      if (run.stop) return;
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    let download = await invoke('fetch_thread', { id, include_media: false });
+    let thread = validateThreadDownload(download, id);
+    const hint = download.snapshot.media_hints?.[id] || mediaHintsByThread.get(id);
+    const canFetch = () => !run.stop && !frozenPost(id) && missingReplies(thread) && ['browser','proxy'].includes(thread.source);
+    const adopt = next => {
+      const ids = new Set(next.comments.map(c => c.id));
+      if (next.id !== id || thread.comments.some(c => !ids.has(c.id))) throw new Error('Incomplete reply snapshot.');
+      thread = next;
+    };
+    try {
+      if (!checkedRecently(id)) {
+        for (const sort of rankingOrder) {
+          if (!canFetch()) break;
+          download = await invoke('fetch_comment_listing', { id, sort });
+          adopt(validateThreadDownload(download, id));
+          if (sort === 'best') recentChecks.set('standard:' + id, Date.now());
+        }
+      }
+      if (run.deep && canFetch() && !checkedRecently(id, true)) {
+        const groups = makeCommentTree(thread);
+        const owners = [...new Set(download.snapshot.focused_comment_ids || [])]
+          .sort((a,b) => (groups.get(b)?.length || 0) - (groups.get(a)?.length || 0)).slice(0, 6);
+        let failures = 0;
+        for (const owner of owners) {
+          if (!canFetch()) break;
+          try {
+            const page = await invoke('fetch_comment_page', { post_id: id, comment_id: owner });
+            adopt(page.thread);
+            failures = 0;
+          } catch (error) {
+            if (String(error).includes('no usable descendants')) continue;
+            if (++failures >= 2) throw error;
+          }
+        }
+        if (!run.stop && !failures) recentChecks.set('deep:' + id, Date.now());
+      }
+    } catch (error) {
+      run.issue(thread.title + ' · Additional comments unavailable. ' + explainError(error));
+    }
+    const count = await invoke('save_offline_post', { id });
+    if (!Number.isInteger(count) || count < thread.comments.length) throw new Error('Could not verify the saved discussion.');
+    if (activeId === id && !hasCachedPostTab(id) && !ui.readerPanel.hidden) {
+      const owners = ownerGeneration(id);
+      const result = await invoke('open_cached_thread', { id });
+      const section = ui.view.querySelector('#discussion-comments');
+      if (activeId === id && section?.dataset.threadId === id && owners === ownerGeneration(id) &&
+          !hasCachedPostTab(id) && section.querySelector('.comment-list')) {
+        const restore = readingAnchor(section, '.comment-card');
+        extendDiscussion(section, acceptThreadDownload(result, id, owners, { refreshing: true, fetchPreviews: false }));
+        restore();
+      }
+    }
+    return { thread, hint, count };
+  }
+
+  async function offlineLink(thread, hint, run) {
+    const id = thread.id;
+    const source = eligibleArticleSource(thread);
+    let content;
+    if (hint && (hint.kind === 'image' ? run.images : hint.kind === 'media' ? run.images || run.video : run.video)) {
+      const result = await invoke('fetch_thread', { id, include_media: true });
+      if (!result.media?.some(asset => localAssetUrl(asset.url))) throw new Error('No local media was returned.');
+      content = 'media';
+    } else if (run.articles && !hint && source) {
+      const article = await invoke('fetch_link_article', { id, expected_source: source, cached_only: false });
+      if (article?.status !== 'loaded' || article.source !== source) throw new Error('Article text unavailable.');
+      content = 'article';
+    }
+    if (!content) return;
+    const state = await invoke('save_cached_content', { id, content, collection: 'Offline' });
+    if (!state?.saved_item_id) throw new Error('Could not verify the saved file.');
+    run.files++;
+  }
+
+  async function downloadOffline() {
+    if (offlineRun || !invoke) return;
+    const report = $('#offline-report'), meter = $('#offline-progress'), issues = $('#offline-errors');
+    const chosen = list => [...document.querySelectorAll(list + ' input:checked')];
+    const posts = new Map(chosen('#offline-posts').map(box => [box.value, box.parentElement.textContent]));
+    const names = new Set();
+    try {
+      const raw = $('#offline-names').value.split(/[\s,]+/).filter(Boolean);
+      for (const name of raw.concat(chosen('#offline-subs').map(box => box.value))) names.add(normalizeSubreddit(name));
+    } catch (error) { report.textContent = explainError(error); return; }
+    if (!names.size && !posts.size) { report.textContent = 'Choose a subreddit or post first.'; return; }
+    if (!navigator.onLine) { report.textContent = 'Reconnect to download.'; return; }
+    const limit = Number($('#offline-limit').value);
+    const run = { stop: false, deep: $('#offline-depth').value === 'deep', files: 0,
+      articles: $('#offline-article').checked, images: $('#offline-images').checked, video: $('#offline-video').checked,
+      issue(message) { issues.hidden = false; issues.querySelector('ul').append(element('li', '', message)); } };
+    offlineRun = run;
+    $('#offline-options').disabled = $('#offline-start').hidden = $('#offline-view').hidden = meter.hidden = issues.hidden = true;
+    $('#offline-stop').hidden = false;
+    issues.querySelector('ul').replaceChildren();
+    let done = 0, failed = 0;
+    const saved = new Set(), partial = new Set();
+    try {
+      for (const name of names) {
+        if (run.stop || !navigator.onLine) break;
+        report.textContent = 'Fetching r/' + name + '…';
+        try {
+          const rows = await offlineListing(name, limit, run);
+          for (const row of rows) posts.set(row.id, row.title);
+          if (rows.length < limit) run.issue('r/' + name + ' returned ' + rows.length + ' posts.');
+        } catch (error) { failed++; run.issue('r/' + name + ' · ' + explainError(error)); }
+      }
+      meter.max = posts.size || 1;
+      meter.value = 0;
+      meter.hidden = !posts.size;
+      for (const [id,title] of posts) {
+        if (run.stop || !navigator.onLine) break;
+        packingId = id;
+        report.textContent = (done + 1) + ' of ' + posts.size + ' · ' + title;
+        try {
+          const result = await offlineDiscussion(id, run);
+          if (!result) break;
+          const {thread, count, hint} = result;
+          saved.add(id);
+          if (!Number.isSafeInteger(thread.comment_count) || count < thread.comment_count) {
+            partial.add(id);
+            run.issue(title + ' · ' + count + ' of ' + (thread.comment_count ?? 'unknown') + ' comments');
+          }
+          if (!run.stop) await offlineLink(thread, hint, run);
+        } catch (error) { failed++; run.issue(title + (saved.has(id) ? ' · Linked content' : '') + ' · ' + explainError(error)); }
+        meter.value = ++done;
+      }
+      await loadLibraryState({quiet:true});
+      const verified = new Set(libraryState.items.map(item => item.id));
+      for (const id of saved) if (!verified.has(id)) {
+        saved.delete(id);
+        partial.delete(id);
+        failed++;
+        run.issue(posts.get(id) + ' · No longer in the local Library.');
+      }
+      report.textContent = (run.stop || !navigator.onLine ? 'Stopped · ' : '') + saved.size + ' of ' + posts.size + ' posts offline' +
+        (partial.size ? ' · ' + partial.size + ' with partial comments' : '') +
+        (run.files ? ' · ' + run.files + ' linked items' : '') + (failed ? ' · ' + failed + ' failed' : '');
+    } finally {
+      packingId = offlineRun = null;
+      $('#offline-start').hidden = $('#offline-options').disabled = false;
+      $('#offline-stop').hidden = true;
+      $('#offline-view').hidden = !saved.size;
+      if (!$('#offline-dialog').open) toast(report.textContent);
+    }
+  }
+
+  function bindOffline() {
+    $('#offline-open').onclick = $('#offline-library').onclick = openOffline;
+    $('#offline-close').onclick = () => $('#offline-dialog').close();
+    $('#offline-view').onclick = () => { $('#offline-dialog').close(); setTab('library'); };
+    $('#offline-start').onclick = () => void downloadOffline().catch(error => { $('#offline-report').textContent = explainError(error); });
+    $('#offline-stop').onclick = () => {
+      if (offlineRun) offlineRun.stop = true;
+      $('#offline-report').textContent = 'Stopping after this request…';
+    };
+  }
+
   function bindRefresh() {
+    const auto = $('#auto-replies');
+    try { auto.checked = localStorage.getItem('hrungnir.auto-replies') !== 'off'; } catch {}
+    auto.onchange = () => {
+      try { localStorage.setItem('hrungnir.auto-replies', auto.checked ? 'on' : 'off'); } catch {}
+      const section = ui.view.querySelector('#discussion-comments');
+      if (section && auto.checked) scheduleRankings(section);
+    };
     for (const kind of Object.keys(refreshMinutes)) {
       const select = $('#' + kind + '-refresh-minutes');
       const key = 'hrungnir.refresh.' + kind;
@@ -6067,7 +6326,7 @@
   }
 
   function closeRoutingDialogs() {
-    for (const dialog of [ui.settingsDialog, ui.diagnosticsDialog]) {
+    for (const dialog of [ui.settingsDialog, ui.diagnosticsDialog, $('#offline-dialog')]) {
       if (!dialog.open) continue;
       if (typeof dialog.close === 'function') dialog.close();
       else dialog.removeAttribute('open');
@@ -6607,6 +6866,7 @@
     }));
     bindReaderOptions();
     bindRefresh();
+    bindOffline();
     ui.settingsOpen.addEventListener('click', openSettings);
     $('#check-updates').addEventListener('click', () => void checkForUpdates());
     $('#install-update').addEventListener('click', () => void installAppUpdate());

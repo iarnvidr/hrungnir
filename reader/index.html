@@ -56,6 +56,7 @@
     <details class="header-tools">
       <summary aria-label="More tools" title="More tools">More</summary>
       <div class="header-tools-menu">
+        <button id="offline-open" class="button secondary" type="button" aria-haspopup="dialog" aria-controls="offline-dialog">Download for offline…</button>
         <button id="settings-open" class="button settings-open" type="button" aria-haspopup="dialog" aria-controls="settings-dialog">Settings</button>
         <button id="keyboard-help-open" class="button secondary" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">Keyboard shortcuts</button>
         <button id="diagnostics-open" class="button diagnostics-open" type="button">Diagnostics</button>
@@ -197,6 +198,7 @@
       <div class="library-heading">
         <div><h1>Saved library</h1><p id="library-count" class="muted">Loading saved items…</p></div>
         <div class="library-actions">
+        <button id="offline-library" class="button primary" type="button" aria-haspopup="dialog" aria-controls="offline-dialog">Download for offline…</button>
           <button id="library-export" class="button" type="button">Export library…</button>
           <button id="library-import" class="button" type="button">Import library…</button>
         </div>
@@ -277,10 +279,44 @@
       <div class="dialog-heading"><span id="article-domain" class="small muted"></span><button type="button" class="button secondary" data-dismiss>Close</button></div>
       <article class="reading-column"><h2 id="article-heading"></h2><div id="article-text"></div></article>
     </dialog>
-    <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
+  <dialog id="offline-dialog" class="settings-dialog wide-dialog" aria-labelledby="offline-title">
+    <div class="dialog-heading"><h2 id="offline-title">Download for offline</h2><button class="button secondary" id="offline-close" type="button">Close</button></div>
+    <p class="small muted">Keep Hrungnir running. Posts are saved in Library under Offline. Existing collections and cache limits still apply.</p>
+    <fieldset id="offline-options">
+      <legend class="sr-only">Choose downloads</legend>
+      <div class="offline-fields">
+        <label>Comments <select id="offline-depth" class="select-control"><option value="deep">Comprehensive</option><option value="standard">Standard</option></select></label>
+        <label>Hot posts per subreddit <select id="offline-limit" class="select-control"><option>5</option><option selected>10</option><option>25</option><option>50</option></select></label>
+      </div>
+      <p class="small muted">Standard checks five rankings. Comprehensive also checks up to six reply branches. Reddit may omit replies.</p>
+      <div class="library-actions">
+        <label><input id="offline-article" type="checkbox"> Article text</label>
+        <label><input id="offline-images" type="checkbox"> Images</label>
+        <label><input id="offline-video" type="checkbox"> Video and audio</label>
+      </div>
+      <h3>Subreddits</h3>
+      <input id="offline-names" type="text" placeholder="games, soccer, gardening" aria-label="Subreddit names separated by commas" spellcheck="false">
+      <div id="offline-subs" class="offline-picks"></div>
+      <h3>Individual posts</h3>
+      <div id="offline-posts" class="offline-picks"></div>
+    </fieldset>
+    <div class="offline-controls">
+      <progress hidden id="offline-progress" aria-label="Posts processed"></progress>
+      <p id="offline-report" role="status"></p>
+      <details id="offline-errors" hidden><summary>Check downloads</summary><ul></ul></details>
+      <div class="library-actions">
+        <button id="offline-start" type="button" class="button primary">Download</button>
+        <button id="offline-stop" type="button" class="button secondary" hidden>Stop</button>
+        <button id="offline-view" type="button" class="button secondary" hidden>View Library</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-heading"><h2 id="settings-title">Settings</h2><button id="settings-close" class="button secondary" type="button">Close</button></div>
       <fieldset class="settings-group link-settings">
         <legend>Auto-refresh</legend>
+      <label for="auto-replies">Load more comments as I read</label>
+      <input id="auto-replies" type="checkbox" checked>
         <label>Open subreddit <select class="select-control" id="feed-refresh-minutes"></select></label>
         <label>Open discussion <select class="select-control" id="comment-refresh-minutes"></select></label>
         <p class="small muted">Only while reading online. Press ⌘R or Ctrl+R to check now. Offline-only tabs stay offline.</p>
