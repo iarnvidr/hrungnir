@@ -141,6 +141,7 @@
         return rows;
       }
       if (command === 'open_cached_thread') {
+        if (search.packed?.id === args.id) return {snapshot:snap([search.packed]), media:[], cache:{comments_hit:true}};
         const thread = { ...threads.find(thread => thread.id === args.id), comments_status: 'partial_proxy', comments: [{id: 't1_parent', parent_id: args.id, body: 'A cached comment match.'}] };
         if (libraryFocus && args.id === 't3_article') thread.comments.push(
           {id: 't1_reply', parent_id: 't1_parent', body: 'The saved comment match.'},
@@ -187,6 +188,7 @@
       }
       if (command === 'fetch_link_previews') return Object.fromEntries(args.ids.map(id => [id, { kind: id === 't3_video' ? 'video' : 'article', domain: 'example.org', thumbnail: `${location.origin}/${'a'.repeat(64)}/${id}/thumb.png` }]));
       if (command === 'fetch_subreddit') {
+        if (search.offlineListing) return snap(search.offlineListing);
         if (args.subreddit === 'all' && search.failAllRedirect) throw new Error('Request to /r/all redirected to a different feed');
         if (search.failCommunity === args.subreddit) throw new Error('Community source unavailable');
         if (search.holdCommunity || search.holdCommunityFor === args.subreddit) await new Promise((resolve, reject) => {
@@ -248,7 +250,7 @@
       if (command === 'fetch_comment_listing') {
         if (search.holdRanking) await new Promise(resolve => { search.releaseRanking = resolve; });
         if (search.failRanking) throw new Error('Comments temporarily unavailable');
-        const page = search.rankingPages.shift();
+        const page = search.rankingPages?.shift();
         if (!page) throw new Error('Unexpected discussion request');
         const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: page };
         return {snapshot:{...snap([thread]), focused_comment_ids: []}, media:[]};
@@ -260,6 +262,8 @@
         return structuredClone(search.commentPage);
       }
       if (command === 'fetch_thread') {
+        if (search.offlineCapture?.id === args.id && args.include_media === false)
+          return {snapshot:snap([search.offlineCapture]),media:[],cache:{comments_hit:true}};
         if (args.include_media !== false) {
           if (!search.provideMedia) return new Promise(() => {}); // Simulate a stalled media download.
           const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: search.comments || [] };
@@ -304,6 +308,13 @@
         return { status: 'loaded', source, title: 'The next space mission', body: Array.from({length: 16}, (_, i) => `Paragraph ${i + 1}. A synthetic article used to check stable expansion, readable line length and shared article rendering. This content belongs in both the listing and the opened post.`).join('\n\n'), url: 'https://example.org/story', cached: false };
       }
       if (command === 'save_cached_content') return library;
+      if (command === 'save_offline_post') {
+        const thread = search.commentPage.thread;
+        if (thread.id !== args.id) throw new Error('Uncached test post');
+        search.packed = thread;
+        library.items.push({id:args.id,kind:'post',thread,media:[],collection:'Offline',keep_forever:false});
+        return thread.comments.length;
+      }
       if (command === 'save_library_post') {
         if (args.keep_forever) search.focusedCommentIds = [];
         const thread = { ...threads.find(t => t.id === args.id), comments_status: 'partial_proxy', comments: [], missing: [] };

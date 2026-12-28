@@ -224,6 +224,40 @@ impl Cache {
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
+    /// Record text independently of linked media, preserving existing collections
+    /// and retention choices. Return the number of replies actually on disk.
+    pub fn save_offline_post(&self, id: &str) -> Result<usize> {
+        let _gate = crate::media_watch::WATCH_GATE
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let tx = self.0.unchecked_transaction()?;
+        let thread = self
+            .read(id)?
+            .filter(|t| t.id == id && crate::browsing::comments_ready(t))
+            .ok_or("Download the discussion before saving it offline")?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM saved_items WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            write_item(
+                &tx,
+                &SavedItem {
+                    id: id.into(),
+                    kind: "post".into(),
+                    collection: "Offline".into(),
+                    keep_forever: false,
+                    saved_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs() as i64,
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(thread.comments.len())
+    }
+
     pub fn save_item(
         &self,
         id: &str,

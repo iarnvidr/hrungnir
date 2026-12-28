@@ -24,6 +24,32 @@ fn fixture() -> Thread {
     serde_json::from_str(include_str!("../fixtures/thread.json")).unwrap()
 }
 #[test]
+fn offline_discussions_require_a_capture_and_respect_existing_library_choices() {
+    let temp = Temp::new();
+    let path = temp.0.join("cache.sqlite");
+    let mut cache = Cache::open(&path).unwrap();
+    let mut thread = fixture();
+    thread.media_urls = vec!["https://i.redd.it/synthetic.jpg".into()];
+    assert!(cache.save_offline_post(&thread.id).is_err());
+    let mut stub = fixture();
+    stub.comments.clear();
+    stub.comments_status = Some("not_loaded".into());
+    cache.import(&stub, 1024 * 1024).unwrap();
+    assert!(cache.save_offline_post(&thread.id).is_err());
+    cache.import(&thread, 1024 * 1024).unwrap();
+    let n = cache.save_offline_post(&thread.id).unwrap();
+    assert_eq!(n, thread.comments.len());
+    drop(cache);
+    let cache = Cache::open(path).unwrap();
+    let saved = cache.saved_items().unwrap();
+    assert_eq!(saved[0].collection, "Offline");
+    assert!(!saved[0].keep_forever);
+    let old = cache.save_item(&thread.id, "post", "Travel", true).unwrap();
+    cache.save_offline_post(&thread.id).unwrap();
+    assert_eq!(cache.saved_items().unwrap(), vec![old]);
+}
+
+#[test]
 fn saved_library_roundtrip_preserves_metadata_media_and_source() {
     let temp = Temp::new();
     let source = temp.0.join("source");

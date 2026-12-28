@@ -1,10 +1,27 @@
 # Apple Silicon build and acceptance
 
-Version 0.6.30 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing. Press Enter for live Reddit results. Click a post to read it while comments and media load independently. Configure the browser and YouTube destinations in **Settings → Links and articles**. The bundle identifier is `io.github.iarnvidr.hrungnir`.
+Version 0.6.31 requires **macOS 14+ on Apple Silicon** for the native per-view proxy API. Quit the previous version before replacing **Hrungnir.app**, then enter `/r/soccer` in the subreddit panel and fetch posts. The header shows cached matches while typing. Press Enter for live Reddit results. Click a post to read it while comments and media load independently. Configure the browser and YouTube destinations in **Settings → Links and articles**. The bundle identifier is `io.github.iarnvidr.hrungnir`.
 
 Install in Applications to register `hrungnir://open?url=…` links. Direct delivery also uses `open -a Hrungnir 'https://www.reddit.com/r/soccer/'`; see [app links](APP_LINKS.md). Native Mac Launch Services, cold/running delivery and window focus remain acceptance items; Linux tests and packaged scheme metadata do not prove those Mac behaviors.
 
 The app bundles its reader, Rust/SQLite core, yt-dlp and FFmpeg. No Node, Python, Rust or Homebrew installation is needed to run the Mac app. Local media files supply playback. Site/download failures are shown with Retry and preserve the previous reader content.
+
+## Prepare for offline reading
+
+Open a discussion to read its first comments while Hrungnir checks additional
+rankings. Change this in Settings under **Load more comments as I read**.
+Opening posts from Library stays local. Automatic checks skip frozen posts.
+
+Choose **Library → Download for offline** or **More → Download for offline**.
+Choose posts or enter subreddit names separated by commas. Each subreddit
+contributes up to 5, 10, 25 or 50 hot posts. Standard checks up to five
+comment rankings. Comprehensive is the offline default and also checks up
+to six reply branches. Recently completed rankings are reused for six hours
+in the current session. Linked articles, images, video and audio are optional.
+
+Leave the app running. The report lists any failed or partial discussions.
+Reddit may omit some replies. New discussions appear in the Offline collection
+under normal cache limits. Existing collections and retention choices stay intact.
 
 ## Run from Terminal
 
@@ -40,7 +57,7 @@ The user's 0.5.2 Mac screenshot and support ZIP now establish launch, local read
 The archive is ad-hoc signed, not Developer ID signed or notarized. Ad-hoc signing is not a Gatekeeper approval or notarization. The updater signature verifies update packages only; it is separate from the app's code signature and notarization. macOS may require approval in Privacy & Security. On the destination Mac:
 
 ```sh
-shasum -a 256 Hrungnir-0.6.30-macos-arm64.zip
+shasum -a 256 Hrungnir-0.6.31-macos-arm64.zip
 codesign --verify --deep --strict --verbose=2 'Hrungnir.app'
 open 'Hrungnir.app'
 ```

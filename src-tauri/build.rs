@@ -43,6 +43,7 @@ fn main() {
             "put_subreddit_group",
             "delete_subreddit_group",
             "save_library_post",
+            "save_offline_post",
             "remove_library_item",
             "save_linked_content",
             "save_cached_content",

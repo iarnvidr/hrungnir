@@ -441,6 +441,18 @@ button:disabled { opacity: .55; cursor: wait; }
 .library-heading h1 { margin: 0; font-size: calc(17px * var(--reader-text-scale, 1) / var(--reader-ui-scale, 1)); }
 .library-heading p { margin: 2px 0 0; font-size: calc(11px * var(--reader-text-scale, 1) / var(--reader-ui-scale, 1)); }
 .library-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#offline-dialog { width: min(660px, calc(100vw - 24px)); max-height: 85vh; }
+#offline-options { border: 0; min-width: 0; margin: 0; padding: 0; }
+.offline-fields { display: flex; gap: 12px; flex-wrap: wrap; }
+.offline-fields label { display: grid; gap: 5px; flex: 1 1 190px; }
+#offline-options h3 { margin: 14px 0 7px; }
+#offline-names, #offline-progress { width: 100%; }
+.offline-picks, #offline-errors ul { overflow: auto; max-height: 20vh; overscroll-behavior: contain; }
+.offline-picks label { display: flex; align-items: baseline; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); cursor: pointer; overflow-wrap: anywhere; }
+#offline-options input[type=checkbox] { width: auto; flex: none; }
+.offline-controls { position: sticky; bottom: -15px; background: var(--panel); padding: 10px 0 15px; }
+#offline-report { margin: 4px 0; overflow-wrap: anywhere; }
+#offline-errors { margin: 8px 0; overflow-wrap: anywhere; }
 .library-filters { display: grid; grid-template-columns: minmax(170px, 1fr) minmax(130px, .65fr) minmax(100px, .45fr); gap: 8px; margin: 12px 0 6px; }
 .library-filters label { display: grid; gap: 3px; color: var(--muted); font-size: calc(10px * var(--reader-text-scale, 1) / var(--reader-ui-scale, 1)); }
 .library-filters input, .library-filters select { width: 100%; min-width: 0; }

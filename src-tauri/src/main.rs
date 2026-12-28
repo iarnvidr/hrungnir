@@ -276,6 +276,18 @@ fn set_open_posts(store: State<'_, DesktopStore>, ids: Vec<String>) -> Result<()
 }
 
 #[tauri::command]
+async fn save_offline_post(store: State<'_, DesktopStore>, id: String) -> Result<usize, String> {
+    let path = store.path().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        reddit_offline::Cache::open(path)
+            .and_then(|cache| cache.save_offline_post(&id))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn save_cached_content(
     media: State<'_, MediaStore>,
     id: String,
@@ -1906,6 +1918,7 @@ fn main() {
             put_subreddit_group,
             delete_subreddit_group,
             save_library_post,
+            save_offline_post,
             remove_library_item,
             save_linked_content,
             save_cached_content,
