@@ -25,6 +25,11 @@ def validate(req):
             period = req.get('period', 'day') if sort == 'top' else 'day'
             if period in ('hour', 'day', 'week', 'month', 'year', 'all'):
                 return dict(action=action, target=target, sort=sort, pages=pages, period=period)
+    if action == 'expand' and POST.fullmatch(target) and req.get('sort') in ('new', 'top', 'old', 'controversial', 'best'):
+        result = dict(action=action, target=target, sort=req['sort'])
+        if req.get('deep') is True and req['sort'] == 'best':
+            result['deep'] = True
+        return result
     if action in ('open', 'post', 'more', 'media', 'article', 'unsave') and POST.fullmatch(target):
         return dict(action=action, target=target)
     if action == 'save' and POST.fullmatch(target):
@@ -38,10 +43,16 @@ def validate(req):
     raise ValueError()
 
 
+def feed_slug(req):
+    slug = req['target'] + '-' + req['sort']
+    return slug if req['period'] == 'day' else slug + '-' + req['period']
+
+
 def read(path, default=None):
-    if not path.exists():
+    try:
+        return json.loads(path.read_bytes())
+    except FileNotFoundError:
         return default
-    return json.loads(path.read_bytes())
 
 
 def publish(path, value):

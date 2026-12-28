@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import tempfile
+import time
 import subprocess
 from http.server import ThreadingHTTPServer
 import sys
@@ -76,6 +77,56 @@ def check_directory(tmp):
         print('PASS: directory backfill, validation, idle discovery, search and feed learning')
 
 
+def check_jobs(tmp):
+    from unittest.mock import patch
+    with patch.object(worker,'QUEUE',tmp), patch.object(worker,'CACHE',tmp), patch.object(worker,'INDEX',tmp/'index.json'):
+        # A real subprocess must deliver the preview before it may exit.
+        fake=tmp/'cli'
+        fake.write_text("""#!/usr/bin/env python3
+import json, os, time
+from pathlib import Path
+assert os.getenv('HRUNGNIR_CLI_PREVIEW') == '1'
+print(json.dumps({'preview': {'threads': [{'id':'t3_fx'}]}}),flush=True)
+for _ in range(500):
+    if Path(__file__).with_name('observed').exists(): break
+    time.sleep(.01)
+else: raise RuntimeError('No early delivery')
+print(json.dumps({'result': 'complete'}))
+""")
+        fake.chmod(0o755)
+        with patch.object(worker,'PROG',str(fake)):
+            assert worker.cli('fetch-reddit',preview=lambda p:publish(tmp/'observed',p))=={'result':'complete'}
+            assert worker.read(tmp/'observed')['threads'][0]['id']=='t3_fx'
+        path=tmp/('1'*24+'.job')
+        req=validate(dict(action='feed',target='games'))
+        publish(path,req)
+        def partial(*args,preview):
+            preview(dict(threads=[dict(id='t3_fx',title='First',subreddit='Games')]))
+            assert worker.read(path.with_suffix('.preview'))['partial']
+            assert not (tmp/'feed-games-hot.json').exists()
+            raise RuntimeError('Page two failed')
+        with patch.object(worker,'cli',side_effect=partial):
+            worker.work()
+        assert not path.with_suffix('.preview').exists() and not (tmp/'feed-games-hot.json').exists()
+        assert worker.read(path.with_suffix('.done'))['error']=='Page two failed'
+        for i,action in enumerate(['media','article','open']):
+            publish(tmp/(str(i)*24+'.job'),dict(action=action,target='t3_fx'))
+        with patch.object(worker,'fetch',return_value='t3_fx') as calls:
+            worker.work()
+            assert [call.args[0]['action'] for call in calls.call_args_list]==['open','media','article']
+        publish(tmp/'t3_fx.json',dict(id='t3_fx',title='First',subreddit='Games',permalink='/comments/fx/'))
+        with patch.object(worker,'cli',return_value={'result':{'threads':[dict(id='t3_fx')]}}) as upstream:
+            for sort in ['new','best']:
+                worker.fetch(validate(dict(action='expand',target='t3_fx',sort=sort)))
+                assert upstream.call_args.args[-4:]==('--sort',sort,'--branches','0')
+            assert worker.read(tmp/'t3_fx.json')['expanded']
+            assert 'deep_checked' not in worker.read(tmp/'t3_fx.json')
+            worker.fetch(validate(dict(action='expand',target='t3_fx',sort='best',deep=True)))
+            assert upstream.call_args.args[-4:]==('--sort','best','--branches','6')
+            assert worker.read(tmp/'t3_fx.json')['deep_checked']
+    print('PASS: CLI preview before exit, rollback, queue priority, incremental rankings')
+
+
 def check(tmp):
     check_directory(tmp)
     gateway.APP = Path(__file__).resolve().parent / 'static'
@@ -83,7 +134,7 @@ def check(tmp):
     gateway.QUEUE = tmp
     file = 't3_test-' + 'a'*24 + '.png'
     (tmp / file).write_bytes((gateway.APP / 'icon.png').read_bytes())
-    thread = dict(id='t3_test', subreddit='games', title='Reading offline', opened=1755555555,
+    thread = dict(id='t3_test', subreddit='games', title='Reading offline', opened=1755555555, comment_count=3,
                   assets=[dict(name=file, kind='image', size=(tmp / file).stat().st_size)],
                   comments=[dict(id='t1_c', parent_id='t3_test', author='reader', body='Offline comment', score=10,
                                  created='2025-01-02T00:00:00Z'),
@@ -92,7 +143,7 @@ def check(tmp):
                                  created='2025-01-01T00:00:00Z')])
     feed = dict(action='feed', target='games', sort='hot', pages=2, updated=1755555555)
     publish(tmp/'index.json', dict(feeds=[feed], recent=[]))
-    second = dict(id='t3_next',subreddit='games',title='Second thread',flair='Goal Clip',opened=1755555556,
+    second = dict(id='t3_next',subreddit='games',title='Second thread',flair='Goal Clip',opened=1755555556,comment_count=1000,
                   comments=[dict(id=f't1_{i}',parent_id='t3_next',score=i,body=f'Text {i}') for i in range(1000)])
     publish(tmp/'t3_next.json',second)
     publish(tmp/'feed-games-hot.json', dict(feed, rows=[
@@ -125,6 +176,24 @@ def check(tmp):
         wait_js(c, 'service worker control', '!!navigator.serviceWorker.controller')
         wait_js(c, 'feed', '!!document.querySelector(".row")')
         assert c.evaluate("core.memory instanceof WebAssembly.Memory")
+        assert not list(tmp.glob('*.job'))
+        c.evaluate("void loadFeed('feed-cold-hot')")
+        for _ in range(100):
+            job=next(tmp.glob('*.job'),None)
+            if job: break
+            time.sleep(.02)
+        assert job and worker.read(job)['target']=='cold'
+        cold=dict(feed,target='cold',rows=[dict(id='t3_one',title='First page',subreddit='cold')])
+        publish(job.with_suffix('.preview'),dict(cold,partial=True))
+        wait_js(c,'preview before completion',"feed?.partial && $('.row')?.dataset.id==='t3_one' && $('#more').hidden")
+        assert c.evaluate("local('feed-cold-hot').then(copy=>!copy)")
+        cold['rows'].append(dict(id='t3_two',title='Second page',subreddit='cold'))
+        publish(tmp/'feed-cold-hot.json',cold)
+        publish(job.with_suffix('.done'),dict(key='feed-cold-hot'))
+        wait_js(c,'final listing',"!feed.partial && feed.rows.length===2 && !$('#more').hidden")
+        job.unlink()
+        c.evaluate("loadFeed('feed-games-hot').then(()=>true)")
+        print('PASS: cached listing, progressive first page and complete offline snapshot')
         assert c.evaluate("""(async()=>{
           window.pull=(pane,dx,dy,end='touchend')=>{
             const send=(type,x,y)=>pane.dispatchEvent(Object.assign(new Event(type,{cancelable:true,bubbles:true}),
@@ -201,7 +270,7 @@ def check(tmp):
         assert c.evaluate("document.querySelector('#content .meta').textContent.includes('Text offline')")
         assert c.evaluate("document.querySelector('details details .inline').textContent==='Example'")
         assert c.evaluate("$('.comments select').selectedIndex=2; $('.comments select').onchange(); $('details p').textContent==='Other comment'")
-        assert c.evaluate("$('.comments input').value='offline'; $('.comments input').oninput(); document.querySelectorAll('details').length===1")
+        assert c.evaluate("$('.comments input').value='offline'; $('.comments input').oninput(); document.querySelectorAll('.comments details').length===1")
         c.evaluate("$('.comments input').value=''; $('.comments select').selectedIndex=0; $('.comments select').onchange()")
         assert c.evaluate("""(async()=>{
           const real=sync, img=$('article img'), calls=[];
@@ -215,7 +284,7 @@ def check(tmp):
             await checkActive();
             if (calls.length!==1 || $('.show-new')?.textContent!=='Show 1 new' || $('details').open) return false;
             $('.show-new').click();
-            if (document.querySelectorAll('details').length!==3 || !$('.new-reply p')?.offsetHeight) return false;
+            if (document.querySelectorAll('.comments details').length!==3 || !$('.new-reply p')?.offsetHeight) return false;
             $('.show-new').nextElementSibling.click();
             $('#reader').scrollTop=0;
             pull($('#reader'),4,100);
@@ -238,7 +307,7 @@ def check(tmp):
         wait_js(c,'community shortcut', "$('#heading').textContent==='r/games' && document.querySelectorAll('.row').length===2")
         c.evaluate("$('.row[data-id=t3_next]').click()")
         wait_js(c,'large thread', "$('details p')?.textContent==='Text 999'")
-        assert c.evaluate("document.querySelectorAll('details').length < 1000")
+        assert c.evaluate("document.querySelectorAll('.comments details').length < 1000")
         assert c.evaluate("$('.comments input').value='Text 125'; $('.comments input').oninput(); $('details p').textContent==='Text 125'")
         before = c.evaluate("performance.getEntriesByName(location.origin+'/api/sync').length")
         times = c.evaluate("""(async()=>{
@@ -275,12 +344,68 @@ def check(tmp):
         wait_js(c,'mobile pull refresh',"touchesSeen===1 && $('#pull-hint').hidden")
         c.evaluate("sync=realSync;status('')")
         print('PASS: emulated phone drag to refresh discussion')
+        assert c.evaluate("""(async()=>{
+          const real=sync, original=current, calls=[];
+          const item={id:'t3_trip',title:'Trip reading',subreddit:'games',opened:100,comments:[],comment_count:6,
+                      link_url:'https://example.org/news'};
+          let latest=item;
+          sync=async req=>{
+            calls.push(req);
+            if (req.action==='feed') return {rows:[item]};
+            if (req.target!==item.id) throw Error('unexpected post');
+            if (req.action==='expand') {
+              const next={id:'t1_'+calls.length,parent_id:item.id,body:'pass '+req.sort};
+              latest={...latest,comments:[...latest.comments,next]};
+              if (req.sort==='best') latest.expanded=Date.now()/1000;
+              if (req.deep) latest.deep_checked=latest.expanded;
+            }
+            if (req.action==='article') latest={...latest,article:{title:'Title',body:'Offline article text'}};
+            return latest;
+          };
+          try {
+            if (!$('#auto-replies').checked) return false;
+            paintPost(item);
+            scheduleReplies(item,view);
+            await new Promise(resolve=>setTimeout(resolve,950));
+            if (calls.map(r=>r.sort).join()!=='new,top,old,controversial,best' ||
+                calls.some(r=>r.deep) || current.comments.length!==5 || filling.size) return false;
+            prefs.manual=true;
+            openDownloads();
+            if ($('#pack-depth').value!=='deep' || !$('#post-picks input').checked) return false;
+            $('#communities-list').value='games, r/games, soccer';
+            $('#pack-articles').checked=true;
+            await downloadSelection();
+            const copy=await (await device).match(api+item.id);
+            const stored=copy && await copy.json();
+            return calls.filter(r=>r.action==='feed').length===2 && calls.filter(r=>r.action==='open').length===1 &&
+              calls.filter(r=>r.deep).length===1 && stored?.comments.length===6 &&
+              stored.article?.body==='Offline article text' && $('#pack-report').textContent.includes('1 of 1 posts offline');
+          } finally {
+            sync=real; prefs.manual=false; $('#pack').close(); paintPost(original);
+          }
+        })()""")
+        print('PASS: default progressive loading, comprehensive upgrade, deduplicated multi-feed pack with manual caching')
         server.shutdown()
         server.server_close()
+        c.command('Network.emulateNetworkConditions', dict(offline=True,latency=0,downloadThroughput=0,uploadThroughput=0))
+        wait_js(c,'network disconnected','!navigator.onLine')
         c.command('Emulation.setDeviceMetricsOverride', {'width':390,'height':844,'deviceScaleFactor':1,'mobile':True})
         load(c, url, reload=True, offline=True)
         wait_js(c,'offline discussion', 'document.querySelector("details p")?.textContent === "Offline comment"')
         wait_js(c,'offline media', 'document.querySelector("article img")?.naturalWidth > 0')
+        assert c.evaluate("""(async()=>{
+          const post=await openThread('t3_trip');
+          if (navigator.onLine || post?.comments.length!==6 || !post.deep_checked ||
+              post.article?.body!=='Offline article text') return false;
+          const previous=current;
+          paintPost(post);
+          const ok=$('.comments h2').textContent.includes('6 comments offline') &&
+            $('#content').textContent.includes('Offline article text');
+          paintPost(previous);
+          await exclusive(async()=>removeText(await sizes(),[post.id]));
+          return ok;
+        })()""")
+        print('PASS: offline reload of packed discussion, replies and linked article with server stopped')
         assert c.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert c.evaluate("!$('header').offsetHeight && !$('#dock').offsetHeight && $('#phone-head').offsetHeight < 68")
         assert c.evaluate("$('.comments h2').offsetWidth>=110 && $('.comments h2').offsetHeight<55")
@@ -318,6 +443,7 @@ def check(tmp):
         })()""")
         wait_js(c,'second subreddit', "$('#heading').textContent==='r/soccer' && document.querySelectorAll('.row').length===50")
         c.evaluate("$('#feed').scrollTop=450; $('#switcher').click()")
+        c.evaluate("""$('.sub-tabs [aria-label="Close r/cold"]').click()""")
         assert c.evaluate("$('#panel').classList.contains('drawer') && $('.sub-tabs').children.length===2 && !$('#tabs').offsetHeight")
         c.screenshot(Path('/tmp/subs.png'))
         assert c.evaluate("$('#tabs').hidden && $('.sub-tabs').offsetHeight>0")
@@ -369,6 +495,8 @@ def check(tmp):
         c.evaluate("$('#theme').value='system'; $('#theme').dispatchEvent(new Event('input',{bubbles:true})); $('#preferences').close(); $('#downloads').click()")
         wait_js(c, 'local shelf', 'document.querySelector("#heading").textContent === "On this device" && !!document.querySelector(".row")')
         assert c.evaluate("$('#dock').scrollWidth <= innerWidth && $('#phone-head').scrollWidth <= innerWidth")
+        assert c.evaluate("$('#plan').click(); $('#pack').open && $('#pack').scrollWidth <= $('#pack').clientWidth")
+        c.evaluate("$('#pack').close()")
         c.evaluate("$('.row[data-id=t3_test]').click()")
         wait_js(c,'narrow reader', "!!$('details p') && $('.comments h2').offsetWidth>=110")
         assert c.evaluate("$('#reader').scrollWidth <= $('#reader').clientWidth && !!$('#reader .comments')")
@@ -381,5 +509,7 @@ def check(tmp):
         proc.wait(timeout=10)
 
 
+with tempfile.TemporaryDirectory() as work:
+    check_jobs(Path(work))
 with tempfile.TemporaryDirectory() as work:
     check(Path(work))

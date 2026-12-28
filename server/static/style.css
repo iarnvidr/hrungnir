@@ -128,6 +128,18 @@ dialog input[type=range]{width:55%}
 .phone{display:none}
 .tab-sub{display:none}
 #offline-view{display:flex;gap:6px;border-bottom:1px solid var(--line);padding:0 12px}
+#plan{margin-left:auto;color:var(--link)}
+#pack{width:min(36rem,96vw)}
+#choices{border:0;margin:0;padding:0;min-width:0}
+#communities-list,#pack-meter{width:100%}
+#community-picks,#post-picks{max-height:25vh;overflow:auto;overscroll-behavior:contain}
+#choices label{gap:10px;margin:0;padding:9px 0;min-height:44px;overflow-wrap:anywhere;line-height:1.35}
+#choices label:has(input){justify-content:flex-start;border-bottom:1px solid var(--line)}
+#pack-controls{position:sticky;bottom:-22px;background:var(--panel);padding:12px 0 16px}
+#pack-report{font-size:.92rem;margin:6px 0;overflow-wrap:anywhere}
+#pack-issues{max-height:18vh;overflow:auto;margin:8px 0;font-size:.88rem}
+#pack-issues li{overflow-wrap:anywhere}
+@media(max-width:760px){#pack-controls{bottom:0}#offline-view{padding:0 4px;gap:0}#offline-view button{padding-inline:7px;font-size:.85rem}}
 #offline-view button,.tab-choices button{background:none;border:0;border-bottom:2px solid transparent;color:var(--muted);border-radius:0}
 #offline-view [aria-pressed=true],.tab-choices [aria-pressed=true]{color:var(--accent);border-bottom-color:currentColor}
 #file-list section{padding:14px;border-bottom:1px solid var(--line)}

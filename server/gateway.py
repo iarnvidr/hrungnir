@@ -12,14 +12,14 @@ import secrets
 from socketserver import ThreadingUnixStreamServer
 from urllib.parse import urlsplit
 
-from shared import CACHE, QUEUE, JOB, POST, ASSET, read, publish, validate
+from shared import CACHE, QUEUE, JOB, POST, ASSET, read, publish, validate, feed_slug
 
 APP = Path('/app/static')
 HOST = os.environ['PUBLIC_HOST']
 OWNER = os.environ['TAILNET_LOGIN']
 SOCKET = Path('/socket/reader.sock')
 FILES = {'index.html', 'app.js', 'feed.js', 'discussion.js', 'sw.js', 'style.css', 'manifest.webmanifest',
-         'reader.wasm', 'storage.js', 'mobile.js', 'suggest.js', 'communities.txt', 'refresh.js',
+         'reader.wasm', 'storage.js', 'mobile.js', 'suggest.js', 'communities.txt', 'refresh.js', 'downloads.js',
          'Inter.ttf', 'Cinzel.ttf', 'IBMPlexMono.ttf', 'icon.png', 'icon-512.png'}
 FEED = re.compile(r'feed-(?:[a-z0-9_]{2,21}-(?:hot|new|top|rising|top-(?:hour|week|month|year|all))|q-[a-f0-9]{16})')
 LOCK = threading.Lock()
@@ -90,7 +90,7 @@ class Reader(BaseHTTPRequestHandler):
             publish(QUEUE / 'library.json', library)
         self.reply(200, library)
 
-    def pending(self, key):
+    def pending(self, key, preview=False):
         # A waiting reader gets the completed snapshot on this request. Older
         # clients keep their job IDs and can poll without a protocol change.
         wait = self.headers.get('Prefer') == 'wait=10'
@@ -102,9 +102,13 @@ class Reader(BaseHTTPRequestHandler):
                 if wait and (POST.fullmatch(target) or FEED.fullmatch(target)):
                     done['snapshot'] = read(CACHE / (target + '.json'))
                 return self.reply(200, done)
+            if preview:
+                page = read(QUEUE / (key + '.preview'))
+                if page:
+                    return self.reply(202, {'pending': True, 'job': key, 'preview': page})
             if time.monotonic() >= deadline:
                 return self.reply(202, {'pending': True, 'job': key})
-            time.sleep(0.06)
+            time.sleep(0.03)
 
     def allowed(self):
         # Serve rewrites Host to localhost for a Unix upstream. The private
@@ -132,6 +136,13 @@ class Reader(BaseHTTPRequestHandler):
             return self.reply(400, {'error': 'Invalid request'})
         if request['action'] in ('save', 'unsave'):
             return self.library(request)
+        cold = (request['action'] == 'feed' and self.headers.get('Prefer') == 'wait=10'
+                and self.headers.get('X-Feed-Mode') == 'cache-first')
+        if cold:
+            key = 'feed-' + feed_slug(request)
+            path = CACHE / (key + '.json')
+            if path.is_file():
+                return self.reply(200, {'key': key, 'snapshot': feed_with_previews(path)})
         if request['action'] in ('open', 'media', 'article') and self.headers.get('Prefer') == 'wait=10':
             item = read(CACHE / (request['target'] + '.json'), {})
             field = {'open': 'opened', 'media': 'assets', 'article': 'article'}[request['action']]
@@ -153,7 +164,7 @@ class Reader(BaseHTTPRequestHandler):
                 key = secrets.token_hex(12)
                 publish(QUEUE / (key + '.job'), request)
         if self.headers.get('Prefer') == 'wait=10':
-            return self.pending(key)
+            return self.pending(key, preview=cold)
         self.reply(202, {'job': key})
 
     def do_GET(self):

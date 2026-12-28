@@ -145,6 +145,10 @@ function feedOptions() {
       move('#sort'); move('#period');
     }
     move('#refresh');
+    if (feed.key!=='offline') slot.append(button('Download for offline…',()=>{
+      dismissPanel();
+      openDownloads();
+    }));
     if (!$('#favorite').hidden) {
       const pin=button(prefs.stars?.includes(feed.target)?'Unstar community':'Star community',()=>{
         $('#favorite').click(); dismissPanel();

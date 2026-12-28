@@ -27,20 +27,23 @@ async function copyLink(url) {
     status('Link copied.');
   } catch { status(url); }
 }
+async function saveAsset(path,title) {
+  if (await (await files).match(path)) return;
+  const response=await fetch(path,{redirect:'error'});
+  if (response.status!==200 || !/^(image|video|audio)\//.test(response.headers.get('Content-Type')||''))
+    throw Error('Could not download media.');
+  await saveFile(path,response,title);
+}
 function saveFiles(post) {
   const assets = post.assets;
   const paths = assets.map(a=>'/files/'+a.name);
   const control = button('Save offline · '+(assets.reduce((n,a)=>n+a.size,0)/1048576).toFixed(1)+' MB',async()=>{
     control.disabled = true;
     try {
-      const cache = await files;
       for (let i=0;i<paths.length;i++) {
         const path = paths[i];
-        if (await cache.match(path)) continue;
         control.textContent='Saving '+(i+1)+' / '+paths.length+'…';
-        const response = await fetch(path);
-        if (response.status!==200) throw Error();
-        await saveFile(path,response,post.title);
+        await saveAsset(path,post.title);
       }
       ready();
       status('Media saved on this device.');
@@ -102,7 +105,7 @@ function comments(post, previous=null, anchor=null) {
   const folded = new Set(Array.from(previous?.querySelectorAll('details:not([open])') || [], el=>el.dataset.id));
   let onlyNew = fresh.size>0 && !!previous?.querySelector('.show-new[aria-pressed=true]');
   const total = post.comment_count>items.length ? ' of '+post.comment_count : '';
-  const count = node('h2',items.length+total+' comments offline');
+  const count = node('h2',items.length+total+' comments'+(known.has(post.id)?' offline':''));
   const sort=node('select');
   sort.setAttribute('aria-label','Sort cached comments');
   for (const name of ['Top','Newest','Oldest','Most replies']) sort.add(new Option(name,name));
@@ -151,7 +154,8 @@ function comments(post, previous=null, anchor=null) {
     const stack=[];
     let i=0;
     list.replaceChildren();
-    count.textContent=filter.value ? rows.length/3+' matches' : onlyNew ? fresh.size+' new with context' : items.length+total+' comments cached';
+    count.textContent=filter.value ? rows.length/3+' matches' : onlyNew ? fresh.size+' new with context' :
+      items.length+total+' comments'+(known.has(post.id)?' offline':'');
     if (!rows.length) list.append(node('p',filter.value?'No matching comments.':'No comments in this copy.','note'));
     const more = button('Show more cached comments',append);
     function append() {
@@ -194,7 +198,7 @@ function comments(post, previous=null, anchor=null) {
   sort.onchange=filter.oninput=render;
   bar.append(count,sort);
   if (fresh.size) bar.append(review,clear);
-  if (post.comment_count==null || total) bar.append(button('Download more',()=>updatePost('more'),'more-replies'));
+  if (post.comment_count==null || total) bar.append(replyControl(post));
   if (items.length) {
     const tools=button('Find',()=>{
       bar.classList.toggle('expanded');
@@ -263,7 +267,7 @@ function paintPost(post) {
   if (!known.has(post.id)) {
     const keep=button('Keep text offline',async()=>{
       try {
-        await cachePost(post,true);
+        await cachePost(current,true);
         if (known.has(post.id)) keep.remove();
       } catch { status('Could not save this discussion. Check device storage.',true); }
     },'keep-text');

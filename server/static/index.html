@@ -13,6 +13,7 @@
   <script defer src="/feed.js"></script>
   <script defer src="/discussion.js"></script>
   <script defer src="/storage.js"></script>
+  <script defer src="/downloads.js"></script>
   <script defer src="/mobile.js"></script>
   <script defer src="/suggest.js"></script>
 <script defer src="/refresh.js"></script>
@@ -61,6 +62,7 @@
         <select id="sort" aria-label="Sort posts"></select>
         <select id="period" aria-label="Top period" hidden><option value="hour">Hour</option><option value="day">Day</option><option value="week">Week</option><option value="month">Month</option><option value="year">Year</option><option value="all">All time</option></select>
         <button id="refresh">Refresh</button>
+        <button id="prepare">Download…</button>
       </div>
       <div id="feeds"></div>
       <div id="filters">
@@ -77,6 +79,7 @@
       <div id="offline-view" hidden>
         <button id="offline-text" aria-pressed="true">Discussions</button>
         <button id="offline-media" aria-pressed="false">Media</button>
+        <button id="plan">Download…</button>
       </div>
       <div id="file-list" hidden></div>
       <div id="rows"></div>
@@ -97,6 +100,33 @@
     <form method="dialog"><h1 id="panel-title"></h1><button>Done</button></form>
     <div id="controls"></div>
   </dialog>
+  <dialog id="pack" aria-labelledby="pack-title">
+    <form method="dialog"><h1 id="pack-title">Download for offline</h1><button>Close</button></form>
+    <p class="small">Save posts and available comments on this device. Keep Hrungnir open until it finishes.</p>
+    <fieldset id="choices">
+      <label>Comments <select id="pack-depth"><option value="deep">Comprehensive</option><option value="standard">Standard</option></select></label>
+      <p class="small">Standard checks five rankings. Comprehensive also checks up to six reply branches. Reddit may omit replies.</p>
+      <details><summary>Include linked content</summary>
+        <label><input id="pack-articles" type="checkbox"> Article text</label>
+        <label><input id="pack-images" type="checkbox"> Images</label>
+        <label><input id="pack-video" type="checkbox"> Video and audio</label>
+      </details>
+      <h2>Subreddits</h2>
+      <input id="communities-list" aria-label="Subreddits, separated by commas" placeholder="games, soccer, gardening" autocapitalize="none" spellcheck="false">
+      <div id="community-picks"></div>
+      <label>Hot posts per subreddit <select id="per-sub"><option>5</option><option selected>10</option><option>25</option><option>50</option></select></label>
+      <h2>Individual posts</h2>
+      <div id="post-picks"></div>
+    </fieldset>
+    <div id="pack-controls">
+      <progress id="pack-meter" hidden aria-label="Posts downloaded"></progress>
+      <p role="status" id="pack-report"></p>
+      <details id="pack-issues" hidden><summary>Check downloads</summary><ul></ul></details>
+      <button id="start-pack" class="primary">Download</button>
+      <button id="stop-pack" hidden>Stop</button>
+      <button id="view-pack" hidden>View offline</button>
+    </div>
+  </dialog>
   <dialog id="preferences" aria-labelledby="prefs-title">
     <form method="dialog"><h1 id="prefs-title">Settings</h1><button>Done</button></form>
     <h2>Reading</h2>
@@ -105,6 +135,7 @@
     <h2>Auto-refresh</h2>
     <label>Open subreddit <select id="feed-minutes"></select></label>
     <label>Open discussion <select id="post-minutes"></select></label>
+    <label><input type="checkbox" id="auto-replies"> Load remaining replies when I open a post</label>
     <p class="small">Only while reading online. Pull down at the top to check now. New comments include older replies that just downloaded.</p>
     <h2>On this device</h2>
     <p class="small">Changes apply to this browser only. Your server library stays intact.</p>

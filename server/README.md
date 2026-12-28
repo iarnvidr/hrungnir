@@ -3,9 +3,29 @@
 This is a standalone Linux deployment. It does not use a Mac, the desktop
 profile, or the desktop library preview. Its cache starts empty. Open a
 community by typing `r games`, or enter search terms. Refresh, Load more
-posts, Download more, Fetch article and Fetch media enqueue server work.
+posts, comment loading, Fetch article and Fetch media enqueue server work.
 The feed remembers the last successful refresh. Each new listing request
-fetches up to five pages from the beginning.
+fetches up to five pages from the beginning. On a cold multi-page listing
+the worker can show the first page while the same CLI session continues.
+Only a completed listing replaces the offline copy.
+
+## Comments and offline downloads
+
+Opening a post shows the saved discussion or initial capture immediately.
+After 650 ms the reader starts checking additional rankings on incomplete
+discussions. It stops when you leave or when the reported count is reached.
+Turn this off in Settings. The worker prioritizes a new open between passes.
+The reader reuses a completed ranking check for six hours.
+
+Choose **Offline → Download** to select individual posts and subreddits.
+Each subreddit contributes up to 5, 10, 25 or 50 hot posts. Duplicate posts
+are saved once. Standard checks up to five rankings. Comprehensive is the
+offline default and also checks up to six reply branches if needed. The
+reader can upgrade a recent standard copy without repeating every ranking.
+Article text, images and video/audio are optional. Keep the app open and
+online until it finishes. Closing the dialog allows reading during downloads.
+The final report checks device copies and lists partial or failed items.
+Normal storage limits and eviction rules still apply.
 
 ## Refresh while reading
 
@@ -17,7 +37,7 @@ discussion to check immediately, or use Refresh in the corresponding menu.
 
 Show new filters to comments added by refresh and their parents. Mark read
 clears these session highlights. An older reply can be new to the downloaded
-copy. Download more checks additional rankings and branches separately.
+copy. Check again repeats the ranking checks on a partial discussion.
 Reddit may omit comments from all available pages.
 
 ## Community suggestions

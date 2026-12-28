@@ -244,6 +244,20 @@ pub(crate) async fn fetch_subreddit_pages_operation(
 ) -> Result<Snapshot, String> {
     let mut snapshot = fetch_subreddit_operation(browser, None, subreddit, sort, top_period).await?;
     let mut page_counts = vec![snapshot.threads.len()];
+    // Keep the continuation in this browser session. Only the server worker
+    // opts into a first JSON line before the usual complete CLI result.
+    if pages > 1 && !snapshot.threads.is_empty()
+        && snapshot.listing_page.as_ref().is_some_and(|page| page.cursor.is_some())
+        && std::env::var("HRUNGNIR_CLI_PREVIEW").as_deref() == Ok("1")
+    {
+        use std::io::Write;
+        let preview = serde_json::json!({
+            "preview": {"threads": &snapshot.threads, "media_hints": &snapshot.media_hints}
+        });
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{preview}");
+        let _ = stdout.flush();
+    }
     for _ in 1..pages.min(20) {
         let Some(cursor) = snapshot.listing_page.as_ref().and_then(|page| page.cursor.clone()) else { break };
         let scope = reddit_offline::browsing::listing_url(subreddit, sort, top_period).map_err(|e| e.to_string())?;

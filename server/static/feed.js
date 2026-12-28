@@ -46,7 +46,8 @@ function filterRows() {
   const fragment = document.createDocumentFragment();
   const compact = prefs.compact ?? phone.matches;
   const order = feed.sort ? $('#sort').selectedOptions[0].textContent+' · ' : '';
-  const info=node('div',order+rows.length/3+' posts'+(feed.updated?' · '+updated(feed.updated):''),'small note');
+  const detail = feed.partial ? ' · Loading more…' : feed.updated ? ' · '+updated(feed.updated) : '';
+  const info=node('div',order+rows.length/3+' posts'+detail,'small note');
   fragment.append(info);
   if ($('#filter').value || $('#flair').value) {
     info.append(button('Clear filters',()=>{
@@ -108,6 +109,8 @@ function paintFeed(data) {
   const same = feed?.key===data.key;
   const state=trackCommunity(data);
   $('#offline-view').hidden=data.key!=='offline';
+  $('#prepare').hidden=data.key==='offline';
+  if (data.key!=='offline' && data.rows.length && !data.partial) lastListing=data;
   if (!same || data.key!=='offline') chooseFiles(false);
   feed = data;
   if (data.action!=='local') localStorage.browseKey=data.key;
@@ -130,7 +133,7 @@ function paintFeed(data) {
   $('#period').hidden = !sub || data.sort!=='top';
   $('#period').value = data.period || 'day';
   $('#refresh').hidden = data.key==='offline';
-  $('#more').hidden = !sub || !data.pages || data.pages>=5;
+  $('#more').hidden = !sub || !data.pages || data.pages>=5 || !!data.partial;
   const group = $('#flair');
   const active = same ? group.value : state?.flair || '';
   const groups = [...new Set(data.rows.map(r=>r.collection || r.flair).filter(Boolean))].sort();
@@ -146,7 +149,7 @@ function paintFeed(data) {
   filterRows();
   if (!same && state?.scroll) $('#feed').scrollTop=state.scroll;
   navigation();
-  if (!$('#media-controls').hidden && $('#auto').checked && navigator.onLine) void batchMedia();
+  if (!data.partial && !$('#media-controls').hidden && $('#auto').checked && navigator.onLine) void batchMedia();
 }
 async function loadFeed(key,force=false,pages=2,automatic=false) {
   if (key!==feed?.key) saveFeedPosition();
@@ -187,7 +190,8 @@ async function loadFeed(key,force=false,pages=2,automatic=false) {
       paintFeed({...data,key});
       if (data.rows.every(row=>'excerpt' in row) || !navigator.onLine || $('#auto').checked) return;
     }
-    if (!force) {
+    const match = /^feed-([a-z0-9_]{2,21})-(hot|top|new|rising)(?:-(hour|week|month|year|all))?$/.exec(key);
+    if (!force && !match) {
       const copy = await request(api+key);
       if (copy) {
         await store(key,copy);
@@ -196,18 +200,21 @@ async function loadFeed(key,force=false,pages=2,automatic=false) {
       }
     }
     if (ticket!==generation) return;
-    const match = /^feed-([a-z0-9_]{2,21})-(hot|top|new|rising)(?:-(hour|week|month|year|all))?$/.exec(key);
     const req = match ? {action:'feed',target:match[1],sort:match[2],period:match[3]||'day',pages} :
       data && {action:'search',target:data.target,sort:data.sort,sub:data.sub};
     if (!req) throw Error('No cached listing for this address.');
-    if (!data) paintFeed({...req,key,rows:[],empty:'No cached posts. Refresh to try again.'});
-    refreshAttempts.set(key,Date.now());
+    if (!data && !(feed?.key===key && feed.rows.length))
+      paintFeed({...req,key,rows:[],partial:true,empty:'Loading posts…'});
+    if (force) refreshAttempts.set(key,Date.now());
     if (!automatic) status('Fetching posts on the server…');
-    const result = await sync(req);
+    const result = await sync(req,match && !force ? page=>{
+      if (ticket===generation && feed?.key===key && !feed.rows.length)
+        paintFeed({...page,key});
+    }:undefined);
     if (ticket===generation) {
       const previous = feed?.key===key ? feed.rows : [];
       const anchor = previous.length ? capturePosition($('#feed'),'.row') : null;
-      const sameSize=feed?.pages===result.pages;
+      const sameSize=!feed?.partial && feed?.pages===result.pages;
       const ids = new Set(previous.map(row=>row.id));
       const added=result.rows.filter(row=>!ids.has(row.id)).length;
       const label=added+' new '+(added===1?'post':'posts');
@@ -221,7 +228,7 @@ async function loadFeed(key,force=false,pages=2,automatic=false) {
         },'inline show-posts'));
         return;
       }
-      if (!automatic) status('');
+      if (!automatic && !selected) status('');
       paintFeed({...result,key});
       anchor?.restore();
       if (force && previous.length && !selected && sameSize) {
@@ -232,7 +239,15 @@ async function loadFeed(key,force=false,pages=2,automatic=false) {
         else if (!automatic) notice('Feed up to date');
       }
     }
-  } catch(e) { if (ticket===generation && !automatic) status(e.message,true); }
+  } catch(e) {
+    if (ticket!==generation) return;
+    if (feed?.key===key && feed.partial) {
+      feed.partial=false;
+      feed.empty='No cached posts. Refresh to try again.';
+      filterRows();
+    }
+    if (!automatic && !selected) status(e.message,true);
+  }
 }
 async function search(target,sub='',sort='relevance') {
   const ticket = ++generation, page = view;

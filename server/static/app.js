@@ -70,13 +70,15 @@ async function store(key, data) {
   }
   return data;
 }
-async function request(path, body) {
+async function request(path, body, cacheFirst=false) {
   if (!navigator.onLine) throw Error('Offline. Reconnect to fetch from the server.');
   const controller = new AbortController();
   const timer = setTimeout(()=>controller.abort(),16000);
   try {
+    const headers={'Content-Type':'application/json',Prefer:'wait=10'};
+    if (cacheFirst) headers['X-Feed-Mode']='cache-first';
     const r = await fetch(path,{method:body ? 'POST' : 'GET', signal:controller.signal, redirect:'manual',
-      headers:{'Content-Type':'application/json',Prefer:'wait=10'}, body:JSON.stringify(body)});
+      headers, body:JSON.stringify(body)});
     if (r.type==='opaqueredirect' || r.status===401) {
       $('#sign-in').hidden=false;
       throw Error('Sign in to sync. Offline copies are still available.');
@@ -95,16 +97,17 @@ async function request(path, body) {
     throw e;
   } finally { clearTimeout(timer); }
 }
-async function runJob(req) {
-  let result = await request('/api/sync',req);
+async function runJob(req, onPreview) {
+  let result = await request('/api/sync',req,!!onPreview);
+  if (result.preview) onPreview?.(result.preview);
   for (let n=0; result.pending && n<18; n++) result = await request('/api/jobs/' + result.job);
   if (!result.snapshot) throw Error('Work still pending. Try again shortly.');
   await store(result.key,result.snapshot);
   return result.snapshot;
 }
-function sync(req) {
-  const id = JSON.stringify(req);
-  if (!pending.has(id)) pending.set(id,runJob(req).finally(()=>pending.delete(id)));
+function sync(req, onPreview) {
+  const id = JSON.stringify(req)+(onPreview?'#cache-first':'');
+  if (!pending.has(id)) pending.set(id,runJob(req,onPreview).finally(()=>pending.delete(id)));
   return pending.get(id);
 }
 async function catalog() {
@@ -178,6 +181,7 @@ async function readPost(id,ticket) {
     }
     paintPost(post);
     $('#reader').scrollTop = positions.get(id) || 0;
+    scheduleReplies(post,ticket);
     if (prefs.warm && feed) {
       const i = feed.rows.findIndex(row=>row.id === id);
       if (i>=0) for (const row of feed.rows.slice(i+1,i+3)) {
@@ -289,6 +293,7 @@ WebAssembly.instantiateStreaming(fetch('/reader.wasm')).then(({instance})=>{
   bindSuggestions();
   bindMobile();
   bindStorage();
+  bindDownloads();
   bindFeed();
   bindRefresh();
   window.addEventListener('hashchange', route);
